@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
     /** 2026-11-12：版本号写进"更多"菜单标题。
      *  起因：改完 UI 重新打包后，因为复制命令路径写错，下载目录里留的还是旧包，
      *  用户下了旧包以为"没改"。有了版本号，一眼就能确认装的是哪一版。 */
-    private static final String APP_VER = "v2.1 · 11-14";
+    private static final String APP_VER = "v2.2 · 11-14";
 
     /** v1.7：网络失败后的退避重连（3s / 10s / 30s，之后每 30s 一次），成功加载后清零 */
     private int retryCount = 0;
