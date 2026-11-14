@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
     /** 2026-11-12：版本号写进"更多"菜单标题。
      *  起因：改完 UI 重新打包后，因为复制命令路径写错，下载目录里留的还是旧包，
      *  用户下了旧包以为"没改"。有了版本号，一眼就能确认装的是哪一版。 */
-    private static final String APP_VER = "v2.1 · 11-14";
+    private static final String APP_VER = "v2.2 · 11-14";
 
     /** v1.7：网络失败后的退避重连（3s / 10s / 30s，之后每 30s 一次），成功加载后清零 */
     private int retryCount = 0;
@@ -80,6 +80,7 @@ public class MainActivity extends Activity {
     private FrameLayout floatRoot;
     private View floatBar;
     private View floatResize;
+    private View floatResizeL;   // 左下角缩放把手（与右下角对称，2026-11-14）
     private WindowManager.LayoutParams floatLp;
     private boolean inFloat = false;
     // 2026-11-14：返回键处理（先让页面关抽屉，再兜底弹 App 菜单）
@@ -88,6 +89,7 @@ public class MainActivity extends Activity {
     private float fDragX, fDragY;
     private int fDragPx, fDragPy;
     private float fResX, fResY;
+    private int fResPx;
     private int fResW, fResH;
 
     private WebView web;
@@ -760,7 +762,7 @@ public class MainActivity extends Activity {
     }
 
     // 2026-11-14：检查安卓壳更新（读官网 version.json，只比 versionCode；有新版给下载按钮）
-    private static final int APP_CODE = 210;   // 与 build-apk.ps1 的 -VersionCode 保持同步
+    private static final int APP_CODE = 220;   // 与 build-apk.ps1 的 -VersionCode 保持同步
     private static final String UPDATE_JSON = "https://menhuayuchen.github.io/phone-access-releases/android/version.json";
     private void checkAppUpdate() {
         new Thread(new Runnable() {
@@ -1093,11 +1095,34 @@ public class MainActivity extends Activity {
             blp.gravity = Gravity.TOP;
             floatRoot.addView(floatBar, blp);
 
-            // 右下角缩放把手：拖动 = 改窗口大小
-            floatResize = buildFloatResize();
+            // 右下角 + 左下角缩放把手（对称，2026-11-14）：拖 = 改窗口大小
+            floatResize = buildFloatResize(false);
             FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(dp(28), dp(28));
             rlp.gravity = Gravity.BOTTOM | Gravity.END;
             floatRoot.addView(floatResize, rlp);
+            floatResizeL = buildFloatResize(true);
+            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(dp(28), dp(28));
+            llp.gravity = Gravity.BOTTOM | Gravity.START;
+            floatRoot.addView(floatResizeL, llp);
+
+            // 右上角「放大全屏」按钮（2026-11-14：去黑条时误删了，现在补回来，做成半透明小圆点）
+            TextView expand = new TextView(this);
+            expand.setText("⤢");
+            expand.setTextColor(0xE6FFFFFF);
+            expand.setTextSize(15);
+            expand.setGravity(Gravity.CENTER);
+            android.graphics.drawable.GradientDrawable eg = new android.graphics.drawable.GradientDrawable();
+            eg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            eg.setColor(0x66000000);
+            expand.setBackground(eg);
+            expand.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
+            });
+            FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(30), dp(30));
+            elp.gravity = Gravity.TOP | Gravity.END;
+            elp.topMargin = dp(20);
+            elp.rightMargin = dp(4);
+            floatRoot.addView(expand, elp);
 
             int w = dp(Math.max(120, prefInt("floatW", 240)));
             int h = dp(Math.max(75, prefInt("floatH", 152)));
@@ -1172,9 +1197,13 @@ public class MainActivity extends Activity {
         });
         return bar;
     }
-    private View buildFloatResize() {
+    /**
+     * 2026-11-14：缩放把手做成左右对称 —— 右下角拖 = 改宽高；左下角拖 = 反过来改宽（左边框跟着走）。
+     * leftSide=false 右下角；leftSide=true 左下角（宽 = 初始宽 - dx，x = 初始x + dx）。
+     */
+    private View buildFloatResize(final boolean leftSide) {
         TextView h = new TextView(this);
-        h.setText("◢");
+        h.setText(leftSide ? "◣" : "◢");
         h.setTextColor(0xCCB8BEC8);
         h.setTextSize(12);
         h.setGravity(Gravity.CENTER);
@@ -1184,11 +1213,20 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_DOWN:
                         fResX = e.getRawX(); fResY = e.getRawY();
                         fResW = floatLp.width; fResH = floatLp.height;
+                        fResPx = floatLp.x;
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         if (floatLp != null && floatWm != null) {
-                            floatLp.width = Math.max(dp(120), fResW + (int) (e.getRawX() - fResX));
-                            floatLp.height = Math.max(dp(75), fResH + (int) (e.getRawY() - fResY));
+                            int dx = (int) (e.getRawX() - fResX);
+                            int dy = (int) (e.getRawY() - fResY);
+                            int w = leftSide ? (fResW - dx) : (fResW + dx);
+                            w = Math.max(dp(120), w);
+                            if (leftSide) {
+                                // 左边框：宽度变化多少，x 就补回多少（保证右边框不动）
+                                floatLp.x = fResPx + (fResW - w);
+                            }
+                            floatLp.width = w;
+                            floatLp.height = Math.max(dp(75), fResH + dy);
                             try { floatWm.updateViewLayout(floatRoot, floatLp); } catch (Throwable ignored) { }
                         }
                         return true;
@@ -1197,6 +1235,7 @@ public class MainActivity extends Activity {
                         if (floatLp != null) {
                             prefIntSet("floatW", Math.round(floatLp.width / (float) dp(1)));
                             prefIntSet("floatH", Math.round(floatLp.height / (float) dp(1)));
+                            prefIntSet("floatX", Math.round(floatLp.x / (float) dp(1)));
                         }
                         return true;
                 }
@@ -1205,8 +1244,9 @@ public class MainActivity extends Activity {
         });
         return h;
     }
-
     private void exitCompatFloat() {
+        // 2026-11-14：onResume 也会自动调用这里，加个重入保护，避免"移除两次/拉两次前台"。
+        if (!inFloat && floatRoot == null) return;
         try {
             if (floatRoot != null && floatWm != null) {
                 try { floatWm.removeView(floatRoot); } catch (Throwable ignored) { }
@@ -1219,7 +1259,7 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) { }
             }
         } catch (Throwable ignored) { }
-        floatRoot = null; floatBar = null; floatResize = null; inFloat = false;
+        floatRoot = null; floatBar = null; floatResize = null; floatResizeL = null; inFloat = false;
         try { if (web != null) web.evaluateJavascript("(window.paMini&&window.paMini(false))", null); } catch (Throwable ignored) { }
         // 把 Activity 拉回前台：优先 moveTaskToFront（有 REORDER_TASKS 权限，后台也能用），
         // 失败再退回 startActivity（Android 10+ 后台启动 Activity 可能被系统拦）。
@@ -1318,6 +1358,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 2026-11-14：用户点图标/切换回 App 时，小窗自动关掉、画面回到 App 内（不用手动再点一次小窗）
+        if (inFloat) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
         requestImmersive();
         reassertRefreshRate();
         if (targetRefresh > 60) startKeepAlive(); else stopKeepAlive();

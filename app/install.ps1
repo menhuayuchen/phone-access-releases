@@ -387,7 +387,7 @@ function Save-InstallReport {
       }
       [void]$lines.Add('')
       [void]$lines.Add('接下来你要做 3 件事：')
-      [void]$lines.Add('  1) 手机上装 Tailscale 并登录（卖家会一步步教你）')
+      [void]$lines.Add('  1) 手机上装 Tailscale 并登录同一个账号（必须装；同一 Wi-Fi 也要 —— 轻屏只对 tailnet 开放）')
       [void]$lines.Add('  2) 关掉电脑自动睡眠：设置 → 系统 → 电源 → 屏幕和睡眠 → 两个都选“从不”')
       [void]$lines.Add('  3) 用手机扫一下二维码（或输入网址），确认能看到画面、点得动、能打字')
       [void]$lines.Add('  然后重启一次电脑，再连一次；重启后还能连，才算真的装好。')
@@ -2249,9 +2249,19 @@ try {
   }
 
   Write-Host '  手机现在应该已经能看到这台电脑了。你还要做 3 件事：'
-  Write-Host '    1) 手机上装 Tailscale，登录同一个账号（卖家会一步步教你）'
+  Write-Host '    1) 手机上装 Tailscale，登录同一个账号 —— 必须装，同一个 Wi-Fi 下也一样'
+  Write-Host '       （轻屏只对 tailnet 开放，局域网 IP 连不上；这是安全设计）'
   Write-Host '    2) 关掉电脑自动睡眠：设置 → 系统 → 电源 → 屏幕和睡眠 → 两个都选“从不”'
   Write-Host '    3) 用手机扫刚才的二维码（或输入网址），确认能看到画面、点得动、能打字'
+  Write-Host ''
+  Write-Host '  手机用的地址（HTTPS）：https://<电脑名>.<你的tailnet>.ts.net/?k=<密钥>' -ForegroundColor Cyan
+  Write-Host '      打开地址：桌面「轻屏」文件夹 → 手机入口（二维码 + 网址都在里面）'
+  Write-Host '      手动开启 HTTPS（一般安装器已经开好）：tailscale serve --bg --https=443 http://127.0.0.1:8660'
+  Write-Host '      查看当前映射：tailscale serve status'
+  Write-Host ''
+  Write-Host '  ⚠ Tailscale 设备会过期（默认约 180 天）：到期后手机/电脑会突然连不上。' -ForegroundColor Yellow
+  Write-Host '      处理：打开 https://login.tailscale.com/admin/machines → 选中这台电脑和手机 →' -ForegroundColor Yellow
+  Write-Host '      … → Disable key expiry（永久不过期），或点 Extend key expiry 续期。' -ForegroundColor Yellow
   Write-Host ''
   Write-Host '  然后重启一次电脑，再连一次 —— 重启后还能连，才算真的装好。' -ForegroundColor Yellow
   Write-Host ''
