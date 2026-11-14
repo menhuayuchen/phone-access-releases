@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 轻屏 Android 壳（技术验证版）
+     要点：
+       ① usesCleartextTraffic：允许 http://192.168.x.x:8660 这类明文访问（局域网/自建内网）
+       ② hardwareAccelerated：WebView 必须硬件加速，否则 WebCodecs 解码用不上 GPU
+       ③ configChanges：旋转/改分辨率不重建 Activity（否则每次转屏都要重连，白掉一次流）
+       ④ 前台服务：保活，切后台不断流（targetSdk 34 需要 FOREGROUND_SERVICE 系列权限） -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.lightscreen.app">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 2026-11-12：前台服务保活 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- v1.9：自带悬浮小窗（兼容没有系统画中画的机型） -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- v1.9：从后台把小窗收回全屏时要把自己的任务提到前台 -->
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
+
+    <application
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:resizeableActivity="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="轻屏"
+        android:supportsRtl="false"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="true">
+
+        <!-- 2026-11-12：默认**横屏**。
+             sensorLandscape = 固定横屏，但允许左右两个方向跟随重力感应（不会转成竖屏）。
+             远控看电影/桌面，竖屏没法用 —— 用户明确要求默认横屏。 -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:supportsPictureInPicture="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 常驻服务：保持连接不被冻结 -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>

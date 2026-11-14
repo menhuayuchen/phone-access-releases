@@ -15,10 +15,12 @@
 param(
   [switch]$Push,
   [string]$Branch = 'gh-pages',
-  [string]$Remote = 'origin'
+  [string]$Remote = ''
 )
 
 $ErrorActionPreference = 'Stop'
+# 2026-11-13：本机远端叫 pub（不是 origin），自动挑一个能用的；否则 push 永远失败却报成功
+if (-not $Remote) { $r1 = ''; try { $r1 = (& git remote get-url pub 2>$null) } catch { }; if ($r1) { $Remote = 'pub' } else { $Remote = 'origin' } }
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $siteDir = Join-Path $root 'site'
 if (-not (Test-Path (Join-Path $siteDir 'index.html'))) { throw "找不到 $siteDir\index.html" }
@@ -46,7 +48,7 @@ try {
   Copy-Item (Join-Path $siteDir 'theme.css') $tmp -Force
   Copy-Item (Join-Path $siteDir 'og.png') $tmp -Force
   Copy-Item (Join-Path $siteDir 'assets') $tmp -Recurse -Force
-  foreach ($sub in @('light-screen', 'about', 'versions')) {
+  foreach ($sub in @('light-screen', 'about', 'versions', 'android')) {
     $dst = Join-Path $tmp $sub
     New-Item -ItemType Directory -Path $dst -Force | Out-Null
     Copy-Item (Join-Path $siteDir "$sub\*") $dst -Recurse -Force
@@ -66,6 +68,7 @@ try {
     Write-Host "[✓] 已提交：$msg" -ForegroundColor Green
     if ($Push) {
       git push $Remote "HEAD:$Branch"
+      if ($LASTEXITCODE -ne 0) { throw ('git push 失败：' + $Remote + '/' + $Branch + '（检查远端名与凭据）') }
       Write-Host "[✓] 已推送到 $Remote/$Branch（GitHub Pages 会在 1-2 分钟内更新）" -ForegroundColor Green
       Write-Host "    站点：https://menhuayuchen.github.io/phone-access-releases/" -ForegroundColor Cyan
     } else {
@@ -75,7 +78,8 @@ try {
   Pop-Location
 } finally {
   Push-Location $root
-  git worktree remove --force $tmp 2>$null | Out-Null
+  try { & git worktree remove --force $tmp 2>$null | Out-Null } catch { }
+  try { & git worktree prune 2>$null | Out-Null } catch { }
   if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
   Pop-Location
 }

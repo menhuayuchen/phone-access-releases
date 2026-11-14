@@ -1,0 +1,40 @@
+// 轻屏 Android 壳（技术验证版）
+//
+// 目标（按优先级）：
+//   ① 用一个原生壳把现有网页版装进去 —— 前端几乎不改
+//   ② 能**主动请求高刷新率**（浏览器做不到的那件事）
+//   ③ 沉浸式全屏（隐藏状态栏/导航栏）+ 常亮
+//   ④ 零第三方依赖（不引 AndroidX / Kotlin）—— 构建只需 SDK 平台 + build-tools，
+//      不需要额外 maven 依赖，最省最稳。
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.lightscreen.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.lightscreen.app'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '0.1-spike'
+    }
+
+    buildTypes {
+        debug {
+            // 技术验证阶段用 debug 签名即可（装得上、能测）
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // 没有 dependencies 块：这是故意的（纯 Framework API）
+}

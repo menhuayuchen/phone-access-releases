@@ -329,11 +329,26 @@ public class DshProductDpi {
     }
   } catch { }
 
+  # 2026-11-13（"2560 选不了"的根因之一）：本机除了 NVIDIA 还装了两个**虚拟显示适配器**
+  # （GameViewer Virtual Display Adapter 1920x1080、MuMu Virtual Display Adapter）。
+  # 原来这里 `Select-Object -First 1` 取"第一个有分辨率的控制器"——WMI 顺序不保证，
+  # 一旦先拿到虚拟屏 1920x1080，抓屏几何和"设备上限"就被永久压到 1920（2560 选项直接消失）。
+  # 现在：先排除已知虚拟/远程显示适配器；仍然有多个就取**分辨率面积最大**的（宁可大不可小）。
   try {
-    $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
-      Where-Object { $_.CurrentHorizontalResolution -ge 320 } | Select-Object -First 1
-    if ($vc) {
-      return [pscustomobject]@{ Width = [int]$vc.CurrentHorizontalResolution; Height = [int]$vc.CurrentVerticalResolution; Source = 'wmi' }
+    $all = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+      Where-Object { $_.CurrentHorizontalResolution -ge 320 -and $_.CurrentVerticalResolution -ge 200 })
+    $real = @($all | Where-Object { ([string]$_.Name) -notmatch 'GameViewer|MuMu|Virtual|Parsec|Sunshine|DisplayLink|IddCx|Indirect|Remote|RDP|Mirror|USB Mobile|Basic Display|VirtualBox|VMware' })
+    $pick = $null
+    foreach ($set in @($real, $all)) {
+      if (@($set).Count -gt 0) {
+        $pick = @($set) | Sort-Object @{ Expression = { [int64]$_.CurrentHorizontalResolution * [int64]$_.CurrentVerticalResolution } } -Descending | Select-Object -First 1
+        break
+      }
+    }
+    if ($pick) {
+      $src = 'wmi-max'
+      if (@($real).Count -gt 0) { $src = 'wmi-gpu' }
+      return [pscustomobject]@{ Width = [int]$pick.CurrentHorizontalResolution; Height = [int]$pick.CurrentVerticalResolution; Source = $src }
     }
   } catch { }
 

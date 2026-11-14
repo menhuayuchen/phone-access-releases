@@ -1,0 +1,5 @@
+// 根构建脚本：只声明 Android Gradle Plugin，不在根项目应用。
+// 版本选 8.5.2：与 Gradle 8.14 + JDK 21 兼容。
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}

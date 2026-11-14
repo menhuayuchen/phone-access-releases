@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>轻屏音画同步激励源（闪光+蜂鸣）</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; }
+  #flash {
+    position: fixed; inset: 0; background: #000; transition: none;
+  }
+  #flash.on { background: #fff; }
+  #info {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    color: #000; font: 700 64px/1 ui-monospace, Consolas, monospace;
+    text-align: center; opacity: 0; pointer-events: none;
+  }
+  #flash.on #info { opacity: 1; }
+  #hud {
+    position: fixed; left: 8px; bottom: 8px; color: #7f7; font: 12px/1.4 ui-monospace, Consolas, monospace;
+    background: rgba(0,0,0,.45); padding: 4px 8px; border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div id="flash"><div id="info">●</div></div>
+<div id="hud">starting…</div>
+<script>
+/* 轻屏音画同步激励源
+ *
+ * 目的：在**同一台主机**上产生「同一时刻的闪光 + 蜂鸣」，作为音画同步的基准信号。
+ *   · 蜂鸣走 AudioContext 采样级调度（ctx.currentTime 精确到样本）；
+ *   · 闪光由 requestAnimationFrame 驱动，判定条件就是「音频时钟到点没有」，
+ *     所以闪光相对蜂鸣的误差上限 = 一个显示刷新周期（≈11ms@90Hz），且方向恒定。
+ *   · 音频从声卡默认设备输出（进 audio.exe 的 WASAPI 回环），画面被 capture.exe 抓屏，
+ *     两条链路都进产品，接收端（手机/本机页面）用同一个 performance.now() 时钟同时检测
+ *     「白闪出现」与「蜂鸣起音」，两者之差就是真实端到端音画偏移。
+ *
+ * 用法：chrome --new-window --window-position=20,20 --window-size=560,420 \
+ *         --autoplay-policy=no-user-gesture-required \
+ *         --user-data-dir=%TEMP%\lightscreen-avstim \
+ *         "file:///D:/download/办共/phone-access-product/release-tools/avsync/stimulus.html?period=2000&flash=260"
+ *
+ * 参数：period 周期毫秒（默认 2000）、flash 闪光时长毫秒（默认 260）、freq 蜂鸣频率（默认 1000）
+ */
+(function () {
+  const q = new URLSearchParams(location.search);
+  const PERIOD = Math.max(600, Number(q.get('period') || 2000));
+  const FLASH = Math.max(60, Number(q.get('flash') || 260)) / 1000;
+  const FREQ = Math.max(200, Number(q.get('freq') || 1000));
+  const BEEP = 0.12;                    // 蜂鸣时长（秒）
+
+  const flashEl = document.getElementById('flash');
+  const hud = document.getElementById('hud');
+
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC({ latencyHint: 'interactive' });
+  const log = [];
+  let cycle = 0;
+  let nextAt = 0;                        // 下一个蜂鸣的音频时钟时刻
+  let onsets = [];                       // 已排程的起音（ctx 时钟）
+  let started = false;
+  let visualOn = false;
+
+  function schedule() {
+    // 提前 0.35s 排程，避免定时器抖动影响起音精度
+    while (nextAt < ctx.currentTime + 0.35) {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = FREQ;
+      // 5ms 起落避免爆音（爆音会让接收端起音检测更容易，但我们不需要）
+      g.gain.setValueAtTime(0.0001, nextAt);
+      g.gain.exponentialRampToValueAtTime(0.9, nextAt + 0.005);
+      g.gain.setValueAtTime(0.9, nextAt + BEEP - 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, nextAt + BEEP);
+      osc.connect(g).connect(ctx.destination);
+      osc.start(nextAt);
+      osc.stop(nextAt + BEEP + 0.02);
+      onsets.push({ cycle: cycle, at: nextAt, i: onsets.length });
+      log.push({ c: cycle, at: +nextAt.toFixed(4), perf: performance.now() });
+      cycle++;
+      nextAt += PERIOD / 1000;
+      // 只留最近 200 条
+      if (log.length > 200) log.shift();
+      if (onsets.length > 200) onsets.shift();
+    }
+  }
+
+  function tick() {
+    requestAnimationFrame(tick);
+    if (!started) return;
+    schedule();
+    const now = ctx.currentTime;
+    // 当前是否处于某个蜂鸣的「起音后 FLASH 秒内」
+    let on = false;
+    for (let i = onsets.length - 1; i >= 0; i--) {
+      const o = onsets[i];
+      if (now >= o.at && now < o.at + FLASH) { on = true; break; }
+      if (o.at < now - 2) break;
+    }
+    if (on !== visualOn) {
+      visualOn = on;
+      flashEl.classList.toggle('on', on);
+    }
+    hud.textContent = 't=' + now.toFixed(2) + 's  cycle=' + cycle +
+      '  period=' + PERIOD + 'ms  flash=' + Math.round(FLASH * 1000) + 'ms  ' +
+      'state=' + ctx.state + '  base=' + (ctx.baseLatency || 0).toFixed(3);
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    nextAt = ctx.currentTime + 0.4;
+    schedule();
+    requestAnimationFrame(tick);
+  }
+
+  // 无手势自动播放：命令行带 --autoplay-policy=no-user-gesture-required 即可
+  ctx.resume().then(start).catch(() => {
+    // 被策略拦住时，任何点击/按键都能启动
+    window.addEventListener('pointerdown', () => ctx.resume().then(start), { once: true });
+    window.addEventListener('keydown', () => ctx.resume().then(start), { once: true });
+    hud.textContent = '音频被浏览器策略拦住：点一下窗口或按键启动';
+  });
+
+  // 给外部读取（自测时用 CDP 读它）
+  window.__stim = {
+    period: PERIOD, flashMs: FLASH * 1000, freq: FREQ,
+    get ctxTime() { return ctx.currentTime; },
+    get log() { return log; },
+    get onsets() { return onsets; },
+    get state() { return ctx.state; },
+    get started() { return started; }
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 取值来源：轻屏官网 favicon 与 .brand__m -->
+    <color name="ic_launcher_background">#05070A</color>
+    <color name="brand_teal">#0BD8B6</color>
+    <color name="brand_ivory">#EEEEEC</color>
+</resources>
