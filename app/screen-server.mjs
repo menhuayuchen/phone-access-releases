@@ -7354,7 +7354,7 @@ async function handler(req, res) {
   // 所以计时放服务端：客户端进后台那一瞬报 {bg:1,sid}，这里起计时；到点还没等到 {bg:0} 就调侧车 /close。
   // 超时可用环境变量 PA_BG_STOP_MS 覆盖（测试时调成 15 秒，不用真等两分钟）。
   const PA_BG_STOP_MS = Math.max(5000, Number(process.env.PA_BG_STOP_MS || 120000));
-  const __paBgTimers = new Map();   // sid -> {timer, at, stream}
+  const __paBgTimers = globalThis.__paBgTimers || (globalThis.__paBgTimers = new Map());   // sid -> {timer, at, stream}
   function paBgArm(sid, stream) {
     if (!sid) return;
     try {
@@ -7391,6 +7391,34 @@ async function handler(req, res) {
       __paBgTimers.clear();
     } catch (e) { }
   }
+
+  // 2026-11-14（P4 兜底二 · 心跳）：客户端进后台那一瞬的 {bg:1} 如果正好因为网络抖动丢了，
+  // 上面的计时器根本不会启动 → 又变成"关了还在传"。这里用页面本来就有的 30 秒 [wc264-diag]
+  // 当心跳：某个会话超过 PA_DIAG_TIMEOUT_MS 没有任何 diag → 认为客户端已经冻死/断了 → 主动关会话。
+  // 正常观看时 30 秒一条，绝不会误杀（默认 180 秒 = 连续丢 6 条才触发）。
+  // ⚠ 这段代码在 **HTTP 请求处理函数**里（每个请求都会执行一遍），所以状态必须挂 globalThis
+  // 并做一次初始化守卫：否则每个请求都 new 一个 Map / 建一个 setInterval，
+  // 心跳记录永远对不上号，长时间运行还会不断堆积定时器（2026-11-14 实测踩到）。
+  const PA_DIAG_TIMEOUT_MS = Math.max(60000, Number(process.env.PA_DIAG_TIMEOUT_MS || 180000));
+  const __paLastDiag = globalThis.__paLastDiag || (globalThis.__paLastDiag = new Map());   // sid -> 最后一条 diag 的时间
+  if (!globalThis.__paDiagSweep) globalThis.__paDiagSweep = setInterval(() => {
+    try {
+      const now = Date.now();
+      for (const kv of __paLastDiag) {
+        const sid = kv[0], ts = kv[1];
+        if (now - ts < PA_DIAG_TIMEOUT_MS) continue;
+        __paLastDiag.delete(sid);
+        console.log('[rtc264-stop] 原因=diag-timeout-' + Math.round(PA_DIAG_TIMEOUT_MS / 1000) + 's sid=' + sid);
+        try {
+          fetch('http://127.0.0.1:' + RTC264_PORT + '/close', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sid: sid }), signal: AbortSignal.timeout(2000)
+          }).catch(() => { });
+        } catch (e) { }
+      }
+    } catch (e) { }
+  }, 30000);
+  if (globalThis.__paDiagSweep.unref) globalThis.__paDiagSweep.unref();
   if (url.pathname === '/wc264-diag') {
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
     let b = '';
@@ -7414,6 +7442,12 @@ async function handler(req, res) {
           const _stream = Number(m.stream) === 2 ? 2 : 1;
           if (String(m.bg) === '1') paBgArm(_sid, _stream); else paBgClear(_sid);
         }
+      } catch (e) { }
+      // 2026-11-14（P4 兜底二）：周期 diag 兼作心跳。只有**带 stats 的正常 diag** 才刷新，
+      // 纯 {bg} 上报不刷（否则"进后台报一次 bg"会被当成还活着）。
+      try {
+        const _dsid = String(m.sid || '');
+        if (_dsid && m.stats) __paLastDiag.set(_dsid, Date.now());
       } catch (e) { }
       // 2026-11-11：页面每次主动关掉 PeerConnection 都会上报原因。
       // 侧车日志只能看到 pc-closed，看不到是谁/为什么触发 —— 查"每 30 秒重连"时

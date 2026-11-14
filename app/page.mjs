@@ -3506,6 +3506,9 @@ async function rtc264Stats() {
         const body = JSON.stringify({
           on: !!_wd.on,
           hw: _wd.hw || '',
+          // 2026-11-14（P4 兜底二）：把会话 id 带上，服务端据此做"diag 心跳超时"兜底 ——
+          // 万一进后台那次 {bg:1} 请求丢了，也能靠"心跳断了"把僵尸会话关掉。
+          sid: String((RTC264 && RTC264.sid) || ''),
           stats: _wd.stats || null,
           cw: _cv ? _cv.width : 0, ch: _cv ? _cv.height : 0,
           vw: vid.videoWidth || 0, vh: vid.videoHeight || 0,
