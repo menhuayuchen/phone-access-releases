@@ -121,6 +121,31 @@ $pkgTxt = Get-Content -LiteralPath $pkgCfg -Raw -Encoding UTF8
 if ($pkgTxt -notmatch '"profile"\s*:\s*"release"') { throw '发布包的 product.config.json 里 profile 不是 release，停止' }
 Write-Host '  [OK] profile=release（实验接口不会挂载）'
 
+# 2026-11-14：二进制能力断言（HEVC 曾因用错 ffmpeg 而整条路不可用；侧车误用调试版会大 5MB）
+#   ① 发布包的 ffmpeg 必须带 h264_nvenc + hevc_nvenc + ddagrab
+#   ② 侧车应是发布构建（去符号）；带符号只告警不阻断
+$pkgFfmpeg = Join-Path $pkg 'bin\ffmpeg.exe'
+if (-not (Test-Path -LiteralPath $pkgFfmpeg)) { throw '发布包里没有 bin\ffmpeg.exe' }
+$encOut = ((& $pkgFfmpeg -hide_banner -encoders 2>&1) -join "`n")
+foreach ($need in @('h264_nvenc', 'hevc_nvenc')) {
+  if ($encOut -notmatch [regex]::Escape($need)) { throw ('ffmpeg 缺少编码器 ' + $need + '（HEVC/主路会不可用）') }
+}
+$fltOut = ((& $pkgFfmpeg -hide_banner -filters 2>&1) -join "`n")
+if ($fltOut -notmatch 'ddagrab') { throw 'ffmpeg 缺少 ddagrab 抓屏滤镜' }
+Write-Host '  [OK] ffmpeg 能力：h264_nvenc + hevc_nvenc + ddagrab'
+$pkgSide = Join-Path $pkg 'rtc-h264\rtc-h264.exe'
+if (-not (Test-Path -LiteralPath $pkgSide)) { throw '发布包里没有侧车 rtc-h264.exe' }
+$goExe = Join-Path $root 'tools\go\bin\go.exe'
+if (Test-Path -LiteralPath $goExe) {
+  # go tool nm 对"无符号"的二进制会把 "no symbols" 写到 stderr；PS5.1 在 Stop 模式下
+  # 会把原生 stderr 当成终止性错误 —— 必须临时切成 Continue，否则整个打包流程会被中断。
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { $nmOut = ((& $goExe tool nm $pkgSide 2>&1 | Out-String)) } catch { $nmOut = '' }
+  $ErrorActionPreference = $prevEap
+  if ($nmOut -match 'no symbols') { Write-Host '  [OK] 侧车为发布构建（已去符号）' }
+  else { Write-Host '  [!] 侧车仍带符号表（包会大 ~5MB；建议 -ldflags "-s -w"）' -ForegroundColor Yellow }
+} else { Write-Host '  [i] 跳过侧车符号检查：tools\go 不存在' }
 Head '8/8 出单文件安装包'
 & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'sfx\build-sfx.ps1') -DistRoot $dist -OutFile $OutFile | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'build-sfx 失败' }

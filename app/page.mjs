@@ -77,6 +77,17 @@ select { background:#24262b; color:#c9ccd1; border:1px solid #33363d; border-rad
 /* 2026-11-08：原「左边缘全屏按钮 #fsBtn」的整套定位 + body.fs 全屏模式样式已删除（功能已下线）。 */
 #img, #vid { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:none; background:#000; }
 #img.show, #vid.show { display:block; }
+/* 2026-11-13 v2.0：小窗 / 画中画模式（App 壳调 window.paMini(true)，或视口很小自动进入）。
+   把界面元素全部藏起来，只留画面（画布/视频 object-fit:contain，所以"整个远程屏幕"都看得到）。
+   ⚠ 别再按 <header> 写：2026-11-08 UI 改版后顶栏拆成了 #paTop（状态胶囊）+ #paDock（底部工具条）
+   + #paSheet（更多抽屉）+ #paHandle（右边缘把手）。按旧选择器写等于没生效 ——
+   实测画中画里还留着"「全自动」·WebRTC264 HEVC 直连…"那一行，说的就是这个 bug。 */
+body.mini #paTop, body.mini #paDock, body.mini #paHandle, body.mini #paSheet,
+body.mini #srcSheet, body.mini #zoomPop, body.mini #kbbar, body.mini #hint,
+body.mini #blk, body.mini #note, body.mini #viewReset, body.mini #loadOv,
+body.mini .paRing, body.mini .cursorDot { display:none !important; }
+body.mini { background:#000; }
+body.mini #stage { position:fixed; inset:0; flex:none; }
 #overlay { position:absolute; inset:0; z-index:5; touch-action:none; }
 #viewReset { position:absolute; left:8px; top:50%; transform:translateY(-50%); z-index:8; display:none;
              background:rgba(18,20,25,.92); color:#e8eaee; border:1px solid #4a4f5c; border-radius:18px;
@@ -529,6 +540,9 @@ body.ha-right #paHandle {
          浏览器里没有 window.paAppBridge，这个按钮保持隐藏（下面有 JS 控制）。
          用户要求：不要 App 上的浮层按钮，入口要放进页面自己的「更多」里。 -->
     <button id="appAddrBtn" style="display:none" title="修改电脑地址">改地址</button>
+    <!-- 2026-11-13 v2.0：小窗模式（App 专属入口；浏览器里若能开 documentPictureInPicture 也能用）。
+         用户要求：入口放在页面自己的「更多」里，不要 App 浮层按钮。 -->
+    <button id="appMiniBtn" style="display:none" title="小窗模式：缩成悬浮窗，边看边操作别的 App">小窗</button>
   </div>
   <select id="src" style="display:none"><option value="m-1">全部屏幕</option></select>
   <!-- 2026-11-09：断线时原来只能刷新页面；给一个明确入口 -->
@@ -610,6 +624,35 @@ const KEY = "__KEY__";
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
 const vid = document.getElementById('vid');
+// 2026-11-13：首开时不要立刻把 <video> 亮出来。以前视频轨一到就 vid.classList.add('show')，
+// 但 WebCodecs 画布随后接管、<video> 拿不到解码权，Chrome 会在空视频上画一个巨大的
+// “播放”占位（用户截图就是它），要杀进程重开才恢复。现在统一由这个函数判断：
+//   · WebCodecs 画布已接管 → 永远不亮 <video>；
+//   · <video> 真解出画面（videoWidth>0）→ 才显示；
+//   · 还没画面 → 保持隐藏，让首帧 loading 占位/黑底显示，绝不出现播放按钮。
+function showVideoWhenReady(tag) {
+  try {
+    const wc = window.__wc264;
+    if (wc && wc.on) { vid.classList.remove('show'); return; }
+    if (vid && vid.videoWidth > 0 && vid.srcObject) {
+      vid.classList.add('show');
+      vid.style.opacity = '1';
+      try { const img = document.getElementById('img'); if (img) img.classList.remove('show'); } catch (e) { }
+      return;
+    }
+  } catch (e) { }
+  try {
+    if (vid && vid.srcObject) setTimeout(function () { showVideoWhenReady(tag); }, 150);
+  } catch (e) { }
+}
+function hideVideoPlaceholder() {
+  try {
+    // 保持 display:block 让浏览器继续解码 MediaStream（display:none 会让部分机型不再解），
+    // 只用 opacity 藏起来：既不会露出空 <video> 的巨大播放占位，也不影响后续出帧。
+    vid.classList.add('show');
+    vid.style.opacity = '0';
+  } catch (e) { }
+}
 
 // ===== 2026-11-08 个性化：强调色 / 工具条把手位置 =====
 // 存 localStorage，页面一加载就应用（写 inline style，优先级高于 :root 里的默认值）。
@@ -945,6 +988,53 @@ function videoSourceSize() {
 }
 const h264 = { ws: null, ms: null, sb: null, queue: [], mime: null, okAt: 0, failTimer: null, appended: 0, supported: null, jumpTimer: null, codec: 'h264' };
 let srcTimer = null, srcSig = '';
+// 2026-11-13（C 方案）：主路主人心跳。见 hbTick() 的注释。
+var hbTimer = null;
+// 2026-11-13（双路高危项）：**所有改画质的请求都必须带 client**。
+// 服务端靠 client 判断"是不是主路主人"；不带 client 的请求以前会被当成合法改档 ——
+// 于是弱网里的第二路设备一触发 AUTOQ/降档，就把别人正在看的主路画质也改了（还会重启编码器）。
+// 这里统一补 client；如果在第二路（stream=2）再带上 stream，让改动只作用于自己那一路。
+function _qBody(obj) {
+  var b = {};
+  try { for (var k in obj) { if (Object.prototype.hasOwnProperty.call(obj, k)) b[k] = obj[k]; } } catch (e) { }
+  // 自己取 client id（不依赖 paClientId 是否在同一个 script 块里可见 —— 实测跨块调用会抛错，
+  // 结果 client 丢了、请求被服务端拒掉，页面启动时的自动画质预设就悄悄失效了）
+  var cid = '';
+  try { if (typeof paClientId === 'function') cid = paClientId() || ''; } catch (e) { }
+  if (!cid) { try { cid = localStorage.getItem('pa-client') || ''; } catch (e) { } }
+  if (!cid) {
+    try {
+      cid = 'c' + Math.random().toString(36).slice(2, 12);
+      localStorage.setItem('pa-client', cid);
+    } catch (e) { cid = 'c-nostore'; }
+  }
+  try { b.client = cid; } catch (e) { }
+  try { if (typeof RTC264 !== 'undefined' && RTC264 && RTC264.stream === 2) b.stream = 2; } catch (e) { }
+  return b;
+}
+function hbTick() {  var cid = '';
+  try { cid = (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { }
+  if (!cid) return;
+  fetch('/hb?k=' + encodeURIComponent(KEY) + '&client=' + encodeURIComponent(cid), { cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (j) {
+      if (!j || !j.ok) return;
+      var r = (typeof RTC264 !== 'undefined' && RTC264) ? RTC264 : null;
+      if (!r) return;
+      // 服务端每次心跳都会回"我现在是不是主路主人"（原来页面只在分流那一刻记一次，
+      // 主人租约转移后页面一直以为自己还是主人，改档被拒还莫名其妙）
+      if (typeof j.owner === 'boolean') r.ownsPrimary = j.owner;
+      if (j.ownerHeld && !j.owner) {
+        if (!r._ownerHinted) {
+          r._ownerHinted = 1;
+          try { setNote('主路画质现在由另一台设备控制；本机看的是同一路画面', 8000); } catch (e) { }
+        }
+      } else if (j.owner) {
+        r._ownerHinted = 0;
+      }
+    })
+    .catch(function () { });
+}
 
 // 2026-11-08：状态文字做「显示层压缩」。
 // 原始文案太长（WebRTC264 直连 · 1920x1200 · 58.4 fps · 11.6 Mbps · 缓12ms · 帧806/解804 · 收15624KB），
@@ -1050,6 +1140,11 @@ async function loadSources(force) {
 function startSourcesPolling() {
   if (srcTimer) clearInterval(srcTimer);
   srcTimer = setInterval(() => { if (!stopped) loadSources(false); }, 2000);
+  // 2026-11-13（C 方案）：主路主人心跳，3 秒一次、响应只有几十字节。
+  // 续租约 + 把"我是不是主人"刷成实时的（见 hbTick）。
+  if (hbTimer) clearInterval(hbTimer);
+  hbTimer = setInterval(function () { try { hbTick(); } catch (e) { } }, 3000);
+  try { hbTick(); } catch (e) { }
 }
 
 // 「全部屏幕」时整块虚拟桌面就是抓屏矩形；以前这里返回 null，
@@ -1327,6 +1422,9 @@ async function hqGet() {
 function hqApply(j) {
   if (!j || !j.ok) return;
   HQMODE.effFps = Number(j.fps) || 0; HQMODE.effKbps = Number(j.kbps) || 0;
+  // 2026-11-13：把服务端实际帧率上报给 Android 壳（paAppBridge），让壳按 60/90/120 切屏幕刷新；
+  // 浏览器里没有这个桥，调用直接跳过。
+  try { if (window.paAppBridge && paAppBridge.setFps) paAppBridge.setFps(Math.round(HQMODE.effFps || 0)); } catch (e) { }
   var r = j.req || {}; HQMODE.reqFps = Number(r.fps) || 0; HQMODE.reqKbps = Number(r.kbps) || 0;
   var a = j.auto || {}; HQMODE.autoFrom = Number(a.from) || 0; HQMODE.autoTo = Number(a.to) || 0; HQMODE.autoAt = Number(a.at) || 0;
   var c = j.caps || {}; var cc = c.caps || {};
@@ -1401,7 +1499,7 @@ async function hqSetMode(mode, fps, kbps) {
     HQMODE.autoStartFps = f; HQMODE.autoStartKbps = k;
     try { if (typeof AUTOQ === 'object' && AUTOQ) { AUTOQ.on = true; AUTOQ.kbps = k; } } catch (e) { }
     try { localStorage.setItem('hqAuto', '1'); } catch (e) { }
-    try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fps: f, kbps: k, auto: true }) }); } catch (e) { }
+    try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody({ fps: f, kbps: k, auto: true })) }); } catch (e) { }
     hqApply(await hqGet());
     return;
   }
@@ -1444,7 +1542,11 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   var capF = Number(jcc.maxFps || jc.fps) || 120;
   var capK = Number(jcc.maxKbps || jc.kbps) || 20000;
   if (HQMODE.autoFps) {
-    HQMODE.autoStartFps = Math.max(30, Math.min(capF, 120));
+    // 2026-11-13：切到自动时不要无视当前实际档位直接拉到 120。用户从手动 60 切自动，
+    // 原来立刻 60→120，手机吃不下又降回 90，白白重启编码器/卡两次。现在从“当前实际”
+    // 起步（首次打开服务端实际是多少就从多少开始），之后自动只降不升（见下面恢复路径）。
+    const _curF = Number(HQMODE.effFps) || Number(HQMODE.reqFps) || Number(fps) || 120;
+    HQMODE.autoStartFps = Math.max(30, Math.min(capF, 120, _curF));
   } else {
     HQMODE.lastFps = Math.max(30, Math.min(240, Math.round(Number(fps) || HQMODE.lastFps || 120)));
   }
@@ -1462,8 +1564,10 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   } catch (e) { }
   var useF = HQMODE.autoFps ? HQMODE.autoStartFps : HQMODE.lastFps;
   var useK = HQMODE.autoKbps ? HQMODE.autoStartKbps : HQMODE.lastKbps;
-  var body = { fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps };
-  if (!HQMODE.autoFps) { try { body.client = (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { } }
+  // 2026-11-14：改画质请求一律带 client（默认"全自动"以前不带 → 被服务端守卫拒绝，自动画质永远设不上）；
+  // 第二路时 _qBody 会自动补 stream:2，只改自己那一路。
+  var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps });
+
   var rj = null;
   try { rj = await (await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json(); } catch (e) { }
   if (rj && rj.shared === true) _hqSay(rj.message || '当前与他人共享主路画质，这台设备的档位不会影响别人', '#ffb454');
@@ -1559,7 +1663,7 @@ function pqStop() {
   PQ.q = [];
   for (let i = 0; i < q.length; i++) { try { q[i].frame.close(); } catch (e) { } }
   PQ.playing = false; PQ.nextAt = 0; PQ.lastDrawAt = 0;
-  if (PQ.raf) { try { cancelAnimationFrame(PQ.raf); } catch (e) { } PQ.raf = 0; }
+  if (PQ.raf) { try { cancelAnimationFrame(PQ.raf); } catch (e) { } try { clearTimeout(PQ.raf); } catch (e) { } PQ.raf = 0; }
 }
 
 // 缓冲延迟：2 个帧周期，夹在 [10ms, 45ms]。按时间而非帧数 ——
@@ -1572,7 +1676,21 @@ function pqDelayMs(periodUs) {
 
 function pqSchedule() {
   if (PQ.raf) return;
-  try { PQ.raf = requestAnimationFrame(pqTick); } catch (e) { }
+  // 2026-11-13 v2.0：小窗 / 画中画里页面可能是 hidden —— 浏览器会把 rAF 降到 1Hz 甚至停掉，
+  // 画面就冻住（今天实测过的那类"小窗里不动"）。hidden 时改用 setTimeout 兜底驱动，
+  // 16ms ≈ 60fps；只有小窗模式会走这条，正常前台仍是 rAF（保持和 vsync 对齐）。
+  var hidden = false;
+  try { hidden = !!(typeof document !== 'undefined' && document && document.hidden); } catch (e) { }
+  try {
+    if (hidden) {
+      PQ.raf = setTimeout(function () {
+        PQ.raf = 0;
+        try { pqTick(performance.now()); } catch (e) { }
+      }, 16);
+    } else {
+      PQ.raf = requestAnimationFrame(pqTick);
+    }
+  } catch (e) { }
 }
 
 // 2026-11-12：**端到端跟手度探针**（用户反馈"画面不跟手"）。
@@ -1759,6 +1877,39 @@ function pqTick() {
   //
   // 屏幕一次刷新只能显示一帧，所以**最新的那帧永远是最该显示的**：
   // 每次 rAF 取队尾，把中间的全关掉。这样每个 vsync 都有新内容，簇不再造成丢帧。
+  // 2026-11-13 灰度（?pacer=cadence）——**显示节拍锁定**。
+  // 离线模型（release-tools/pacer-cadence.mjs）实测：120Hz 屏上 60fps 内容从「容差内 72%」
+  // 提到「节拍严格度 99%」，30fps 从 76% → 97%，间隔 p50/p90 都等于 step×屏幕周期。
+  // 思路：节拍不匀的根因不是"没缓冲"，而是**用到达间隔估周期 + 到达驱动**——内容一成簇，
+  // 估出来的周期就抖，于是"该画时没到（空拍）/ 堆满了丢（超限）"。
+  // 这里改成：按「屏幕周期的整数倍」锁相位（step = round(内容周期/屏幕周期)），
+  // 每格到点就取**最新已到达的那帧**，没到就保持上一帧，**宁可少画一帧也不打乱相位**。
+  // 默认关闭：PQ.cad 为 false 时这段什么也不做，旧逻辑一行未改。
+  try {
+    if (PQ.cad == null) {
+      let _on = false;
+      try { _on = new URLSearchParams(location.search).get('pacer') === 'cadence'; } catch (e0) { }
+      if (!_on) PQ.cad = false;
+      else {
+        const _hz = (typeof _dispRate === 'number' && _dispRate > 20) ? _dispRate : 60;
+        const _step = Math.max(1, Math.round((PQ.periodUs / 1000) / (1000 / _hz)));
+        PQ.cad = { step: _step, ms: _step * (1000 / _hz), next: 0 };
+        try { console.log('pacer: cadence 模式 step=' + _step + ' 节拍=' + PQ.cad.ms.toFixed(2) + 'ms 屏幕=' + _hz + 'Hz'); } catch (e1) { }
+      }
+    }
+    if (PQ.cad) {
+      const C = PQ.cad;
+      if (!C.next) C.next = now + C.ms;
+      // 还没到这一格：保持当前画面，绝不打乱相位
+      if (now + 0.4 < C.next) { PQ.notDue++; pqSchedule(); return; }
+      // 帧没到：同样保持，不重锚（重锚会打乱节拍，这正是旧逻辑的病根之一）
+      if (!q.length) { PQ.starveN++; PQ.starved = true; pqSchedule(); return; }
+      // 到点：只留**最新**那一帧，中间的全关掉（成簇时跳帧不影响节拍）
+      while (q.length > 1) { try { q.shift().close(); } catch (e2) { } PQ.skipN++; }
+      C.next += C.ms;
+      if (now - C.next > C.ms * 2) C.next = now + C.ms;   // 长时间停摆（切后台）后重锚
+    }
+  } catch (e) { }
   const f = q.shift();   // 2026-11-12 回滚：试过"每个 vsync 取最新帧"，离线测试把 120Hz/120fps 从 120/s 打掉一半，退回原逻辑，改法待重做。
   PQ.lastDrawAt = now;
   // 跟手度结算：触摸后画出的第 2 帧作为样本（第 1 帧多半还是触摸前的旧内容）
@@ -1991,8 +2142,19 @@ const WC264 = {
         st.appendChild(c);
       }
       c.style.display = "block";
+      // 2026-11-13：画布接管后不再显示 <video>（否则空视频会露出巨大的播放按钮）。
+      try { hideVideoPlaceholder(); } catch (e) { }
       this.canvas = c;
-      this.ctx = c.getContext("2d", { alpha: false, desynchronized: true });
+      // 2026-11-13（"屏幕上有彩色横条闪烁、截图和录屏却抓不到"的根因）：
+      // 原来这里是 getContext("2d", { alpha: false, desynchronized: true })。
+      // desynchronized:true 就是"低延迟画布"：它**允许浏览器不等垂直同步就提交画布**，
+      // 也就是允许撕裂（tearing）。手机 60Hz 屏 + 60fps 流一旦相位漂了，屏幕上就会出现
+      // 一条**会来回跳动的横向撕裂带**；带子两侧分别是上一帧和这一帧，颜色不同 → 看着就是
+      // "彩色横条在闪"。而截图/录屏读的是**完整的一帧缓冲**，所以永远抓不到；
+      // 也跟分辨率/码率无关（降 2560→1920 没变化），流畅模式走 img/video 不经过这块画布，所以正常。
+      // 去掉 desynchronized 后由合成器按 vsync 提交，代价约 0~16ms 延迟，换来不撕裂。
+      // **不要为了省延迟再把它加回来**——那会把上面的现象带回来。
+      this.ctx = c.getContext("2d", { alpha: false });
       this.on = true;
       // 2026-11-11（关键修正）：重建接收端之后必须把"上一次出帧时间"重置到现在。
       // 原来没重置 → 看门狗拿着**重建前**的旧时间戳，1.2 秒后立刻又判"还在卡"，
@@ -2078,12 +2240,22 @@ const WC264 = {
     } else {
       this.ctx = null;
     }
+    // 2026-11-13：画布退场后只有在 <video> 真有画面时才亮出来；没有画面就保持隐藏，
+    // 绝不把空 <video> 的播放占位露给用户。
+    try {
+      if (!(window.__wc264 && window.__wc264.on)) setTimeout(function () { showVideoWhenReady('wc-stop'); }, 200);
+    } catch (e) { }
   }
 };
 try { window.__wc264 = WC264; } catch (e) { }
 try { window.__rtc264 = RTC264; } catch (e) { }   // 诊断/端到端测试用
 
-// ---- 丢包快速反应（2026-11-10）--------------------------------------------------
+// 2026-11-13：?wc=0 是显式的原生 <video> 路径。原生 video 的 jitterBufferDelay 本来就会
+// 缓慢涨到几百 ms，浏览器自己会追帧；以前这里拿 bufMs>=200 每 30 秒重建一次 PeerConnection，
+// 实测就是“原生视频每隔约 30 秒重连一次”的根因（wc=0 时页面根本没有 WebCodecs 可接管）。
+function wcForceOff() {
+  try { return /[?&]wc=0(&|$)/.test(location.search); } catch (e) { return false; }
+}
 // 为什么单独做一个 600ms 的轮询：原来丢包判断搭在 2 秒一次的统计里，等它发现，
 // 手机上花屏已经显示 1~2 秒了。这里只看 packetsLost/pliCount，一涨就通知 Worker
 // 停喂、等下一个关键帧（GOP 0.5 秒）。**不改任何编码参数，画质完全不受影响**，
@@ -2141,10 +2313,12 @@ async function autoqApply(kbps) {
   AUTOQ.kbps = Math.max(6000, Math.min(20000, Math.round(Number(kbps) || 12000)));
   AUTOQ.lastApply = Date.now();
   try { localStorage.setItem('hqAutoKbps', String(AUTOQ.kbps)); } catch (e) { }
-  try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kbps: AUTOQ.kbps, auto: true }) }); } catch (e) { }
+  try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody({ kbps: AUTOQ.kbps, auto: true })) }); } catch (e) { }
 }
 function autoqTick() {
   if (!AUTOQ.on) return;
+  // 全手动时用户明确不让系统动码率；只有 autoKbps=true 才允许 AUTOQ。
+  if (typeof HQMODE !== 'undefined' && !HQMODE.autoKbps) return;
   const pc = RTC264.pc;
   if (!pc || state.mode !== 'h264' || document.hidden) return;
   pc.getStats().then(function (st) {
@@ -2158,13 +2332,16 @@ function autoqTick() {
     const total = dLost + dRecv;
     if (total < 30) return;
     const loss = dLost / total;
-    if (loss > 0.03) { AUTOQ.badStreak++; AUTOQ.goodStreak = 0; }
+    // 2026-11-13（弱网实测）：阈值从 3% 提到 5%、两次改档间隔从 15 秒提到 30 秒、
+    // 每次只降 25%（原来 35%）、最低码率从 6M 提到 9M。原因：1200p 在 8~10Mbps 以下
+    // 会出现明显的"小范围颗粒闪烁"（量化噪声），而每次降档都要 kill+重启 ffmpeg。
+    if (loss > 0.05) { AUTOQ.badStreak++; AUTOQ.goodStreak = 0; }
     else if (loss < 0.005) { AUTOQ.goodStreak++; AUTOQ.badStreak = 0; }
     else { AUTOQ.goodStreak = 0; }
     const now = Date.now();
-    if (now - AUTOQ.lastApply < 15000) return;      // 降/升之间至少隔 15 秒，避免编码器反复重启
-    if (AUTOQ.badStreak >= 2 && AUTOQ.kbps > 6000) { autoqApply(AUTOQ.kbps * 0.65); AUTOQ.badStreak = 0; return; }
-    if (AUTOQ.goodStreak >= 5 && rtt < 0.15 && AUTOQ.kbps < 20000) { autoqApply(AUTOQ.kbps * 1.25); AUTOQ.goodStreak = 0; }
+    if (now - AUTOQ.lastApply < 30000) return;      // 降/升之间至少隔 30 秒，避免编码器反复重启
+    if (AUTOQ.badStreak >= 2 && AUTOQ.kbps > 9000) { autoqApply(AUTOQ.kbps * 0.75); AUTOQ.badStreak = 0; return; }
+    if (AUTOQ.goodStreak >= 8 && rtt < 0.12 && AUTOQ.kbps < 20000) { autoqApply(AUTOQ.kbps * 1.2); AUTOQ.goodStreak = 0; }
   }).catch(function () { });
 }
 setInterval(function () { try { autoqTick(); } catch (e) { } }, 4000);
@@ -2207,7 +2384,7 @@ function sendCaptureArgs(force) {
     const key = ca.mon + '|' + (ca.rect ? (ca.rect.x + ',' + ca.rect.y + ',' + ca.rect.w + ',' + ca.rect.h) : 'null');
     if (!force && key === lastCapKey) return;
     lastCapKey = key;
-    fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ca) }).catch(function () { });
+    fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody(ca)) }).catch(function () { });
   } catch (e) { }
 }
 function win264On() { try { return localStorage.getItem('win264') === '1'; } catch (e) { return false; } }
@@ -2401,10 +2578,11 @@ async function startRtc264() {
         }
         try { R.media.addTrack(e.track); } catch (err) { }
         vid.srcObject = R.media;
-        vid.classList.add('show');
-        img.classList.remove('show');
+        // 2026-11-13：先隐藏，等真正解出画面或 WebCodecs 接管；避免首开出现巨大播放占位。
+        hideVideoPlaceholder();
         vid.muted = !state.audio;
         vid.play().catch(function () { });
+        setTimeout(function () { showVideoWhenReady('track'); }, 120);
         if (state.audio) {
           try { stopPcmAudio(); } catch (err) { }
           // 2026-11-07 A/B：?audio=pcm 时清晰模式的音频改走 PCM-WS（实测比纯音频 WebRTC 少约 160ms）
@@ -2446,7 +2624,21 @@ async function startRtc264() {
       body: JSON.stringify({ sid: R.sid, type: pc.localDescription.type, sdp: pc.localDescription.sdp })
     })).json();
     if (my !== rtc264Gen) return;
-    if (!ar || !ar.ok) throw new Error('answer failed');
+    if (!ar || !ar.ok) {
+      const _err = String((ar && (ar.error || ar.message)) || 'answer failed');
+      // 2026-11-13：手机 SDP 不接受 H.265 时，侧车回 answer 失败。以前这里只重试 HEVC，
+      // 页面会一直黑屏/重连；现在明确识别为协商失败，直接回落 H.264（只落一次），
+      // 并把原因写进日志，避免用户手动切 codec。
+      if (R.codec === 'hevc') {
+        try {
+          console.warn('rtc264: HEVC answer 失败，自动回落 H.264：' + _err);
+          setNote('HEVC 协商失败，已自动切到 H.264', 6000);
+          hevcToH264('answer: ' + _err);
+          return;
+        } catch (e) { }
+      }
+      throw new Error('answer failed: ' + _err);
+    }
     try { console.log('rtc264: answer ok sid=' + R.sid); } catch (e) { }
     state.mode = 'h264';
     setStat('WebRTC264 连接中');
@@ -2545,22 +2737,106 @@ try {
 //   2) 走 HEVC 前必须能力门禁全过：rtp（SDP 能谈 H265）+ wc（WebCodecs 能配 hvc1）+ hw（有硬件解码器）；
 //   3) 任何一环没解出画面/解码器报错，3 秒内自动回 H.264，并记 10 分钟"别再试"，
 //      避免在不支持的设备上黑屏-重连死循环。
-var HEVC_FALLBACK_KEY = 'hevcOffAt';
+// 2026-11-13 修（黑屏事故后）：回落禁令原来是 sessionStorage('hevcOffAt')。Android WebView 的
+// sessionStorage 会跨进程恢复，用户强杀 App 也清不掉 → 支持 HEVC 的设备被锁死在 H.264，
+// 现象是"怎么弄都回不去 HEVC"，而且拦住时没有任何痕迹，排查极慢。三处改动：
+//   ① 改成**纯内存变量**：进程/标签页重开必然失效，不再依赖存储清理；
+//   ② 只有"确实没有硬件 HEVC（hw=0）"的设备才记 10 分钟；hw=1 的设备最多隔 30 秒再试；
+//   ③ 被拦住时写 window.__hevcBlocked，便于诊断/自动化取证。
+var HEVC_OFF_AT_MEM = 0;            // 仅内存，不落任何存储
+var HEVC_OFF_MS = 10 * 60 * 1000;   // hw=0：10 分钟内别反复试
+var HEVC_RETRY_MS = 30 * 1000;      // hw=1：最多隔 30 秒再试一次
+// 2026-11-13（HEVC 协商被拒）：getCapabilities 说能收 H265，不代表浏览器**在 answer 里真的接受**。
+// 实测安卓软件端（WebView）就是这样：能力探测 rtp=1，但侧车回 "codec is not supported by remote"
+// （answer 里没有 H265）。这种失败不是"能力不足"，也不是"等待就好"，而是**协商级终局**：
+// 再试只会把编码器切来切去（hevc→h264→hevc），画面每轮卡一下，而且日志里看起来像一直没画面。
+// 所以协商被拒单独记一条更长的窗口（30 分钟，仍然只在内存里，页面重开就重试一次）。
+var HEVC_NEG_FAIL_AT = 0;                    // 本轮会话里"协商被拒"的时刻（仅内存）
+var HEVC_NEG_FAIL_MS = 30 * 60 * 1000;       // 30 分钟内不再拿 HEVC 去撞同一堵墙
+function hevcNegFailed() {
+  return !!HEVC_NEG_FAIL_AT && (Date.now() - HEVC_NEG_FAIL_AT) < HEVC_NEG_FAIL_MS;
+}
 function hevcFallbackBlocked() {
-  try {
-    var at = Number(sessionStorage.getItem(HEVC_FALLBACK_KEY) || 0);
-    return at > 0 && (Date.now() - at) < 10 * 60 * 1000;
-  } catch (e) { return false; }
+  if (HEVC_NEG_FAIL_AT) return (Date.now() - HEVC_NEG_FAIL_AT) < HEVC_NEG_FAIL_MS;
+  if (!HEVC_OFF_AT_MEM) return false;
+  var win = __hevcCap.hw ? HEVC_RETRY_MS : HEVC_OFF_MS;
+  return (Date.now() - HEVC_OFF_AT_MEM) < win;
 }
 function markHevcFallback(why) {
-  try { sessionStorage.setItem(HEVC_FALLBACK_KEY, String(Date.now())); } catch (e) { }
-  try { console.log('hevc: 已记回落（' + why + '），10 分钟内不再尝试'); } catch (e) { }
+  HEVC_OFF_AT_MEM = Date.now();
+  // 只有"侧车明确说对端不支持这个 codec"才算协商级终局。
+  // 注意别把普通失败也锁 30 分钟：answer 失败还可能是 503（编码器没起来）、sid 对不上等，
+  // 那些是短时故障，用下面的 30 秒/10 分钟窗口就够了。
+  var _w = String(why || '');
+  if (_w.indexOf('answer') === 0 && /codec is not supported by remote|unsupported codec/i.test(_w)) HEVC_NEG_FAIL_AT = Date.now();
+  try { console.log('hevc: 已记回落（' + why + '），' + (HEVC_NEG_FAIL_AT ? '协商被拒，30 分钟' : (__hevcCap.hw ? '30 秒' : '10 分钟')) + '内不再尝试'); } catch (e) { }
 }
 function hevcCapReady() {
   return !!(__hevcCap.rtp && __hevcCap.wc && __hevcCap.hw);
 }
 function hevcCapText() {
   return 'rtp=' + (__hevcCap.rtp | 0) + ' wc=' + (__hevcCap.wc | 0) + ' hw=' + (__hevcCap.hw | 0) + ' done=' + (__hevcCap.done | 0);
+}
+// 2026-11-14：设置 →「画质与流量」里的 HEVC 状态 + 「重试 HEVC」按钮。
+// 只做两件事：读状态、清掉内存里的回落限制后重连。**不自动重试、不动编码参数**。
+window.__hevcState = function () {
+  try {
+    var now = Date.now();
+    var left = 0;
+    if (HEVC_NEG_FAIL_AT) left = HEVC_NEG_FAIL_MS - (now - HEVC_NEG_FAIL_AT);
+    else if (HEVC_OFF_AT_MEM) left = (__hevcCap.hw ? HEVC_RETRY_MS : HEVC_OFF_MS) - (now - HEVC_OFF_AT_MEM);
+    var cur = "";
+    try { cur = (window.__rtc264 && window.__rtc264.codec) || ""; } catch (e) { }
+    return {
+      caps: { wc: __hevcCap.wc | 0, hw: __hevcCap.hw | 0, main10: __hevcCap.main10 | 0, rtp: __hevcCap.rtp | 0, done: __hevcCap.done | 0 },
+      ready: hevcCapReady(), blocked: hevcFallbackBlocked(), negFail: !!HEVC_NEG_FAIL_AT,
+      retryInMs: left > 0 ? left : 0, codec: cur
+    };
+  } catch (e) { return { caps: {}, ready: false, blocked: false, retryInMs: 0, codec: "" }; }
+};
+window.__paHevcRetry = function () {
+  try {
+    if (!hevcCapReady()) return { ok: false, why: "这台设备不支持 HEVC（" + hevcCapText() + "）" };
+    HEVC_OFF_AT_MEM = 0; HEVC_NEG_FAIL_AT = 0;
+    var r = window.__rtc264;
+    if (r && r.codec === "hevc" && r.pc && r.pc.connectionState === "connected") return { ok: true, already: true };
+    if (typeof rtc264Retry !== "function") return { ok: false, why: "页面还没准备好，稍后再试" };
+    rtc264Retry("manual-hevc-retry");
+    return { ok: true };
+  } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
+};
+function hevcRowBind(box) {
+  try {
+    var st = box.querySelector("#hevcState");
+    var msg = box.querySelector("#hevcMsg");
+    var btn = box.querySelector("#hevcRetry");
+    if (!st || !msg || !btn) return;
+    function paint() {
+      try {
+        var s = window.__hevcState();
+        var cur = s.codec === "hevc" ? "HEVC" : (s.codec === "h264" ? "H.264" : "未连接");
+        st.textContent = cur + (s.blocked ? "（HEVC 已暂停）" : "");
+        st.style.color = s.codec === "hevc" ? "#8CE58C" : (s.blocked ? "#ffb454" : "#c9ccd1");
+        if (s.blocked) {
+          msg.textContent = "HEVC 遇到问题后页面自动停用了它" + (s.retryInMs > 0 ? ("（约 " + Math.ceil(s.retryInMs / 1000) + " 秒后会自动再试）") : "") + "；网络恢复后可以点右边按钮立刻重试";
+        } else if (!s.ready) {
+          msg.textContent = "本机不支持 HEVC（" + JSON.stringify(s.caps) + "），只能用 H.264";
+        } else if (s.codec === "hevc") {
+          msg.textContent = "正在用 HEVC（更省流量、更清晰）";
+        } else {
+          msg.textContent = "本机支持 HEVC，当前是 H.264；点右边可切回 HEVC";
+        }
+      } catch (e) { }
+    }
+    paint();
+    btn.addEventListener("click", function (ev) {
+      try { ev.preventDefault(); ev.stopPropagation(); } catch (e) { }
+      var r = window.__paHevcRetry() || {};
+      if (r.already) { msg.textContent = "当前已经在用 HEVC 了"; return; }
+      if (r.ok) { msg.textContent = "已清掉限制，正在重连 HEVC…（大约 2~6 秒）"; try { setNote("正在重试 HEVC…", 4000); } catch (e) { } setTimeout(paint, 2500); }
+      else { msg.textContent = "重试失败：" + (r.why || "未知原因"); }
+    });
+  } catch (e) { }
 }
 function waitHevcCap(ms) {
   return new Promise(function (resolve) {
@@ -2578,7 +2854,12 @@ async function resolveSessionCodec(st) {
   try { explicit = String(new URLSearchParams(location.search).get('codec') || '').toLowerCase(); } catch (e) { }
   var want = 'h264';
   if (explicit === 'hevc') want = 'hevc';
-  else if (explicit !== 'h264' && st && st.codec === 'hevc') want = 'hevc';
+  // 2026-11-13：原来用 st.codec（**正在跑的**编码器）判断意图 —— 编码器一旦被降级成 h264，
+  // 之后每个新页面都跟着要 h264 → 自锁，支持 HEVC 的设备也回不去。
+  // 现场实证：设备 hevc=1/1/1/1 却反复 assign stream=1 hevc → switch-to-h264 死循环、
+  // 最后两台都挤在 H.264 第二路、甚至没画面。改成看**配置意图** st.codecDefault；
+  // 能不能真用 HEVC 仍由下面的能力门禁（rtp/wc/hw）把关，不支持 HEVC 的设备照样回落。
+  else if (explicit !== 'h264' && st && (st.codecDefault || st.codec) === 'hevc') want = 'hevc';
   if (want !== 'hevc') return 'h264';
   // 探测是异步的：用户可能页面一打开就点「清晰」，等它 0.9 秒
   await waitHevcCap(900);
@@ -2587,7 +2868,23 @@ async function resolveSessionCodec(st) {
     try { setNote('这台设备不支持 HEVC（' + hevcCapText() + '），继续用 H.264', 6000); } catch (e) { }
     return 'h264';
   }
-  if (hevcFallbackBlocked()) return 'h264';
+  if (hevcFallbackBlocked()) {
+    // 被拦住必须留痕：今天黑屏排查慢，就是因为这里静默返回 h264、日志里一点线索都没有
+    try {
+      window.__hevcBlocked = {
+        why: hevcNegFailed() ? 'neg-rejected' : 'fallback-window',
+        cap: hevcCapText(), at: Date.now(), memAt: HEVC_OFF_AT_MEM, negAt: HEVC_NEG_FAIL_AT
+      };
+      console.log('hevc: 被拦住（' + (hevcNegFailed() ? '上次协商被拒，30 分钟内不再试' : '回落窗口内') + '，' + hevcCapText() + '），这次用 H.264');
+      // 协商被拒是"设备/内核不接受 H265"，得让用户看懂，否则只会觉得"画质上不去"。
+      // 每次页面只提示一次，避免重连时刷屏。
+      if (hevcNegFailed() && !window.__hevcNegNoted) {
+        window.__hevcNegNoted = 1;
+        setNote('这台设备的浏览器不接受 H.265，已继续用 H.264（30 分钟内不再尝试）', 8000);
+      }
+    } catch (e2) { }
+    return 'h264';
+  }
   return 'hevc';
 }
 
@@ -2735,7 +3032,13 @@ async function rtc264Stats() {
       //     并且限流 60 秒一次，避免变成"重连风暴"。
       const _wc0 = window.__wc264;
       if (_wc0 && _wc0.lastFrameAt) {
-        if (_wc0.on) _wcBufOverride = Math.max(0, Date.now() - _wc0.lastFrameAt);
+        if (_wc0.on) {
+          _wcBufOverride = Math.max(0, Date.now() - _wc0.lastFrameAt);
+          // 2026-11-13：这个值 = "现在 − 上一帧到达时刻"，主线程帧回调一停（后台标签页被浏览器节流）
+          // 就会涨成几十万毫秒，HUD 上显示成"缓 375828ms"这种天文数字，纯误报。
+          // 超过 3 秒就说明这个数不可信，干脆不用它（回落到 jitterBufferDelay 那一栏）。
+          if (_wcBufOverride > 3000) _wcBufOverride = -1;
+        }
         try {
           const _wc = _wc0;
           const _R = window.__rtc264 || {};
@@ -2889,7 +3192,32 @@ async function rtc264Stats() {
         // 写进会话后整段画质就低了一档 —— 根因根本不是设备能力。
         const _thrNow = (typeof _pqThrottled === 'function') ? _pqThrottled() : false;
         const _need2 = !_hidden && !_thrNow && !_warm && _dispLow && _avgDraw > 0 && _avgDraw < _in * 0.92;
-        if (((_need && _rsHot) || _need2) && !RTC264.downshifting && _now - (RTC264.lastDown | 0) > 90000) {
+        // 2026-11-13（弱网"自动降档风暴"）：
+        // 实测 8% 丢包时 90 秒内连降 7 档、每次都 kill+重启 ffmpeg，解码器重建 31 次 —— 比丢包本身还伤。
+        // 三条保护：
+        //   ① **网络坏的时候不许把"出帧不足"算成设备吃不下**（丢包/断链会让画出率掉下来）；
+        //   ② 每个页面会话最多自动降 2 档（降档要重启编码器，代价极高）；
+        //   ③ 每次降档之间至少 90 秒（原来就有，但如果被重连重置就会失效，改成用不随重连清空的累计值）。
+        let _netLossy = false;
+        try {
+          const _lw = window.__wc264 || {};
+          const _lostNow = Number(_lw.lost || 0);
+          const _gapsNow = Number((_lw.stats && _lw.stats.gaps) || 0);
+          if (RTC264._nlAt === undefined) { RTC264._nlAt = _now; RTC264._nlLost = _lostNow; RTC264._nlGaps = _gapsNow; }
+          if (_now - (RTC264._nlAt | 0) >= 5000) {
+            const _dLost = _lostNow - (RTC264._nlLost | 0);
+            const _dGaps = _gapsNow - (RTC264._nlGaps | 0);
+            if (_dLost >= 2 || _dGaps > 0) RTC264._nlBadUntil = _now + 15000;   // 15 秒内不怪设备
+            RTC264._nlAt = _now; RTC264._nlLost = _lostNow; RTC264._nlGaps = _gapsNow;
+          }
+          _netLossy = _now < (RTC264._nlBadUntil | 0);
+        } catch (e) { }
+        const _autoDowns = Number(window.__autoDowns | 0);
+        // 2026-11-13（用户实测）：全手动模式下仍然被自动降档 → 用户看到"我开的是全手动，它还自己跳"。
+        // 手动就是手动：只有 autoFps=true 才允许自动升降；真实解码错误仍走 HEVC 回落/重连，不走这里。
+        const _autoFpsOn = (typeof HQMODE !== 'undefined') && HQMODE.autoFps === true;
+        if (_autoFpsOn && !_netLossy && _autoDowns < 2 && ((_need && _rsHot) || _need2) && !RTC264.downshifting && _now - (RTC264.lastDown | 0) > 90000) {
+          window.__autoDowns = _autoDowns + 1;   // 跨重连累计，别让重连把它清零
           RTC264.downshifting = true;
           RTC264.lastDown = _now;
           RTC264.goodTicks = 0;
@@ -2911,7 +3239,7 @@ async function rtc264Stats() {
               // 刷新页面 / 手动选画质就回到用户想要的值。
               const rj = await (await fetch('/h264-quality', {
                 method: 'POST', headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ fps: next, auto: true })
+                body: JSON.stringify(_qBody({ fps: next, auto: true }))
               })).json();
               // 审查 P1-2：基线必须用**服务端实际生效的值**回填（原来写的是降档前的 cur，
               // 导致恢复判据（next 必须大于当前值）永远达不到、_need 长期误判为真 → 可能二次误降）。
@@ -2935,7 +3263,12 @@ async function rtc264Stats() {
     try {
       const _w2 = window.__wc264;
       const _in2 = Number(RTC264.inFps) || 0;
-      if (_w2 && _w2.on && _in2 > 0 && RTC264.dw && RTC264.dw.length >= 8) {
+      const _autoFpsOn2 = (typeof HQMODE !== 'undefined') && HQMODE.autoFps === true;
+      // 2026-11-13（用户实测）：自动模式在好网也会 60→120→90 来回升/降，每次重启编码器造成
+      // 1.2 秒级停摆 + 大量 cfg/sps/PLI。自动现在只降不升：一旦降过档就稳定在当前档，
+      // 想升画质由用户手动选择。保留这段代码，将来需要“会升”的自动再打开开关。
+      const _autoUpEnabled = false;
+      if (_autoUpEnabled && _autoFpsOn2 && _w2 && _w2.on && _in2 > 0 && RTC264.dw && RTC264.dw.length >= 8) {
         const _now2 = Date.now();
         const _avg2 = RTC264.dw.reduce(function (a, b) { return a + b; }, 0) / RTC264.dw.length;
         const _stable = _avg2 >= _in2 * 0.9 && !(_now2 - (_w2._rsAt | 0) < 20000);
@@ -2962,7 +3295,7 @@ async function rtc264Stats() {
               setStat('解码跟得上了，恢复到 ' + next + 'fps…');
               const rj = await (await fetch('/h264-quality', {
                 method: 'POST', headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ fps: next, auto: true })
+                body: JSON.stringify(_qBody({ fps: next, auto: true }))
               })).json();
               // 审查 P1-2：用服务端实际生效值回填基线；已回到用户要的档就不再算"降档中"，
               // 否则恢复路径会一直挂着、反复尝试。
@@ -3003,7 +3336,7 @@ async function rtc264Stats() {
       // 之前没排除，于是每 30 秒被误判"缓冲过高"触发一次 rtc264Retry ——
       // 用户看到的"经常黑屏重启"，侧车日志里就是每 29 秒一次 pc-closed。
       const _wcActive = !!(window.__wc264 && window.__wc264.on);
-      if (!_wcActive && bufMs >= 200 && !RTC264.resyncing && _now - (RTC264.lastResync || 0) > 30000) {
+      if (!_wcActive && !wcForceOff() && bufMs >= 200 && !RTC264.resyncing && _now - (RTC264.lastResync || 0) > 30000) {
         RTC264.resyncing = true;
         RTC264.lastResync = _now;
         setStat('缓冲过高，正在同步…');
@@ -3336,6 +3669,22 @@ async function rtc264AudioStart() {
     sig.onclose = function () { if (A.audioPc === pc) { A.audioPc = null; A.audioSig = null; } };
   } catch (e) { rtc264AudioStop(); }
 }
+// 2026-11-13（App 壳 v1.7）：音量键调"本机播放音量"。
+// 壳里按音量键 → evaluateJavascript('window.paVolumeStep(±1)'): 返回 0~1 表示调成功，
+// 返回 -1 表示页面不支持（壳会回落到系统音量）。这样音量键只改"这一路画面的声音"，
+// 不会顺手改掉手机里别的 App 的音量。
+window.__paVol = 1;
+window.paVolumeStep = function (d) {
+  try {
+    var v = Number(window.__paVol);
+    if (!(v >= 0 && v <= 1)) v = 1;
+    v = Math.max(0, Math.min(1, v + (Number(d) > 0 ? 0.1 : -0.1)));
+    window.__paVol = v;
+    // WebRTC 音频是挂在 <video muted=false> 上播的，调它的 volume 就是调这一路声音
+    try { if (typeof vid !== 'undefined' && vid) vid.volume = v; } catch (e) { }
+    return v;
+  } catch (e) { return -1; }
+};
 function applyRtc264Audio() {
   if (!RTC264.pc) return;
   vid.muted = !state.audio;
@@ -3380,7 +3729,10 @@ function hevcToH264(why) {
       body: JSON.stringify({ hevcFallback: R.hevcFallback, hevcCap: __hevcCap }), cache: 'no-store'
     }).catch(function () { });
   } catch (e) { }
-  h264.codec = 'h264';
+  // 2026-11-13：原来这里硬写 'h264'，等于"一次失败永久降级"——用户批评的正是这点：
+  // 设备明明是 hevc=1/1/1/1，重启后也再拿不到 HEVC。改成清空，让下一次 startH264()
+  // 重新走 resolveSessionCodec()（按配置意图 codecDefault + 能力门禁重新判定）。
+  h264.codec = '';
   // 2026-11-12：codec 变了必须重新问一次走哪一路 —— 否则 20 秒内的 stream-pick 结果会被复用，
   // 这台设备还按 stream=1 发 h264 offer，主路被别人 HEVC 占着时又拿到 HEVC 会话，回落打转。
   try { R.streamAt = 0; R.pickedCodec = ''; } catch (e) { }
@@ -3485,10 +3837,29 @@ document.addEventListener('visibilitychange', function () {
   R.attempts = 0;
   startRtc264();
 });
+// 2026-11-13：WS/WebCodecs 兜底（H.264）也要有顶部画质数据。
+// 用户实测：HEVC 回落 H.264 后 HUD 没有分辨率/帧率/码率，看起来像“没数据”。
+function updateWsHud() {
+  try {
+    if (!hud || state.mode !== 'h264') return;
+    const now = Date.now();
+    if (!h264.hudAt) { h264.hudAt = now; h264.hudBytes = h264.wsBytes || 0; return; }
+    const dt = (now - h264.hudAt) / 1000;
+    if (dt < 1) return;
+    const bytes = h264.wsBytes || 0;
+    const mbps = (bytes - (h264.hudBytes || 0)) * 8 / dt / 1e6;
+    h264.hudBytes = bytes; h264.hudAt = now;
+    const w = h264.useTrack ? (vid.videoWidth || 0) : (h264.canvas ? h264.canvas.width : 0);
+    const h = h264.useTrack ? (vid.videoHeight || 0) : (h264.canvas ? h264.canvas.height : 0);
+    const fps = Number(h264.fps) || 0;
+    hud.textContent = 'H.264 直连 · ' + (w && h ? (w + 'x' + h) : '连接中') + ' · '
+      + (fps > 0.05 ? fps.toFixed(1) + ' fps' : '…') + (mbps > 0 ? ' · ' + mbps.toFixed(1) + ' Mbps' : '');
+  } catch (e) { }
+}
 async function startH264() {
   stopRtc264('switch-to-h264');                       // 从 WebRTC264 切回来时先收掉 RTC 会话，避免两路同时解码
   try { syncWin264(); } catch (e) { }  // 单窗口采集开关：切到清晰模式时把当前窗口/全屏重新告诉服务端
-  try { sendCaptureArgs(true); } catch (e) { }   // 显示器序号 + 裁剪矩形（副屏必须切 output_idx）
+  try { sendCaptureArgs(false); } catch (e) { }   // 显示器序号 + 裁剪矩形；2026-11-14：不再强制（force=true 会每次重连都重复下发）
   let st = null;
   try { st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })).json(); } catch (e) { st = null; }
   h264.wt = (st && st.wt) || null;
@@ -3543,9 +3914,10 @@ async function startH264() {
       h264.track = gen;
       h264.writer = gen.writable.getWriter();
       vid.srcObject = new MediaStream([gen]);
-      vid.classList.add('show');
+      hideVideoPlaceholder();
       vid.muted = !state.audio;
       vid.play().catch(function () { });
+      setTimeout(function () { showVideoWhenReady('ws-track'); }, 150);
       h264.useTrack = true;
       h264.dispN = 0; h264.dispFps = 0; h264.dispAt = Date.now();
       if (vid.requestVideoFrameCallback) {
@@ -3587,7 +3959,7 @@ async function startH264() {
           h264.frames++;
           h264.fpsN++;
           const now = Date.now();
-          if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; }
+          if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; try { updateWsHud(); } catch (e) { } }
         } catch (e) { try { frame.close(); } catch (e2) { } }
         return;
       }
@@ -3607,7 +3979,7 @@ async function startH264() {
           h264.frames++;
           h264.fpsN++;
           const now = Date.now();
-          if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; }
+          if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; try { updateWsHud(); } catch (e) { } }
         } finally { try { f.close(); } catch (e) { } }
       });
     },
@@ -3642,7 +4014,7 @@ async function startH264() {
   h264.ws = sock;
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
-    try { if (ev && ev.data && typeof ev.data !== 'string') { window.__net = window.__net || { ws: 0, rtc: 0, mjpeg: 0 }; window.__net.ws += (ev.data.byteLength || 0) + 9; } } catch (e) { }
+    try { if (ev && ev.data && typeof ev.data !== 'string') { window.__net = window.__net || { ws: 0, rtc: 0, mjpeg: 0 }; window.__net.ws += (ev.data.byteLength || 0) + 9; h264.wsBytes = (h264.wsBytes || 0) + (ev.data.byteLength || 0); } } catch (e) { }
     if (typeof ev.data === 'string') {
       let m = null;
       try { m = JSON.parse(ev.data); } catch (e) { }
@@ -3808,7 +4180,8 @@ async function restartRtc() {
     }
   }
   img.classList.remove('show');
-  vid.classList.add('show');
+  hideVideoPlaceholder();
+  setTimeout(function () { showVideoWhenReady('rtc-a'); }, 200);
   setStat('WebRTC 连接中…');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(proto + '//' + location.host + '/rtc?k=' + encodeURIComponent(KEY));
@@ -4034,6 +4407,65 @@ btnCrisp.addEventListener('click', async () => {
     try { if (window.paCloseSheet) window.paCloseSheet(); } catch (e3) { }
   });
 })();
+
+// 2026-11-13 v2.0：小窗模式入口（放在「更多」里）。
+//   · App 壳：调用桥的 floatWindow()，由壳把**当前这块 WebView**搬进系统悬浮窗（不重连、不重编码）；
+//   · 浏览器：Chrome 116+ 有 documentPictureInPicture —— 把 #stage 搬进系统画中画窗口；
+//     不支持就提示用 App。
+(function () {
+  var b = null;
+  try { b = document.getElementById('appMiniBtn'); } catch (e) { return; }
+  if (!b) return;
+  var br = null;
+  try { br = window.paAppBridge || null; } catch (e) { }
+  var canApp = !!(br && typeof br.floatWindow === 'function');
+  var canBrowser = !!(window.documentPictureInPicture && typeof window.documentPictureInPicture.requestWindow === 'function');
+  if (!canApp && !canBrowser) { try { b.style.display = 'none'; } catch (e) { } return; }
+  try { b.style.display = ''; } catch (e) { }
+  b.addEventListener('click', function (e) {
+    e.preventDefault(); e.stopPropagation();
+    try { if (window.paCloseSheet) window.paCloseSheet(); } catch (e2) { }
+    if (canApp) { try { br.floatWindow(); return; } catch (e3) { } }
+    try { paMiniWindow(); } catch (e4) { }
+  });
+})();
+
+// 浏览器侧：把画面区搬进"文档画中画"窗口（Chrome 116+）。关窗口时自动搬回原位。
+var __paMiniWin = null;
+function paMiniWindow() {
+  var stage = null;
+  try { stage = document.getElementById('stage'); } catch (e) { }
+  if (!stage) return;
+  if (!(window.documentPictureInPicture && window.documentPictureInPicture.requestWindow)) {
+    try { setNote('小窗模式需要 App 版（电脑浏览器需 Chrome 116+）', 6000); } catch (e) { }
+    return;
+  }
+  if (__paMiniWin) { try { __paMiniWin.close(); } catch (e) { } return; }
+  var parent = stage.parentNode, next = stage.nextSibling;
+  window.documentPictureInPicture.requestWindow({ width: 480, height: 300 }).then(function (w) {
+    __paMiniWin = w;
+    try {
+      // 把当前页的所有样式表复制进画中画窗口，否则 #stage 的定位/尺寸样式全丢
+      var all = document.querySelectorAll('style, link[rel="stylesheet"]');
+      for (var i = 0; i < all.length; i++) { try { w.document.head.appendChild(all[i].cloneNode(true)); } catch (e) { } }
+      w.document.body.style.cssText = 'margin:0;background:#000;overflow:hidden';
+      w.document.body.className = 'mini';
+      w.document.body.appendChild(stage);
+      document.body.classList.add('mini');
+      w.addEventListener('pagehide', function () {
+        try {
+          if (next && next.parentNode) next.parentNode.insertBefore(stage, next);
+          else if (parent) parent.appendChild(stage);
+        } catch (e) { }
+        document.body.classList.remove('mini');
+        __paMiniWin = null;
+        try { updateMiniMode(); } catch (e) { }
+      });
+    } catch (e) { try { w.close(); } catch (e2) { } }
+  }).catch(function (e) {
+    try { setNote('小窗打开失败：' + (e && e.message ? e.message : e), 6000); } catch (e2) { }
+  });
+}
 
 // 2026-11-11：全屏常驻入口（实测：不会提高刷新率，但面积更大、去掉浏览器工具栏、锁横屏）
 (function () {
@@ -4822,11 +5254,39 @@ overlay.addEventListener('pointermove', (e) => {
   // 凭空多 0~28ms 延迟（外接鼠标那条早去掉了，触屏这条漏了）。
   {
     lastMoveSent = now;
-    const p = toScreen(q.x, q.y);
-    queue({ t: 'move', x: p.x, y: p.y });
+    // 2026-11-13：单指拖动不连贯。浏览器会把两次 rAF 之间的多个 pointermove 合并成一个事件，
+    // 只发最后一个点会让电脑上的光标“跳着走”。这里把 getCoalescedEvents() 里的中间点也发出去，
+    // 让远程光标轨迹和手指一致（队列内部仍按 8ms 批量，不会打爆网络）。
+    // 2026-11-13：单指拖动连贯性（只读实测：整链不丢点、跟手 p50 10ms，但注入端 12.8% 相邻点
+    // 坐标重复，峰值 591 点/秒被 input.exe 的同步写盘放大）。两处改动：
+    //   ① 相邻同坐标不再重复发（计数在 window.__inStat 里，便于回归对比）；
+    //   ② 补点发完后**一定再发当前点** —— 原来在补点分支里没发当前点，最多白搭一帧位置。
+    // 去重状态挂在 ptr 上（每次 pointerdown 新建），所以不会跨手势误去重。
+    const _sendMove = function (sx, sy) {
+      try { window.__inStat = window.__inStat || { sent: 0, dup: 0 }; } catch (e0) { }
+      if (ptr._lsx === sx && ptr._lsy === sy) { try { window.__inStat.dup++; } catch (e1a) { } return; }
+      ptr._lsx = sx; ptr._lsy = sy;
+      try { window.__inStat.sent++; } catch (e1b) { }
+      queue({ t: 'move', x: sx, y: sy });
+    };
+    let _pts = null;
+    try { _pts = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null; } catch (e2) { _pts = null; }
+    if (_pts && _pts.length) {
+      const _start = Math.max(0, _pts.length - 32);
+      for (let _i = _start; _i < _pts.length; _i++) {
+        const _ce = _pts[_i];
+        try {
+          const _q = layoutPoint(_ce.clientX, _ce.clientY);
+          const _p = toScreen(_q.x, _q.y);
+          _sendMove(_p.x, _p.y);
+        } catch (e3) { }
+      }
+    }
+    // 当前点必发（补点里若已包含它，_sendMove 会去重，不会重复注入）
+    try { const _cur = toScreen(q.x, q.y); _sendMove(_cur.x, _cur.y); } catch (e4) { }
     // 触屏本地预测：手指拿到哪，光标立刻跟到哪，不等电脑回传
     if (window.__paExp && window.__paExp.real) {
-      try { if (window.__paCurLocal) window.__paCurLocal(p.x, p.y); } catch (e) { }
+      try { if (window.__paCurLocal) window.__paCurLocal(toScreen(q.x, q.y).x, toScreen(q.x, q.y).y); } catch (e) { }
     }
     hideMouseCur();
   showDot(q.x, q.y);
@@ -5323,6 +5783,27 @@ syncViewportHeight();
 addEventListener('resize', syncViewportHeight);
 addEventListener('orientationchange', syncViewportHeight);
 if (window.visualViewport) window.visualViewport.addEventListener('resize', syncViewportHeight);
+// 2026-11-14：小窗 / 画中画模式（**只允许显式进入**）。
+//   · App 壳进画中画/悬浮窗时调 window.paMini(true)，退出调 false；
+//   · 浏览器"文档画中画"由 paMiniWindow 自己给 body 加 mini 类。
+//   ⚠ 不再按视口尺寸自动判断：上一版用 innerWidth < 420 判"小窗"，
+//     而手机竖屏 CSS 宽度本来就只有 360~412 —— 所有手机浏览器一打开工具条就被藏掉，
+//     这个 bug 已经随 v1.0.23 发到用户手里（事故）。以后只认显式调用。
+window.__paMiniForce = null;
+function updateMiniMode() {
+  try {
+    document.body.classList.toggle("mini", window.__paMiniForce === true);
+  } catch (e) { }
+}
+window.paMini = function (on) {
+  window.__paMiniForce = (on === true || on === "true");
+  updateMiniMode();
+};
+// resize 只在"强制模式"下重新应用，避免浏览器文档画中画里被误关掉
+addEventListener("resize", function () { if (window.__paMiniForce !== null) updateMiniMode(); });
+updateMiniMode();
+
+updateMiniMode();
 function bindImg(el) {
   el.addEventListener('load', () => { imgOkAt = Date.now(); setStat(state.lowBw ? '低频画面（' + Math.round(1000 / LOWBW_MS) + ' 帧/秒 · ' + lowBwWidth() + ' 宽）' : '直播中'); });
   el.addEventListener('error', () => { if (!stopped && state.mode === 'mjpeg') setTimeout(() => startMjpeg(), 1200); });
@@ -8693,8 +9174,10 @@ bindImg(img);
     body += setSection('许可证（可选）', licenceInner(lic));
 
     // 页面版本：放在设置最上面，一眼能看到（排查"新旧页面"问题时第一步就看它）
+    let _appVer = '';
+    try { if (window.paAppBridge && paAppBridge.version) _appVer = ' · 软件端 ' + paAppBridge.version(); } catch (e) { }
     body += '<div style="color:#4f5561;font-size:10.5px;margin:-2px 0 10px">页面版本 ' + PA_PAGE_VER
-      + ' · 电脑端 ' + escHtml(lic.version || '—') + '</div>';
+      + ' · 电脑端 ' + escHtml(lic.version || '—') + _appVer + '</div>';
     // 机器码（可复制）
     body += setSection('这台电脑的机器码',
       '<div style="color:#868c96;font-size:12.5px;margin-bottom:8px">换许可证、报修时把这一串发给卖家</div>'
@@ -8852,6 +9335,11 @@ bindImg(img);
       + '<label style="display:flex;align-items:center;gap:8px;margin-top:10px;color:#c9ccd1;font-size:12.5px;cursor:pointer">'
       + '<input type="checkbox" id="hqWin"> 单窗口采集（实验：只传选中的窗口，被挡住也能抓；约 10–30fps）</label>'
       + '<div id="hqMsg" style="font-size:12.5px;color:#868c96;margin-top:8px"></div>'
+      + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:#9aa0aa">'
+      + '<span>编码：<b id="hevcState">—</b></span>'
+      + '<button id="hevcRetry" style="background:#1f2a3a;color:#bcd4ff;border:1px solid #2d4a6e;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">重试 HEVC</button>'
+      + '</div>'
+      + '<div id="hevcMsg" style="font-size:11.5px;color:#6b7078;margin-top:4px;line-height:1.6"></div>'
   + '<div id="hqCap" style="font-size:11.5px;color:#6b7078;margin-top:6px;line-height:1.6"></div>');
 
     // 个性化（许可证功能；未授权显示锁定说明与购买入口）
@@ -8947,6 +9435,7 @@ bindImg(img);
       + '</div>' + body;
 
     const box = openSheet('设置', body, 'setClose');
+    try { hevcRowBind(box); } catch (e) { }
 
     // 页签切换：只切 .setSec[data-tab] 的显隐，卡片内部的元素（含事件绑定）一直活着
     (function bindSetTabs() {
@@ -10037,6 +10526,20 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
       more.classList.toggle('on', on);
       more.textContent = on ? '收起' : '更多';
     }
+    // 2026-11-14：给 App 壳的返回键用（页面里有抽屉/键盘/弹层时先关它们，别直接弹 App 菜单）。
+    window.paCloseSheet = function () { try { setOpen(false); return true; } catch (e) { return false; } };
+    window.paBackPressed = function () {
+      try {
+        var closed = false;
+        try { if (window.paCloseSheet && window.paCloseSheet()) closed = true; } catch (e) { }
+        var ids = ["srcSheet", "zoomPop", "kbbar", "cmdbar"];
+        for (var i = 0; i < ids.length; i++) {
+          var el = document.getElementById(ids[i]);
+          if (el && el.classList && el.classList.contains("on")) { el.classList.remove("on"); closed = true; }
+        }
+        return closed;
+      } catch (e) { return false; }
+    };
     more.addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
       setOpen(!sheet.classList.contains('on'));
@@ -10068,7 +10571,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-13.6';
+export const PAGE_VER = '2026-11-14.6';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

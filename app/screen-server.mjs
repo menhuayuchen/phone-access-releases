@@ -351,7 +351,11 @@ const DEVICE_CAPS = {
   2: { maxFps: 30, maxKbps: 8000, maxWidth: 1280 }     // 采集不可用 / 缺组件
 };
 function deviceCapsFor(level) {
-  if (level <= 0) return { maxFps: fpsCap, maxKbps: kbpsCap, maxWidth: CAP_W };
+  // 2026-11-13（2560 选不了的第二个坑）：原来 maxWidth 用的是 **CAP_W（当前发送宽度）**，
+  // 于是"发送宽度一旦被压到 1920，设备上限就变成 1920，之后请求 2560 永远被 clamp 回 1920"，
+  // 自己把自己锁死。设备上限应该看**物理采集宽度** CAPTURE_W（能抓多大），
+  // 发送宽度只是当前选择（CAP_W 仍然是它的上界）。
+  if (level <= 0) return { maxFps: fpsCap, maxKbps: kbpsCap, maxWidth: CAPTURE_W };
   return DEVICE_CAPS[level] || DEVICE_CAPS[2];
 }
 // 把当前画质压回设备能承受的范围（只在超限时动，返回是否改过）
@@ -1305,14 +1309,14 @@ function h264Stop() {
       if (!h264.killPending) return;
       try { proc.kill('SIGKILL'); } catch { }
       h264.killPending = false;
-      if (h264.startQueued && h264AnyViewer()) { h264.startQueued = false; h264Start(); }
+      if (h264.startQueued && (h264AnyViewer() || (h264.offerPending | 0) > 0)) { h264.startQueued = false; h264Start(); }
     }, 2500);
     proc.once('exit', () => {
       clearTimeout(t);
       h264.killPending = false;
       // 只有"确实有观众在等"才兑现排队的那次启动；否则会出现
       // stop→exit→start→stop 每 5 秒空转一轮（2026-11-05 晚踩过）
-      if (h264.startQueued && h264AnyViewer()) { h264.startQueued = false; h264Start(); }
+      if (h264.startQueued && (h264AnyViewer() || (h264.offerPending | 0) > 0)) { h264.startQueued = false; h264Start(); }
     });
   }
   h264.initInfo = null;
@@ -1363,7 +1367,23 @@ function h264Ensure(wantCodec, force) {
     setTimeout(_kickSwitch, 250);
     return;
   }
-  if (h264.killPending) { h264.startQueued = true; return; }
+  if (h264.killPending) {
+    h264.startQueued = true;
+    // 2026-11-13：切帧率/切 codec 后旧 ffmpeg 还没退干净时页面就发 offer。以前这里只排队，
+    // 而 h264Stop 的 exit 回调要“有观众”才启动 → 页面等 init 超时 → 503，手机一直连不上。
+    // 现在主动等旧进程退出后兑现这次启动（即使侧车会话还没建立）；offer 最终没成的话，
+    // 编码器空闲仍由 45 秒看门狗收掉。
+    let _kickTries = 0;
+    const _kickStart = () => {
+      if (h264.proc || h264.killPending) {
+        if (++_kickTries < 25) setTimeout(_kickStart, 250);
+        return;
+      }
+      if (h264.startQueued) { h264.startQueued = false; h264Start(); }
+    };
+    setTimeout(_kickStart, 250);
+    return;
+  }
   h264Start();
 }
 
@@ -1394,9 +1414,17 @@ async function offerSessionCodec(desired) {
   const needSwitch = !h264.proc || (H264_CODEC !== desired);
   // 这次 offer 本身就是"马上要有人看"：立刻清空空闲计时，别让 5 秒轮询把刚起的编码器停掉。
   rtc264IdleSince = 0;
-  try { h264Ensure(desired, noOtherViewer); } catch { }
-  // 切 codec 要 kill+重启 ffmpeg，耗时长一些；同 codec 只要等第一段 moov。
-  const ii = await waitInit(needSwitch ? 5000 : 2500);
+  // 2026-11-13：切帧率/切 codec 时 offer 会撞上 h264Stop 的退出窗口。给这次 offer 记一个
+  // pending 标记：h264Stop 的 exit 回调看到它就会兑现排队的启动，不再出现 503。
+  h264.offerPending = (h264.offerPending | 0) + 1;
+  let ii = null;
+  try {
+    try { h264Ensure(desired, noOtherViewer); } catch { }
+    // 切 codec 要 kill+重启 ffmpeg，耗时长一些；同 codec 只要等第一段 moov。
+    ii = await waitInit(needSwitch ? 5000 : 2500);
+  } finally {
+    h264.offerPending = Math.max(0, (h264.offerPending | 0) - 1);
+  }
   if (!ii) {
     return { error: (h264.proc || h264.killPending) ? 'codec-init-timeout' : 'encoder-unavailable' };
   }
@@ -1411,7 +1439,19 @@ async function offerSessionCodec(desired) {
         spropPps: ii.sprop.pps,
         profileId: ii.sprop.profile,
         levelId: ii.sprop.level,
-        tierFlag: ii.sprop.tier,
+        // 2026-11-13：SDP 里**只报 Main tier（tier-flag=0）**，即使 NVENC 的 SPS 是 High tier。
+        // 为什么：这台机器的 NVENC 在 1920x1200@60/20Mbps 下会自动选 L5.0 + **High tier**
+        // （日志里的 hvc1.1.6.**H**150.90），而 hvcC 的 tier 位会被原样写进 fmtp → tier-flag=1。
+        // 实测（安卓 Chrome 155 + App 的 WebView，同机）：对 tier-flag=1 的 H265 offer，
+        // 浏览器直接回 `m=video 0`（整条视频 m-line 拒掉）+ `codec is not supported by remote`；
+        // 同一个浏览器对 tier-flag=0 的同码流 offer 全部接受并能解出帧（隔离探针，见
+        // .p1-avsync/hevc-neg/report-*.json）。桌面 Chrome 两种都接受，所以只在手机上发作。
+        // 影响面：tier 只是 SDP 里的协商提示，真正的解码参数来自 SPS/hvcC（WebCodecs 的
+        // description 和码流里的参数集），SDP 报 Main 不会让解码器按 Main 去解 High 的流。
+        // 想从根上改成 Main tier 得给 NVENC 显式指定 -level（只给 -tier main 会被 NVENC 忽略，
+        // 实测仍然出 High），但固定 level 会让 2560x1600@120 这类高档位直接 "Invalid Level"，
+        // 所以这里只在 SDP 层收敛，编码器不动。
+        tierFlag: '0',
       },
     };
   }
@@ -1879,6 +1919,17 @@ function h264WantDual() {
   if (Date.now() < dualFailUntil) return false;     // 刚失败过，熔断中
   return true;
 }
+
+// 2026-11-13：第二路"现在真的能不能跑"。和 h264WantDual() 的区别：这里**不要求 S2.profile**
+// （调用方刚准备设它），只看硬条件。返回空串=能跑，否则是"不能跑的原因"。
+function s2WhyNot() {
+  if (!H264_ENABLED) return 'H.264 通道未启用';
+  if (H264_WIN > 0) return '单窗口采集不支持两路';
+  if (h264TemporarilyUnavailable()) return '编码器暂时不可用';
+  if (Date.now() < dualFailUntil) return '两路刚失败过，熔断中 ' + Math.ceil((dualFailUntil - Date.now()) / 1000) + 's';
+  return '';
+}
+function s2CanRun() { return !s2WhyNot(); }
 
 function s2EnsureFmp4Pipe(cb) {
   if (s2PipeSrv && s2PipeSrv.listening) { try { if (cb) cb(); } catch { } return; }
@@ -2449,15 +2500,44 @@ function claimPrimary(cid) {
   if (isNew || watching) PRIMARY_OWNER.at = Date.now();
   return PRIMARY_OWNER.client;
 }
+// 2026-11-13（C 方案实测问题修复）：
+// 主人租约原来只认"60 秒内有过 offer"，但页面**稳定观看时不会重复发 offer** →
+// 60 秒后租约过期，新设备一进来就能把主路抢走。实测两台 HEVC 设备会互相抢主人，
+// 每次抢到都要重设档位（不同就重启编码器），原来那位画面卡一下。
+// 现在加一条**心跳**：页面每 2~3 秒带 client 请求一次（/hb 或任意带 client 的请求），
+// 这里只记"最近见过这台设备"，归属判定不变；租约窗口放宽到 10 分钟。
+const CLIENT_SEEN = new Map();      // clientId -> 最后一次心跳时间
+function noteClientSeen(cid) {
+  const c = String(cid || '').slice(0, 40);
+  if (!c) return;
+  const now = Date.now();
+  if (CLIENT_SEEN.size > 64) { for (const [k, v] of CLIENT_SEEN) { if (now - v > 3600 * 1000) CLIENT_SEEN.delete(k); } }
+  CLIENT_SEEN.set(c, now);
+}
 function primaryOwnerAlive() {
   if (!PRIMARY_OWNER.client) return false;
-  // 2026-11-12：主路归属改成**认"真的在观看"**（以 WebRTC offer 为准）。
-  // 事故：压测客户端每 6 秒认领一次主路、但一次都没观看，靠"认领即刷新"永久霸占，
-  // 结果真正在看的手机被挤到第二路 → 每次它重连都要重建一次编码器（压测里伴随卡顿）。
+  // ① 心跳优先：**30 秒**内见过主人 = 它在看。
+  //    页面每 3 秒心跳一次，30 秒足够宽松；不能用太长——实测：一个已经关掉的页面（或任何人
+  //    拿它的 id 调一次 /hb）会让"死主人"显得还活着 → HEVC-capable 的新设备被挤到第二路(H264)，
+  //    主路反而空着。30 秒窗口能把死主人及时释放。
+  const seen = CLIENT_SEEN.get(PRIMARY_OWNER.client) || 0;
+  if (Date.now() - seen < 30 * 1000) return true;
+  // ② 原有判据：最近 60 秒内真的建过观看会话
   const watching = (LAST_WATCH.client === PRIMARY_OWNER.client) && (Date.now() - LAST_WATCH.at < 60000);
   if (watching) return true;
-  // 只认领不观看的"主人"：最多 20 秒就失效，让真正在看的设备能接管
+  // ③ 只认领不观看的"主人"：最多 20 秒就失效，让真正在看的设备能接管
   return Date.now() - PRIMARY_OWNER.at < 20 * 1000;
+}
+// 2026-11-13：**走第二路的设备不可能是主路主人**。实测踩到：一台只能收 H264 的设备曾拿过主路
+// 归属，后来被分到第二路，但它仍占着"主人"身份 → 后面 HEVC-capable 的设备来要主路时被判成
+// "主人还在"，只能拿第二路（H264），主路反而空着没人用。凡是分到第二路/走回落路径的，先撤掉认领。
+function releasePrimaryIf(cid) {
+  try {
+    if (cid && PRIMARY_OWNER.client === cid) {
+      PRIMARY_OWNER.client = '';
+      PRIMARY_OWNER.at = 0;
+    }
+  } catch { }
 }
 function s2BudgetFps(w, fps) {
   // 两路合计像素预算：主路当前的像素率 + 第二路请求的像素率不能超预算
@@ -2479,21 +2559,29 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
   // 这是"全局默认 HEVC、H.264 只作设备不支持时回落"能同时服务两类设备的关键：
   // H.264-only 设备走第二路（S2 本来就是 H.264），主路 HEVC 不动。
   const wantCodec = (opts && opts.codec === 'h264') ? 'h264' : 'hevc';
-  const mainHevcLive = !!(opts && opts.mainHevcLive);
-  if (wantCodec === 'h264' && H264_CODEC === 'hevc' && (mainHevcLive || S2.status.sessions > 0)) {
-    if (!S2.profile) {
-      // 用主路同档做第二路：不为回落设备单独调档，避免两路参数不同反复重建主编码器
-      S2.profile = { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS };
+  // 2026-11-13 修（H.265/H.264 与两路的关系）：
+  // 以前这里要求 `mainHevcLive || S2 已有会话` —— 页面根本不上报 mainHevcLive，S2 也还没起来，
+  // 于是**单设备时永远进不来**：只收 h264 的设备被分到主路 → 主编码器被从 HEVC 切成 H.264 →
+  // 正在看 HEVC 的人被拖黑/抖动，页面下一轮又想要 HEVC → 再切回去，来回折腾。
+  // 现在只要主路是 HEVC、这台设备只收 h264，就**一律走第二路**（第二路本来就是 H.264），
+  // 主路 HEVC 一动不动。第二路真跑不起来（单窗口采集 / 编码器不可用 / 刚熔断）才退回共享主路，
+  // 并且把原因写清楚。
+  if (wantCodec === 'h264' && H264_CODEC === 'hevc') {
+    if (s2CanRun()) {
+      if (!S2.profile) {
+        // 用主路同档做第二路：不为回落设备单独调档，避免两路参数不同反复重建主编码器
+        S2.profile = { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS };
+      }
       S2.codecFallback = true;
-      s2StartSidecar();
-    } else {
-      S2.codecFallback = true;
+      if (!S2.ownerClient || Date.now() - (S2.ownerAt || 0) > 90 * 1000) { S2.ownerClient = cid; }
+      S2.ownerAt = Date.now();
+      releasePrimaryIf(cid);   // 走第二路的设备不能占着主路主人（否则会把 HEVC 设备挤到第二路）
+      try { s2StartSidecar(); } catch { }
+      console.log('rtc264: [第二路] 主路 HEVC，这台设备只收 h264 → 走第二路（client=' + (cid || '-') + '）');
+      try { s2StartEncoder(); } catch { }
+      return { stream: 2, reason: 'codec-fallback', owner: false, profile: S2.profile };
     }
-    if (!S2.ownerClient || Date.now() - (S2.ownerAt || 0) > 90 * 1000) { S2.ownerClient = cid; }
-    S2.ownerAt = Date.now();
-    console.log('rtc264: [第二路] codec 回落：主路 HEVC，本设备走 H.264 第二路（client=' + (cid || '-') + '）');
-    try { s2StartEncoder(); } catch { }
-    return { stream: 2, reason: 'codec-fallback', owner: false, profile: S2.profile };
+    console.log('rtc264: [第二路] 不可用（' + s2WhyNot() + '）→ 这台只收 h264 的设备退回共享主路，主编码器会切 H.264');
   }
   // 总开关关闭：所有设备共享主路。第一台成为主人（可改档位），其余只读。
   if (!PER_SESSION_Q) {
@@ -2525,6 +2613,7 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
       try { s2StopAll('第二路档位与主路相同，改用主路（省一份 GPU 编码）'); } catch { }
       return { stream: 1, reason: 'merge-to-primary', owner: false, profile: null };
     }
+    releasePrimaryIf(cid);   // 同上：一直在第二路看的设备，也不该占着主路主人
     return { stream: 2, reason: 'my-second', owner: false, profile: S2.profile || null };
   }
   // 第二路空着 → 给这台设备单开
@@ -2533,6 +2622,7 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
     const p = s2ApplyProfile(want.w, Math.min(want.fps, fps2), want.kbps);
     S2.ownerClient = cid;
     S2.ownerAt = Date.now();
+    releasePrimaryIf(cid);   // 同上：拿到第二路就不再是主路主人
     return { stream: 2, reason: 'new-second', owner: false, profile: p };
   }
   // 第三台及以后 / 弱机 / 第二路被别人占着 → 共享主路（但**不许改**主路档位）
@@ -4801,45 +4891,65 @@ function updatePublicState() {
   };
 }
 
-// 2026-11-08 安全加固：统一响应头
-//   · referrer-policy：页面第一次用 ?k=密钥 打开，禁止浏览器把带密钥的地址当 Referer 发出去
-//   · x-frame-options + CSP frame-ancestors：禁止被第三方页面嵌套（防"点一下鼠标"式诱导操作）
-//   · nosniff：防 MIME 嗅探把响应当脚本执行
-//   · CSP：只允许本源资源；页面本身用内联脚本/样式，所以 script/style 需 'unsafe-inline'
-//   · 页面无 eval / new Function / blob worker（实测确认），CSP 可以开得比较紧
+// 2026-11-13（"不是网络的卡顿"根因，CPU profile 定位）：
+// 这段原来**每个 HTTP 请求**都干两件重活：
+//   ① `os.networkInterfaces()` —— Windows 上是同步系统调用（GetAdaptersAddresses），
+//      网络适配器变化 / Wi-Fi 漫游 / Tailscale 重连时能卡几百毫秒甚至更久；
+//   ② `lanIpsNow()` —— 缓存超过 5 秒就 **spawn 一次 PowerShell**（Get-NetAdapter…），冷启动 0.5~2 秒。
+// 页面每秒都在轮询 `/h264-status`、`/sources`，等于持续不断地起 PowerShell → 整机 CPU 和
+// Node 事件循环一起被拖住，日志里就是 `[lag] 事件循环卡了 1.4~2.3 秒` + `[ps] 超时`。
+// 实测 profile（3 分钟）：`os.networkInterfaces()` 自身累计 2.7s、spawn 累计 1.0s。
+// 现在：CSP 整串缓存 60 秒，只在启动时和定时器里算 —— **请求路径上零系统调用、零进程**。
+let _cspHeaderVal = '';
+let _cspComputing = false;
+function computeCspHeader() {
+  const connectSrc = ["'self'", 'ws:', 'wss:'];
+  const lanSet = new Set();
+  // 只用已经算好的局域网 IP 缓存（不触发 PowerShell）：CSP 里那条 47989 探测白名单
+  // 只影响页面的"局域网探测"，晚几十秒生效没有任何影响。
+  try { for (const ip of (_lanIps && _lanIps.ips) || []) lanSet.add(String(ip)); } catch { }
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      if (/vmware|virtualbox|vEthernet|vbox|hyper-v|loopback|tailscale|wsl|docker|bluetooth|tap|tun/i.test(name)) continue;
+      for (const a of (ifs[name] || [])) {
+        if (!a || a.family !== 'IPv4' || a.internal) continue;
+        if (/^169\.254\./.test(a.address) || /^100\./.test(a.address)) continue;
+        if (/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) lanSet.add(a.address);
+      }
+    }
+  } catch { }
+  for (const ip of lanSet) {
+    const s = String(ip || '').trim();
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) connectSrc.push('http://' + s + ':47989');
+  }
+  return "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+    + "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+    + 'connect-src ' + connectSrc.join(' ') + "; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'";
+}
+function refreshCspHeaderAsync() {
+  if (_cspComputing) return;
+  _cspComputing = true;
+  setImmediate(() => {
+    try { _cspHeaderVal = computeCspHeader(); } catch { }
+    _cspComputing = false;
+  });
+}
 function applyHardeningHeaders(res) {
   try {
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('x-frame-options', 'DENY');
     res.setHeader('referrer-policy', 'no-referrer');
-    // 2026-11-08：手机端要探测「同 Wi-Fi 地址」能不能连（fetch http://<LAN IP>:47989）。
-    // CSP 默认 connect-src 只有自身 + ws，会把这个探测拦成 "Failed to fetch"，用户会误以为地址坏了。
-    // 这里只把本机当前局域网 IP 的 47989 端口加进白名单，不放开任意 http 源。
-    const connectSrc = ["'self'", 'ws:', 'wss:'];
-    // 用同步枚举兜底：服务刚启动时 lanIpsNow() 的缓存还是空的，异步刷新赶不上这一次请求。
-    const lanSet = new Set();
-    try { for (const ip of lanIpsNow()) lanSet.add(String(ip)); } catch { }
-    try {
-      const ifs = os.networkInterfaces();
-      for (const name of Object.keys(ifs)) {
-        if (/vmware|virtualbox|vEthernet|vbox|hyper-v|loopback|tailscale|wsl|docker|bluetooth|tap|tun/i.test(name)) continue;
-        for (const a of (ifs[name] || [])) {
-          if (!a || a.family !== 'IPv4' || a.internal) continue;
-          if (/^169\.254\./.test(a.address) || /^100\./.test(a.address)) continue;
-          if (/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(a.address)) lanSet.add(a.address);
-        }
-      }
-    } catch { }
-    for (const ip of lanSet) {
-      const s = String(ip || '').trim();
-      if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) connectSrc.push('http://' + s + ':47989');
-    }
-    res.setHeader('content-security-policy',
-      "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
-      + "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-      + 'connect-src ' + connectSrc.join(' ') + "; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'");
+    // 请求路径上只读一个字符串；没算好就先不设 CSP（其余三个头照旧），
+    // 定时器 60 秒内一定会补上（启动时 1.2 秒也算一次）。
+    if (_cspHeaderVal) res.setHeader('content-security-policy', _cspHeaderVal);
+    else refreshCspHeaderAsync();
   } catch (e) { }
 }
+setTimeout(() => { try { refreshCspHeaderAsync(); } catch { } }, 1200);
+setInterval(() => { try { refreshCspHeaderAsync(); } catch { } }, 60000).unref?.();
+// 模块加载时先算一次（启动一次 os.networkInterfaces，几毫秒），保证第一个请求就带 CSP。
+try { _cspHeaderVal = computeCspHeader(); } catch { }
 async function handler(req, res) {
   applyHardeningHeaders(res);
   const url = new URL(req.url, 'http://localhost');
@@ -4882,6 +4992,8 @@ async function handler(req, res) {
   }
 
   // 跨站写请求一律拒绝（Origin 与 Host 不一致）。读请求不强制，兼容命令行/本地脚本。
+  // 2026-11-13：任何带 client 的请求都算一次"这台设备还在"的心跳（主人租约靠它续命）。
+  try { const _cid = String(url.searchParams.get('client') || ''); if (_cid) noteClientSeen(_cid); } catch { }
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
     const originHdr = String(req.headers.origin || '');
     if (originHdr) {
@@ -6392,10 +6504,15 @@ async function handler(req, res) {
       // 2026-11-07 诊断：页面会把自身版本（PA_PAGE_VER）带上来。查到 old / 空 就说明
       // 手机在用缓存里的旧页面——旧页面的信令/通道逻辑和新服务端不匹配，表现就是
       // 「流畅能用、清晰黑屏」。这里落一条日志，排障时先看它。
+      // 2026-11-13：**每次 offer 都记一行**（含 UA）。为什么不只在版本不一致时记：
+      // HEVC 协商失败到底是哪个端（安卓 App 的 WebView 的 UA 带 "wv"、手机 Chrome 不带、
+      // 桌面 Chrome 是 Windows UA）必须一眼看出来，否则只能靠猜客户端。
       try {
         const pv = String(url.searchParams.get('pv') || '');
-        const ua = String(req.headers['user-agent'] || '').slice(0, 60);
-        if (!pv || pv !== PAGE_VER) console.log('rtc264: 页面版本=' + (pv || '(空/旧页面)') + ' ua=' + ua + (pv && pv !== PAGE_VER ? '（与本机 ' + PAGE_VER + ' 不一致）' : ''));
+        const ua = String(req.headers['user-agent'] || '').slice(0, 90);
+        const cl = String(url.searchParams.get('client') || '').slice(0, 24);
+        console.log('[rtc264-offer] 请求 codec=' + wantCodec + ' client=' + (cl || '-') + ' pv=' + (pv || '(空)')
+          + (pv === PAGE_VER ? '' : '（与本机 ' + PAGE_VER + ' 不一致）') + ' ua=' + (ua || '-'));
       } catch { }
     }
     const chunks = [];
@@ -6404,6 +6521,22 @@ async function handler(req, res) {
     req.on('end', async () => {
       try {
         const body = Buffer.concat(chunks);
+        // 2026-11-13：HEVC 协商失败的取证。侧车只会回一句
+        // "unable to start track, codec is not supported by remote"，
+        // 但**浏览器 answer 里到底有没有 H265** 才是判"客户端不接受 H265"还是"我们 offer 写得不对"的关键。
+        // 这里把 answer 的关键行（m=/rtpmap/fmtp/mid/方向）压成一行记下来，再记侧车的回应。
+        let ansDump = '';
+        if (targetPath === '/answer') {
+          try {
+            const a = JSON.parse(String(body) || '{}');
+            const sdp = String(a.sdp || '');
+            const key = sdp.split(/\r?\n/).filter((l) => /^(m=|a=rtpmap|a=fmtp|a=mid|a=recvonly|a=sendrecv|a=inactive)/.test(l)).join(' | ');
+            ansDump = 'ua=' + String(req.headers['user-agent'] || '-').slice(0, 90)
+              + ' sid=' + String(a.sid || '-').slice(0, 16)
+              + ' sdp=' + sdp.length + 'B 含H265=' + (/H265|HEVC/i.test(sdp) ? 1 : 0)
+              + ' [' + key.slice(0, 420) + ']';
+          } catch (e0) { ansDump = 'answer 解析失败: ' + String((e0 && e0.message) || e0); }
+        }
         // C 方案（2026-11-11）：页面用 ?stream=2 表示"我要走第二路"。
         // 第二路没起来就退回主路（宁可共享也不能黑屏）。
         const wantStream = Number(url.searchParams.get('stream')) === 2;
@@ -6436,6 +6569,47 @@ async function handler(req, res) {
           method: targetPath === '/offer' ? 'POST' : (req.method || 'POST'),
           headers: { 'content-type': 'application/json', 'content-length': sendBody.length }
         }, (resp) => {
+          // 2026-11-13：/offer 也留痕 —— 只记 codec 和关键 SDP 行（m=/rtpmap/fmtp/mid）。
+          // 为什么必须记：HEVC 的 fmtp（尤其 tier-flag / level-id / sprop）到底发了什么，
+          // 是判断"安卓为什么拒 H265"的唯一证据；只记长度等于什么都不知道。
+          if (targetPath === '/offer') {
+            const ob = [];
+            let obLen = 0;
+            resp.on('data', (c) => { if (obLen < 16384) { ob.push(c); obLen += c.length; } });
+            resp.on('end', () => {
+              const txt = Buffer.concat(ob).toString('utf8');
+              let key = '', oc = '';
+              try {
+                const j = JSON.parse(txt);
+                oc = String(j.codec || '');
+                key = String(j.sdp || '').split(/\r?\n/).filter((l) => /^(m=|a=rtpmap|a=fmtp|a=mid)/.test(l)).join(' | ');
+              } catch { }
+              console.log('[rtc264-offer] 回应 codec=' + (oc || '?') + ' [' + key.slice(0, 420) + ']');
+              try {
+                res.writeHead(resp.statusCode || 502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+                res.end(txt || '{}');
+              } catch { }
+            });
+            return;
+          }
+          // 2026-11-13：/answer 要把侧车的回应读出来记日志（成功/失败原因），再原样回给页面。
+          // 其它路径仍然直接 pipe（offer 的 SDP 几百字节到几 KB，不需要留痕）。
+          if (targetPath === '/answer') {
+            const ab = [];
+            let abLen = 0;
+            resp.on('data', (c) => { if (abLen < 8192) { ab.push(c); abLen += c.length; } });
+            resp.on('end', () => {
+              const txt = Buffer.concat(ab).toString('utf8');
+              let ok = false, er = '';
+              try { const j = JSON.parse(txt); ok = !!j.ok; er = String(j.error || ''); } catch { }
+              console.log('[rtc264-answer] ' + (ok ? '成功' : '失败(' + er + ')') + ' | ' + ansDump);
+              try {
+                res.writeHead(resp.statusCode || 502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+                res.end(txt || '{}');
+              } catch { }
+            });
+            return;
+          }
           res.writeHead(resp.statusCode || 502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
           resp.pipe(res);
         });
@@ -7001,11 +7175,34 @@ async function handler(req, res) {
       // C 方案：共享主路的设备（不是主路主人）不许改主路档位，否则会把别人的画面改掉。
       // 这里**不能**只看 sessions>0 —— 没有真实会话时（对方刚刷新/刚断开）也会被钻空子改掉主路档位。
       // 只要不是主人就拒绝；主人空闲 20 秒会自动释放（primaryOwnerAlive）。
-      if (Number(m.stream) !== 2 && m.client && !s2OwnerIsPrimary(String(m.client))) {
+      // 2026-11-13（双路高危项）：原来只在 m.client 存在时才校验 —— 而页面的 **AUTOQ / 自动降档**
+      // 发的是不带 client 的请求，于是弱网里的第二路设备一触发自适应就把主路画质改掉、还重启编码器。
+      // 现在：**任何改画质的字段**（fps/kbps/width/qf/ir）都必须带一个"有资格"的 client：
+      //   · stream:2 → 必须是这一路的主人（不能改别人的第二路）；
+      //   · 其它     → 必须是主路主人。
+      // 只带 mon/rect 的采集区域请求维持原样放行（那是"看哪块屏幕"的选择，不涉及画质）。
+      const _qcid = String(m.client || '');
+      const _qFields = (m.fps !== undefined || m.kbps !== undefined || m.width !== undefined
+        || m.qf !== undefined || m.ir !== undefined || m.irMs !== undefined);
+      let _qDeny = false;
+      if (_qFields) {
+        if (Number(m.stream) === 2) {
+          // 第二路：别人正占着这一路时，只有这一路的主人能改；空着就放行（页面启动时的自动预设早于分流）
+          const _other2 = !!S2.ownerClient && S2.ownerClient !== _qcid;
+          if (_other2 && !s2OwnerIsPrimary(_qcid)) _qDeny = true;
+        } else if (primaryOwnerAlive() && !s2OwnerIsPrimary(_qcid)) {
+          // 主路：只有"确实有主人在看"时才拦非主人的改档。
+          // 主路空着时必须放行 —— 页面启动时的自动画质预设比 /h264-stream-pick 更早，
+          // 那时候还没有主人，一刀切拦掉会让新会话一直用恢复出来的旧档位。
+          _qDeny = true;
+        }
+      }
+      if (_qDeny) {
         // 2026-11-11：这条拒绝原来只回 JSON、不写日志，导致用户报"两台画质被强制成同一个"时，
         // 日志里看不出到底是"开关没开"还是"这台设备被分到了共享主路"。现在留一条痕。
-        console.log('rtc264: 拒绝改档（不是主路主人 / 或 perSessionQuality 关闭）client=' + String(m.client || '-')
-          + ' stream=' + String(m.stream) + ' 请求 ' + m.width + 'x' + m.fps + '@' + m.kbps
+        console.log('rtc264: 拒绝改档（不是主路主人 / 或 perSessionQuality 关闭）client=' + (_qcid || '-')
+          + ' stream=' + String(m.stream) + ' auto=' + (m.auto === true ? '1' : '0')
+          + ' 请求 ' + m.width + 'x' + m.fps + '@' + m.kbps
           + ' 当前主路 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps'
           + (PER_SESSION_Q ? '' : '（perSessionQuality=false：所有设备共享主路，这是配置行为）'));
         qreply({ ok: true, changed: false, shared: true, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
@@ -7155,7 +7352,10 @@ async function handler(req, res) {
   if (url.pathname === '/wc264-diag') {
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
     let b = '';
-    req.on('data', (c) => { b += c; if (b.length > 2048) req.destroy(); });
+    // 2026-11-13：原来是 2048 字节 —— 现在 diag body 里有 hevc/分账/ua/stallGaps，很容易超，
+    // 实测 2579B 的 POST 会被 req.destroy() 直接断连接、一行日志都不留（诊断全丢）。
+    // 放到 8KB（远大于正常 body，仍能挡住恶意大包）。
+    req.on('data', (c) => { b += c; if (b.length > 8192) req.destroy(); });
     req.on('end', () => {
       try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end('{"ok":true}'); } catch { }
       const n = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0);
@@ -7168,11 +7368,24 @@ async function handler(req, res) {
         try { console.log('[rtc264-stop] 原因=' + String(m.stop).slice(0, 180)); } catch { }
         return;
       }
+      // 2026-11-13：HEVC 回落上报（hevcToH264 发的是一条小报文 {hevcFallback, hevcCap}）。
+      // ⚠ 判定必须收紧：**周期性 diag 的 body 里也有 hevcFallback 字段（值为空串）**，
+      // 一开始只判 `!== undefined` 把周期 diag 全劫持成 fallback 行（还打出 wc0/hw0 的假能力），
+      // 真正的 [wc264-diag] 反而一条都不打了。所以要求：非空字符串 + 没有 stats 字段。
+      if (m && typeof m.hevcFallback === 'string' && m.hevcFallback.length > 0 && !m.stats) {
+        try {
+          const c = (m.hevcCap && typeof m.hevcCap === 'object') ? m.hevcCap : {};
+          console.log('[hevc-fallback] 原因=' + String(m.hevcFallback).slice(0, 160)
+            + ' 能力=wc' + n(c.wc) + '/hw' + n(c.hw) + '/main10' + n(c.main10) + '/rtp' + n(c.rtp) + '/done' + n(c.done)
+            + ' ua=' + String(req.headers['user-agent'] || '-').slice(0, 90));
+        } catch { }
+        return;
+      }
       const s = (m.stats && typeof m.stats === 'object') ? m.stats : {};
       try {
         console.log('[wc264-diag] on=' + (m.on ? 1 : 0) + ' hw=' + String(m.hw || '-')
           + ' rtp=' + n(s.rtp) + ' dec=' + n(s.decoded) + ' drop=' + n(s.dropped)
-          + ' cfg=' + n(s.cfg) + ' sps=' + n(s.spsChanges) + ' q=' + n(s.queue)
+          + ' cfg=' + n(s.cfg) + ' sps=' + n(s.spsChanges) + ' q=' + n(s.queue) + ' ovf=' + n(s.overflowWaits)
           + ' gaps=' + (n(s.gaps)) + ' ts=' + n(s.tsEma)
           // 2026-11-11：帧到达节奏（画面"间断感"的量化）。单位 ms。
           // avg≈1000/fps 才正常；p90/max 明显偏大 + under 多 = 帧成簇到达（会看到顿一下）。
@@ -7195,7 +7408,7 @@ async function handler(req, res) {
           // 2026-11-12（傍晚）：节流/断流与真停摆分开报（压测时据"节流/隐藏"判断样本是否有效）
           + ' 节流=' + n(m.thr) + ' 隐藏=' + n(m.hid) + ' 断流长=' + n(m.starveLong) + ' 节流间隙=' + n(m.thrGaps)
           // 2026-11-12：HEVC 能力（手机端探测结果）
-          + ' hevc=' + (m.hevc ? (n(m.hevc.wc) + '/' + n(m.hevc.hw) + '/' + n(m.hevc.main10) + '/' + n(m.hevc.rtp) + (n(m.hevc.done) ? '' : '?') + (n(m.hevc.err) ? ('/e' + n(m.hevc.err)) : '')) : '?')
+          + ' hevc=' + ((function (h) { return h ? (n(h.wc) + '/' + n(h.hw) + '/' + n(h.main10) + '/' + n(h.rtp) + (n(h.done) ? '' : '?') + (n(h.err) ? ('/e' + n(h.err)) : '')) : '?'; })(m.hevc || m.hevcCap))
           // 2026-11-12：呈现循环分账（查"解码 120 只画 95"时帧去哪了）
           + ' 分账=' + (m.pq ? ('tick=' + n(m.pq.tick) + ' 未到点=' + n(m.pq.nd) + ' 空拍=' + n(m.pq.sv)
             + ' 抽帧=' + n(m.pq.sk) + ' 超限=' + n(m.pq.cap) + ' drew=' + n(m.pq.drew) + ' arr=' + n(m.pq.arr)
@@ -7487,6 +7700,23 @@ async function handler(req, res) {
     return;
   }
 
+  // 2026-11-13：C 方案心跳 + 主人归属下发（页面每 2~3 秒调一次）。
+  //   ① 服务端借此记住"这台设备还在看"（主路主人租约 10 分钟靠它续，见 primaryOwnerAlive）
+  //   ② 回 owner / ownerHeld，让页面把"我是不是主路主人"的标记刷成实时的
+  //      （原来只在分流那一刻记一次，租约转移后页面还以为自己是主人，改档被拒却不知道为什么）
+  if (url.pathname === '/hb') {
+    const c = String(url.searchParams.get('client') || '').slice(0, 40);
+    let owner = false, ownerHeld = false;
+    try {
+      owner = s2OwnerIsPrimary(c);
+      ownerHeld = !!PRIMARY_OWNER.client && PRIMARY_OWNER.client !== c && primaryOwnerAlive();
+    } catch { }
+    try {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, owner: owner, ownerHeld: ownerHeld, perSession: PER_SESSION_Q }));
+    } catch { }
+    return;
+  }
   if (url.pathname === '/sources') {
     // 这里**绝对不能**同步枚举窗口：页面每 2 秒轮询一次，一旦阻塞事件循环，
     // 音频管道读不动（听感发糊/断续）、视频 feed 停、页面探针超时判冻结后重连。
@@ -7828,7 +8058,17 @@ async function handler(req, res) {
           if (!okDate(offDate)) { bad.push('第 ' + n + ' 条：选「仅一次」要选休眠日期'); return; }
           const offAt = new Date(offDate + 'T' + offTime + ':00');
           if (isNaN(offAt.getTime())) { bad.push('第 ' + n + ' 条：休眠日期不合法'); return; }
-          if (offAt.getTime() <= Date.now()) { bad.push('第 ' + n + ' 条：休眠日期时间已经过去了'); return; }
+          if (offAt.getTime() <= Date.now()) {
+            // 2026-11-13：历史里可能留着已过期的「仅一次」规则（用户没删）。不要因为它
+            // 让整份新规则保存失败（实测旧规则 rmwdpeegn 日期已过会挡住保存）。
+            // 启用的过期规则直接跳过（下次应用时从列表消失）；停用的保留，方便用户自己删。
+            if (r && r.enabled === false) {
+              // 停用规则不参与任务创建，日期原样保留
+            } else {
+              try { console.log('[power] 跳过已过期的仅一次规则 ' + id + '（' + offDate + ' ' + offTime + '）'); } catch (e) { }
+              return;
+            }
+          }
           if (wakeTime) {
             if (wakeDate) {
               if (!okDate(wakeDate)) { bad.push('第 ' + n + ' 条：唤醒日期不合法'); return; }
@@ -8042,7 +8282,10 @@ async function handler(req, res) {
       //   1) 版本号变化会让浏览器重新 install；
       //   2) activate 时删掉所有非当前版本的 cache；
       //   3) 页面里带了 PA_PAGE_VER，设置→关于 能一眼看出是不是旧缓存。
-      "const CACHE = 'pa-shell-v3';",
+      // 2026-11-13：CACHE 名带页面版本。以前固定 pa-shell-v3，页面更新后 Service Worker
+      // 内容没变，浏览器不重装 SW，离线缓存外壳就一直是旧页面（手机设置里看到旧版本/旧布局）。
+      // 现在每次页面版本变化都会触发新 SW install，并清掉旧 cache。
+      "const CACHE = 'pa-shell-" + PAGE_VER + "';",
       "self.addEventListener('install', (e) => {",
       "  self.skipWaiting();",
       "  e.waitUntil((async () => {",

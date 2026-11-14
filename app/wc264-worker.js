@@ -32,7 +32,8 @@ const S = {
   cfg: 0,
   spsChanges: 0,
   queue: 0,
-  resyncs: 0,   // 因解码队列堆积而主动重建的次数（页面据此判断"这台设备吃不下当前码率"）
+  resyncs: 0,   // 历史字段（2026-11-14 起不再因队列堆积重建解码器，恒为 0，保留兼容）
+  overflowWaits: 0, // 队列堆积导致「停喂等关键帧」的次数（不重建解码器；弱网主要指标）
   // 2026-11-10 诊断：收到的 RTCEncodedVideoFrame.timestamp 间隔（单位是 **90kHz 刻度**，不是微秒）。
   // 90fps 正常约 1000 刻度/帧。这里只做观测，**不拿它判丢帧**（见下面 noteInTs 的说明）。
   tsDelta: 0,
@@ -242,6 +243,25 @@ function hevcSpsInfo(spsBuf) {
     level: ptl[11],
   };
 }
+// 2026-11-14 弱网专项：参数集"签名"。丢包会把 SPS/PPS 收成残包（字节不同、但其实是同一套参数集），
+// 旧逻辑拿"字节不同"就重建解码器 —— 实测 8% 丢包下 85 秒里 sps 变了 12 次，编码器其实只重启 4 次，
+// 另外 8 次是假变化，每次重建都会丢一批帧。现在改用"可解析出来的参数集签名"判断。
+let cfgSig = '';
+function paramSig() {
+  try {
+    if (!sps) return '';
+    if (codecHint === 'hevc') {
+      if (sps.length < 24) return '';                 // 太短：多半是残包
+      const si = hevcSpsInfo(sps);
+      if (!si) return '';
+      let cons = '';
+      for (let i = 0; i < si.constraint.length; i++) cons += si.constraint[i] + ',';
+      return 'h|' + si.profileIdc + '|' + si.level + '|' + si.compat + '|' + (si.tier ? 1 : 0) + '|' + cons;
+    }
+    if (sps.length < 8) return '';
+    return 'a|' + sps[1] + '|' + sps[2] + '|' + sps[3] + '|' + sps.length;
+  } catch (e) { return ''; }
+}
 function buildHvcC() {
   if (!vps || !sps || !pps) return null;
   const si = hevcSpsInfo(sps);
@@ -366,6 +386,7 @@ function createDecoder(hw) {
   decoder.configure(cfg);
   // 记住"这只解码器是按哪组参数集配的"，onEncodedFrame 里靠它发现编码器换参数了
   cfgSps = sps ? sps.slice() : null;
+  cfgSig = paramSig();
   cfgPps = pps ? pps.slice() : null;
   cfgVps = vps ? vps.slice() : null;
   decoderHw = hw || 'default';
@@ -493,9 +514,13 @@ function onEncodedFrame(data, isKey, inTs) {
   // 现有解码器是按旧 avcC/hvcC 配的，而我们在喂数据前把参数集剥掉了，解码器自己永远发现不了 ——
   // 继续喂的结果就是画面冻住（桌面硬解）或整屏花屏（手机硬解），而且计数器看着完全正常。
   // 这里必须重建解码器，等下一个关键帧重新 configure。
-  if ((sps && !bytesEq(cfgSps, sps)) || (pps && !bytesEq(cfgPps, pps)) || (vps && !bytesEq(cfgVps, vps))) {
+  const _psBytesDiffer = (sps && !bytesEq(cfgSps, sps)) || (pps && !bytesEq(cfgPps, pps)) || (vps && !bytesEq(cfgVps, vps));
+  const _psSigNow = _psBytesDiffer ? paramSig() : '';
+  // 只有"签名能解析出来、且真的和当前配置不同"才重建；残包 / 同一套参数集一律忽略。
+  if (_psBytesDiffer && _psSigNow && _psSigNow !== cfgSig) {
     if (decoder || cfgSps) {
       S.spsChanges++;
+      cfgSig = _psSigNow;
       post({ type: 'reconfig', spsChanges: S.spsChanges, cfg: S.cfg });
       try { if (decoder) decoder.close(); } catch (e0) { }
       decoder = null;
@@ -541,23 +566,19 @@ function onEncodedFrame(data, isKey, inTs) {
     if (_maxQ < 8) _maxQ = 8;
     if (_maxQ > 120) _maxQ = 120;
     if (q > _maxQ) {
-      const _nowR = performance.now();   // 用单调时钟：系统时间回拨不会让限流窗口变长
-      if (_nowR - (S.lastResyncAt | 0) < 2000) {
-        // 重建限流：2 秒内只重建一次。这段时间里直接丢帧、等到下一个关键帧再恢复，
-        // 宁可画面停一下，也不能因为反复重建把整屏变成黑的。
-        S.dropped++;
-        waitKey = true;
-        return;
+      // 2026-11-14 弱网专项（实测 8% 丢包 / 300ms RTT：解码器重建 49 次、掉帧 14%）：
+      // 旧逻辑在队列堆积时**拆掉解码器**再等关键帧；每拆一次都要重新 configure，
+      // 弱网下队列反复堆积 → 解码器反复重建 → 每次重建都丢一批帧（画面一顿一顿）。
+      // 但 HEVC/H.264 的关键帧本身就是随机接入点，**不重建解码器**也能从关键帧继续解，
+      // 所以这里改成只"停喂 + 等下一个关键帧"，解码器保持不动；
+      // 只有参数集（SPS/PPS）真的变了才重建（编码器重启，见上面的 spsChanges 分支）。
+      S.overflowWaits = (S.overflowWaits || 0) + 1;
+      const _nowO = performance.now();
+      if (_nowO - (S.lastOverflowAt | 0) > 2000) {
+        S.lastOverflowAt = _nowO;
+        post({ type: 'backlog', queue: q, waits: S.overflowWaits, max: _maxQ });
       }
-      S.lastResyncAt = _nowR;
-      S.resyncs = (S.resyncs || 0) + 1;
-      post({ type: 'resync', queue: q, resyncs: S.resyncs, max: _maxQ });
-      try { if (decoder) decoder.close(); } catch (e9) { }
-      decoder = null;
-      decoderReady = false;
-      decoderIniting = false;
       waitKey = true;
-      pendingKey = null;
       S.dropped++;
       return;
     }
@@ -628,6 +649,7 @@ function resetDecoderState() {
   tsUs = 0;
   sps = null; pps = null; vps = null;
   cfgSps = null; cfgPps = null; cfgVps = null;
+  cfgSig = '';
   hevcCodecStr = '';
   pendingKey = null;
   try { if (decoder) decoder.close(); } catch (x) { }
