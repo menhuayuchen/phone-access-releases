@@ -50,6 +50,23 @@ public class KeepAliveService extends Service {
         return null;
     }
 
+    /**
+     * 2026-11-14（P4 压测问题）：用户从最近任务划掉 App = 明确的"关闭"。
+     *
+     * 原来只有 START_STICKY：进程被划掉后服务会被系统重建，进程活着，
+     * 页面（WebView）里的 WebRTC 还在收流、每 30 秒还在上报，用户以为关了其实还在传。
+     * 生产实测：用户强杀 App 后服务端仍收到一次完整重连（answer 成功），
+     * 侧车 rtp 涨到 123 万、ffmpeg 到 19:22:51 才停。
+     *
+     * 这里主动停掉服务（Manifest 里同时加了 stopWithTask="true" 做双保险）。
+     */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        try { stopForeground(true); } catch (Throwable ignored) { }
+        try { stopSelf(); } catch (Throwable ignored) { }
+        super.onTaskRemoved(rootIntent);
+    }
+
     private void createChannel() {
         if (Build.VERSION.SDK_INT < 26) return;
         try {

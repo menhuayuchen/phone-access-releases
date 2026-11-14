@@ -88,6 +88,27 @@ public class MainActivity extends Activity {
     private int floatBottomGap = 0;          // 窗口底部透明条高度（放"蚯蚓"把手，在黑框外面）
     private WindowManager.LayoutParams floatLp;
     private boolean inFloat = false;
+    // 2026-11-14（P4 真机实测补充）：WebView 退后台时 JS 定时器会被一并暂停，
+    // 页面里那个 120 秒 setTimeout 在真机上**根本不触发**（实测：手机切后台 2 分钟，
+    // 服务端一条 page-bg-120s 都没有）。所以计时放到原生：退后台起 120 秒 → 到点让页面停流；
+    // 回前台取消计时并让页面恢复。小窗/画中画里画面是给人看的，一律不停。
+    private static final long BG_STOP_DELAY_MS = 120000L;
+    private final android.os.Handler bgStopHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable bgStopRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (web == null || inFloat || inPip) { return; }
+                if (isFinishing() || isDestroyed()) { return; }
+                web.evaluateJavascript("(window.__paBgStop&&window.__paBgStop('app-bg-120s'))", new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String r) {
+                        try { android.util.Log.i("LightScreen", "bgStop -> " + r); } catch (Throwable ignored) { }
+                    }
+                });
+            } catch (Throwable ignored) { }
+        }
+    };
     // 2026-11-14：返回键处理（先让页面关抽屉，再兜底弹 App 菜单）
     private boolean backPending = false;
     private android.os.Handler backHandler;
@@ -1046,12 +1067,68 @@ public class MainActivity extends Activity {
         try {
             if (web != null) web.evaluateJavascript("(window.paMini&&window.paMini(" + isIn + "))", null);
         } catch (Throwable ignored) { }
+        // 2026-11-14（P4 压测）：画中画同样是"人在看画面" —— 别让页面按"后台 2 分钟"停流。
+        try {
+            if (web != null) web.evaluateJavascript("window.__paKeepBgStream=" + (isIn ? "true" : "false"), null);
+        } catch (Throwable ignored) { }
     }
 
     // ================= v1.9：自带小窗（兼容没有系统画中画的机型）=================
     // 思路：不开新会话、不重连 —— 直接把当前这块 WebView 从 Activity 摘下来，
     // 放进一个 TYPE_APPLICATION_OVERLAY 悬浮窗里继续渲染；Activity 退到后台，
     // 进程靠前台服务（KeepAliveService）保活。小窗可拖动、可拖角缩放、点"⤢"收回全屏。
+    /** 2026-11-14：屏幕的**自然方向**尺寸（竖屏：宽<高）。
+     *  为什么不用 getRealMetrics：它返回的是"当前方向"的尺寸。App 强制横屏时它给 2354x1080，
+     *  而小窗最终驻留的桌面是竖屏 1080x2354 —— 用横屏尺寸校验会把越界坐标判成"合法"，
+     *  于是 x=1419 的窗口永远在屏幕右边外面（真机实测两轮都没修好，就是踩了这个）。
+     *  Resources.getSystem() 走系统配置、不随 Activity 旋转，才是窗口该待的那个坐标系。 */
+    private int[] naturalScreenSize() {
+        try {
+            android.util.DisplayMetrics sys = android.content.res.Resources.getSystem().getDisplayMetrics();
+            int a = Math.min(sys.widthPixels, sys.heightPixels);
+            int b = Math.max(sys.widthPixels, sys.heightPixels);
+            if (a > 0 && b > 0) return new int[]{ a, b };
+        } catch (Throwable ignored) { }
+        return new int[]{ 1080, 2340 };
+    }
+
+    /** 2026-11-14（真机：小窗"已开启"但看不见）：把悬浮窗位置拉回屏幕内（按自然方向坐标）。
+     *  根因：窗口坐标按创建时的方向算（横屏 x=1419），退到桌面变竖屏(宽 1080)后直接出屏。 */
+    private void clampFloatToScreen() {
+        try {
+            if (!inFloat || floatLp == null || floatWm == null || floatRoot == null) return;
+            int[] ns = naturalScreenSize();
+            int maxX = Math.max(0, ns[0] - floatLp.width);
+            int maxY = Math.max(0, ns[1] - floatLp.height);
+            int nx = Math.min(Math.max(0, floatLp.x), maxX);
+            int ny = Math.min(Math.max(0, floatLp.y), maxY);
+            if (nx != floatLp.x || ny != floatLp.y) {
+                floatLp.x = nx;
+                floatLp.y = ny;
+                try { floatWm.updateViewLayout(floatRoot, floatLp); } catch (Throwable ignored) { }
+                try {
+                    prefIntSet("floatX", Math.round(floatLp.x / (float) dp(1)));
+                    prefIntSet("floatY", Math.round(floatLp.y / (float) dp(1)));
+                } catch (Throwable ignored) { }
+                android.util.Log.i("LightScreen", "小窗位置拉回屏幕内 -> (" + nx + "," + ny + ") 自然屏" + ns[0] + "x" + ns[1]);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        // 方向一变（横屏 App → 竖屏桌面）就把窗口拉回屏幕内；旋转动画有延迟，补一次。
+        if (inFloat) {
+            clampFloatToScreen();
+            try {
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override public void run() { clampFloatToScreen(); }
+                }, 400);
+            } catch (Throwable ignored) { }
+        }
+    }
+
     private boolean canOverlay() {
         try {
             if (Build.VERSION.SDK_INT >= 23) return android.provider.Settings.canDrawOverlays(this);
@@ -1212,11 +1289,34 @@ public class MainActivity extends Activity {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                             | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                     android.graphics.PixelFormat.TRANSLUCENT);
+            // 2026-11-14（真机四轮后的最终方案）：
+            //   用 CENTER 兜底虽然"一定可见"，但 x/y 的语义会变成"相对中心偏移"，
+            //   拖动条切 gravity 时和系统居中计算打架 → 表现为"能按但拖不动"（用户实测）。
+            //   所以改成：**gravity 永远 TOP|START**，坐标校验不通过就用左上角 (10,70)。
+            //   10/70 这种小偏移在横竖屏任何坐标系里都不可能出屏，也不影响拖动语义。
+            int fx = dp(prefInt("floatX", -1));
+            int fy = dp(prefInt("floatY", -1));
+            boolean usePref = false;
+            try {
+                int[] ns = naturalScreenSize();
+                int maxX = Math.max(0, ns[0] - w);
+                int maxY = Math.max(0, ns[1] - h);
+                if (fx >= 0 && fy >= 0 && fx <= maxX && fy <= maxY) usePref = true;
+                android.util.Log.i("LightScreen", "小窗定位：保存=(" + fx + "," + fy + ") 自然屏=" + ns[0] + "x" + ns[1]
+                        + " 窗=" + w + "x" + h + " → " + (usePref ? "用保存位置" : "回左上角(10,70)"));
+            } catch (Throwable ignored) { }
+            if (!usePref) {
+                fx = dp(10);
+                fy = dp(70);
+                try { prefs().edit().putInt("floatX", 10).putInt("floatY", 70).apply(); } catch (Throwable ignored) { }
+            }
             floatLp.gravity = Gravity.TOP | Gravity.START;
-            floatLp.x = dp(prefInt("floatX", 10));
-            floatLp.y = dp(prefInt("floatY", 70));
+            floatLp.x = fx;
+            floatLp.y = fy;
             floatWm.addView(floatRoot, floatLp);
             inFloat = true;
+            // 2026-11-14（P4 压测）：小窗是"人在看画面"的状态 —— 告诉页面别因为切后台就停流。
+            try { if (web != null) web.evaluateJavascript("window.__paKeepBgStream=true", null); } catch (Throwable ignored) { }
             // 2026-11-14：按实际视频比例把窗口高度贴合画面（上下抵边、左右留一点点空）；
             // 探不到就保持默认 16:10。
             try {
@@ -1244,7 +1344,21 @@ public class MainActivity extends Activity {
             try { web.evaluateJavascript("(window.paMini&&window.paMini(true))", null); } catch (Throwable ignored) { }
             // 2) Activity 退到后台；悬浮窗留在屏幕上继续画
             moveTaskToBack(true);
-            android.widget.Toast.makeText(this, "小窗已开启：拖动顶部条移动，右下角拖角缩放", android.widget.Toast.LENGTH_SHORT).show();
+            // 退到桌面后屏幕会从横屏转回竖屏，坐标必须重算 —— 这里在旋转动画前后各拉一次。
+            try {
+                floatRoot.postDelayed(new Runnable() { @Override public void run() { clampFloatToScreen(); } }, 500);
+                floatRoot.postDelayed(new Runnable() { @Override public void run() { clampFloatToScreen(); } }, 1200);
+            } catch (Throwable ignored) { }
+            // 2026-11-14：把实际位置/尺寸显示出来 —— 用户反馈"提示生效了但看不到窗"时，
+            // 这一行就能判断到底是"窗口在屏幕外"还是"渲染没出来"，不用再猜。
+            String _pos = "";
+            try {
+                android.util.DisplayMetrics _dm = new android.util.DisplayMetrics();
+                getWindowManager().getDefaultDisplay().getRealMetrics(_dm);
+                _pos = " @(" + floatLp.x + "," + floatLp.y + ") 屏" + _dm.widthPixels + "x" + _dm.heightPixels
+                        + " 窗" + floatLp.width + "x" + floatLp.height;
+            } catch (Throwable ignored) { }
+            android.widget.Toast.makeText(this, "小窗已开启" + _pos, android.widget.Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
             try { exitCompatFloat(); } catch (Throwable ignored) { }
             try { android.widget.Toast.makeText(this, "小窗启动失败，已回到全屏", android.widget.Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
@@ -1486,6 +1600,8 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) { }
         floatRoot = null; floatCard = null; floatRotWrap = null; floatBar = null; floatResize = null; floatResizeL = null; floatRot = 0; inFloat = false;
         try { if (web != null) web.evaluateJavascript("(window.paMini&&window.paMini(false))", null); } catch (Throwable ignored) { }
+        // 2026-11-14（P4 压测）：退出小窗 → 恢复"后台 2 分钟自动停流"的省电策略。
+        try { if (web != null) web.evaluateJavascript("window.__paKeepBgStream=false", null); } catch (Throwable ignored) { }
         if (!foreground) { return; }   // × = 只擦掉窗口，保持当前桌面/其它 App
                 // 把 Activity 拉回前台：优先 moveTaskToFront（有 REORDER_TASKS 权限，后台也能用），
         // 失败再退回 startActivity（Android 10+ 后台启动 Activity 可能被系统拦）。
@@ -1592,6 +1708,11 @@ public class MainActivity extends Activity {
         pollPageFps();
         requestAudioFocus();   // v0.9：长期持有媒体焦点，声音不被别的 App 混掉
         try { if (web != null && !inPip) web.evaluateJavascript("(window.paMini&&window.paMini(false))", null); } catch (Throwable ignored) { }   // v1.8：回到前台恢复正常界面
+        // 2026-11-14（P4）：回前台 → 取消后台停流计时，并通知页面恢复（若之前停过）。
+        try {
+            bgStopHandler.removeCallbacks(bgStopRunnable);
+            if (web != null) web.evaluateJavascript("(window.__paBgResume&&window.__paBgResume())", null);
+        } catch (Throwable ignored) { }
         if (web != null) web.onResume();
     }
 
@@ -1608,6 +1729,13 @@ public class MainActivity extends Activity {
         // v1.9：小窗模式下 Activity 退到后台是**故意的**（画面在悬浮窗里继续），
         // 这时绝不能 web.onPause()，否则 WebView 的定时器/渲染会被暂停，小窗就冻住了。
         if (!inFloat && web != null) web.onPause();
+        // 2026-11-14（P4 final）：这里**不再**起原生的 120 秒计时。
+        // 原因（真机第三轮实测）：原生计时和服务端兜底会在同一毫秒到点 → 同一件事停两遍
+        // （日志里 app-bg-120s 与 bg-server-120s 同时出现），页面被打两次直接重连风暴、
+        // offer 并发 → already answered → 回落 H264 第二路。
+        // 现在后台停流只由服务端做（客户端进后台报一次 bg:1 就够了，实测真机能发出去）。
+        // 原生这边只保留"回前台取消计时 + 让页面恢复"。
+        try { bgStopHandler.removeCallbacks(bgStopRunnable); } catch (Throwable ignored) { }
         super.onPause();
     }
 

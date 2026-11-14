@@ -7349,6 +7349,48 @@ async function handler(req, res) {
   // 而安卓 Chrome 的 console 不好取。页面每 30 秒 POST 一次，这里压成一行写进 screen-server.log，
   // 出问题时直接 grep `[wc264-diag]` 就能看到手机那边的 rtp/decoded/dropped/cfg/spsChanges/gaps。
   // 只记数字和尺寸，不记画面内容、不记密钥。
+  // 2026-11-14（P4 服务端兜底）：客户端切后台时 Android WebView 会把 JS 冻结，
+  // 页面里 120 秒的 setTimeout、以及原生到点后 evaluateJavascript 调的停流，实测**两条路都不触发**。
+  // 所以计时放服务端：客户端进后台那一瞬报 {bg:1,sid}，这里起计时；到点还没等到 {bg:0} 就调侧车 /close。
+  // 超时可用环境变量 PA_BG_STOP_MS 覆盖（测试时调成 15 秒，不用真等两分钟）。
+  const PA_BG_STOP_MS = Math.max(5000, Number(process.env.PA_BG_STOP_MS || 120000));
+  const __paBgTimers = new Map();   // sid -> {timer, at, stream}
+  function paBgArm(sid, stream) {
+    if (!sid) return;
+    try {
+      const cur = __paBgTimers.get(sid);
+      if (cur && cur.timer) clearTimeout(cur.timer);
+      const timer = setTimeout(() => {
+        try {
+          __paBgTimers.delete(sid);
+          console.log('[rtc264-stop] 原因=bg-server-' + Math.round(PA_BG_STOP_MS / 1000) + 's sid=' + sid + ' stream=' + stream);
+          const port = stream === 2 ? S2_PORT : RTC264_PORT;
+          try {
+            fetch('http://127.0.0.1:' + port + '/close', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sid: sid }), signal: AbortSignal.timeout(2000)
+            }).catch(() => { });
+          } catch (e) { }
+        } catch (e) { }
+      }, PA_BG_STOP_MS);
+      if (timer.unref) timer.unref();
+      __paBgTimers.set(sid, { timer: timer, at: Date.now(), stream: stream });
+      console.log('[bg] 进后台 sid=' + sid + ' stream=' + stream + '，' + Math.round(PA_BG_STOP_MS / 1000) + ' 秒内不回前台就断流');
+    } catch (e) { }
+  }
+  function paBgClear(sid) {
+    try {
+      if (sid && __paBgTimers.has(sid)) {
+        const c = __paBgTimers.get(sid);
+        if (c.timer) clearTimeout(c.timer);
+        __paBgTimers.delete(sid);
+        console.log('[bg] 回前台，取消计时 sid=' + sid);
+        return;
+      }
+      for (const kv of __paBgTimers) { if (kv[1] && kv[1].timer) clearTimeout(kv[1].timer); }
+      __paBgTimers.clear();
+    } catch (e) { }
+  }
   if (url.pathname === '/wc264-diag') {
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
     let b = '';
@@ -7361,6 +7403,18 @@ async function handler(req, res) {
       const n = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0);
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-14（P4 服务端兜底）：客户端切后台时 Android WebView 会把 JS 冻结，
+      // 页面里 120 秒的 setTimeout、以及原生到点后 evaluateJavascript 调的停流，实测**两条路都不触发**
+      // （真机验证：page-bg-120s / app-bg-120s 各 0 次，而客户端后台期间 diag 直接停了）。
+      // 所以改成：客户端进后台那一瞬上报 {bg:1,sid}（这时 JS 还能跑），由**服务端**计时；
+      // 到点还没等到 {bg:0} 就主动关掉这个会话（侧车 /close），编码器随之停。
+      try {
+        if (m && (m.bg === 0 || m.bg === 1 || m.bg === '0' || m.bg === '1')) {
+          const _sid = String(m.sid || '');
+          const _stream = Number(m.stream) === 2 ? 2 : 1;
+          if (String(m.bg) === '1') paBgArm(_sid, _stream); else paBgClear(_sid);
+        }
+      } catch (e) { }
       // 2026-11-11：页面每次主动关掉 PeerConnection 都会上报原因。
       // 侧车日志只能看到 pc-closed，看不到是谁/为什么触发 —— 查"每 30 秒重连"时
       // 只能靠猜。现在这里直接记一条，一眼定位。

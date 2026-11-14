@@ -47,10 +47,14 @@
             </intent-filter>
         </activity>
 
-        <!-- 常驻服务：保持连接不被冻结 -->
+        <!-- 常驻服务：保持连接不被冻结。
+             2026-11-14（P4 压测）：加 stopWithTask="true" —— 用户**从最近任务划掉 App 就是关闭**，
+             服务和进程必须跟着退；原来是 START_STICKY，划掉后服务被系统重建、页面继续收流，
+             用户以为关了其实还在传（实测强杀 App 后仍发生过一次完整重连）。 -->
         <service
             android:name=".KeepAliveService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="true" />
     </application>
 </manifest>

@@ -3828,8 +3828,90 @@ function rtc264Fallback(why) {
   setNote('WebRTC 没连上，已回到高清模式', 5000);
   startH264();
 }
+// 2026-11-14（P4 压测问题）：页面切到后台**不再无限期拉流**。
+// 现象：用户"关了 App"（切后台/按 Home）时，安卓壳靠前台服务保活，页面还在解码、还在每 30 秒上报；
+//       实测用户强杀 App 后仍发生过一次完整重连（服务端 19:22:4x 还有 answer 成功），
+//       侧车 rtp 一路涨到 123 万、ffmpeg 直到 19:22:51 才停 —— 白耗 GPU/流量/电。
+// 做法：后台宽限 2 分钟（切出去看条消息回来仍是"接着看"，不重连），超时就主动停流：
+//       stopRtc264() 会发 {stop} 报文 + POST /rtc264/close，服务端立刻清会话；回前台自动重连。
+// 逃生门：小窗 / 画中画 由原生置 window.__paKeepBgStream=true（画面在悬浮窗里给人看，绝不能停）。
+const PA_BG_GRACE_MS = 120000;
+function paBgShouldStop() {
+  return document.hidden && window.__paKeepBgStream !== true && !document.pictureInPictureElement;
+}
+function paBgArmStop() {
+  try { if (window.__paBgTimer) clearTimeout(window.__paBgTimer); } catch (e) { }
+  // 2026-11-14：小窗 / 画中画 里画面是给人看的，绝不能上报"进后台"（否则服务端 120 秒后
+  // 会把流断掉，小窗就冻住了）。这里反过来主动报一次 bg:0，把可能残留的计时取消掉。
+  try {
+    if (window.__paKeepBgStream === true || document.pictureInPictureElement) { paBgNotify(0); return; }
+  } catch (e) { }
+  paBgNotify(1);                                 // 先告诉服务端（这一下必须发出去，之后 JS 可能被冻结）
+  window.__paBgTimer = setTimeout(function () {
+    window.__paBgTimer = 0;
+    if (!paBgShouldStop()) return;                 // 期间回来了 / 进了小窗 → 不停
+    if (state.mode !== 'h264') return;             // 已回落成 WS/MJPEG，不归这里管
+    if (!RTC264.pc) return;                        // 本来就没连着，不用停
+    try { stopRtc264('page-bg-120s'); } catch (e) { }
+    window.__paBgStoppedAt = Date.now();
+  }, PA_BG_GRACE_MS);
+}
+function paBgMaybeResume() {
+  try { if (window.__paBgTimer) { clearTimeout(window.__paBgTimer); window.__paBgTimer = 0; } } catch (e) { }
+  paBgNotify(0);                                 // 告诉服务端"我回来了"，取消它那边的计时
+  if (!window.__paBgStoppedAt) return false;
+  window.__paBgStoppedAt = 0;
+  // 2026-11-14 实测两次踩坑后的结论：**这里绝对不能自己调 startRtc264()**。
+  //   ① 页面在 5789 行还有另一个 visibilitychange 处理器，可见时会走 restartH264()
+  //      → startH264()，而 startH264() 第一行就是 stopRtc264('switch-to-h264')
+  //      → 把我刚发的 offer 打断，再自己发一次 → 服务端第二条回 "answer 失败(already answered)"
+  //      → 页面判定 HEVC 失败 → 回落 H264 第二路（路径和画质都被换掉）。
+  //   ② 所以后台恢复统一交给页面原有的 restartH264() 路径（它内部先 stop 再 start，天然单次）。
+  // 这里只负责"清标记 + 让本处理器 return"，避免又叠一次补连。
+  return true;
+}
+// 2026-11-14（真机实测后补）：安卓壳在 App 退后台时会调 web.onPause()，
+// **WebView 的 JS 定时器会被一并暂停** —— 上面那个 120 秒 setTimeout 在真机上根本不触发
+// （实测：手机切后台 2 分钟，服务端一条 page-bg-120s 都没有）。
+// 所以真正的计时必须由原生做（MainActivity 用 Handler），到点 evaluateJavascript 调下面这两个。
+// 浏览器（PC/手机 Chrome）没有这个问题，visibilitychange 那条路径照常兜底。
+// 2026-11-14（P4 服务端兜底）：进后台的一瞬必须**立刻**告诉服务端（这时 JS 还能跑），
+// 之后由服务端计时 120 秒 —— 因为 WebView 一旦冻结，页面里的 setTimeout 和原生 evaluateJavascript
+// 都调不动（真机实测两条路都没触发）。回前台再报一次，服务端据此取消计时。
+function paBgNotify(v) {
+  try {
+    fetch('/wc264-diag?k=' + encodeURIComponent(KEY), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ bg: v, sid: String(RTC264.sid || ''), stream: Number(RTC264.stream || 1) }),
+      cache: 'no-store', keepalive: true
+    }).catch(function () { });
+  } catch (e) { }
+}
+window.__paBgStop = function (why) {
+  try {
+    if (window.__paKeepBgStream === true) return 'keep-float-or-pip';
+    if (document.pictureInPictureElement) return 'pip';
+    if (state.mode !== 'h264') return 'mode-' + state.mode;
+    if (!RTC264.pc) return 'no-pc';
+    stopRtc264(why || 'app-bg-120s');
+    window.__paBgStoppedAt = Date.now();
+    return 'stopped';
+  } catch (e) { return 'err:' + String(e && e.message || e); }
+};
+window.__paBgResume = function () {
+  try {
+    if (!window.__paBgStoppedAt) return 'noop';
+    window.__paBgStoppedAt = 0;
+    if (state.mode !== 'h264') return 'mode-' + state.mode;
+    if (!rtc264Wanted()) return 'not-wanted';
+    RTC264.attempts = 0;
+    restartH264();     // 走页面原有恢复路径：内部先 stop 再 start，天然单次
+    return 'resumed';
+  } catch (e) { return 'err:' + String(e && e.message || e); }
+};
 document.addEventListener('visibilitychange', function () {
-  if (document.hidden) return;
+  if (document.hidden) { paBgArmStop(); return; }
+  if (paBgMaybeResume()) return;            // 后台停流后的恢复交由 restartH264() 单次完成
   if (!rtc264Wanted()) return;              // 已回落成 WS 或明确关闭
   if (state.mode !== 'h264') return;
   const R = RTC264;
@@ -10571,7 +10653,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-14.6';
+export const PAGE_VER = '2026-11-14.8';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
