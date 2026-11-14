@@ -81,6 +81,11 @@ public class MainActivity extends Activity {
     private View floatBar;
     private View floatResize;
     private View floatResizeL;   // 左下角缩放把手（与右下角对称，2026-11-14）
+    private FrameLayout floatCard;   // 圆角黑色卡片（窗口本身透明）
+    private FrameLayout floatRotWrap; // 旋转包裹层：黑框+黑边+按钮+把手一起转（2026-11-14）
+    private float floatCardRatio = 0.5375f;
+    private int floatRot = 0;   // 小窗内容旋转角度：0 / 90 / 180 / 270（2026-11-14）   // 卡片高/宽 = 0.86 / 视频宽高比（左右各留 7% 黑边放按钮）
+    private int floatBottomGap = 0;          // 窗口底部透明条高度（放"蚯蚓"把手，在黑框外面）
     private WindowManager.LayoutParams floatLp;
     private boolean inFloat = false;
     // 2026-11-14：返回键处理（先让页面关抽屉，再兜底弹 App 菜单）
@@ -90,6 +95,7 @@ public class MainActivity extends Activity {
     private int fDragPx, fDragPy;
     private float fResX, fResY;
     private int fResPx;
+    private int fResLocalW;   // 旋转前的内容空间宽度（2026-11-14）
     private int fResW, fResH;
 
     private WebView web;
@@ -1085,16 +1091,30 @@ public class MainActivity extends Activity {
             // 1) 把 WebView 从 Activity 摘下来（同一个对象，页面/会话都不动）
             try { root.removeView(web); } catch (Throwable ignored) { }
             floatRoot = new FrameLayout(this);
-            // 2026-11-14（对齐系统小窗外观）：圆角黑色底 + clipToOutline，画面四角跟着圆角裁
+            // 2026-11-14（对齐系统小窗外观，第二版）：
+            //   窗口本身是**透明**的（PixelFormat.TRANSLUCENT），里面放一张**圆角黑色卡片**；
+            //   这样"黑框"也是圆的（上一版只把视频裁成了圆角，外面的窗口还是方的）。
+            floatRoot.setBackgroundColor(0x00000000);
+            floatCard = new FrameLayout(this);
             {
                 android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
                 bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-                bg.setCornerRadius(dp(14));
+                bg.setCornerRadius(dp(16));
                 bg.setColor(0xFF000000);
-                floatRoot.setBackground(bg);
-                try { floatRoot.setClipToOutline(true); } catch (Throwable ignored) { }
+                floatCard.setBackground(bg);
+                try { floatCard.setClipToOutline(true); } catch (Throwable ignored) { }
             }
-            floatRoot.addView(web, new FrameLayout.LayoutParams(
+            floatBottomGap = dp(18);
+            floatRotWrap = new FrameLayout(this);
+            floatRoot.addView(floatRotWrap, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            {
+                FrameLayout.LayoutParams clp2 = new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+                clp2.bottomMargin = floatBottomGap;
+                floatRotWrap.addView(floatCard, clp2);
+            }
+            floatCard.addView(web, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
             // 顶部拖动条：拖动 = 移动窗口；"⤢" = 收回全屏；"✕" = 收回全屏（不杀进程）
@@ -1102,18 +1122,25 @@ public class MainActivity extends Activity {
             // 覆盖层：FrameLayout 里后加的在上面，视频仍然铺满整个窗口（不再像以前那样被黑条占掉高度）
             FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(20));
             blp.gravity = Gravity.TOP;
-            floatRoot.addView(floatBar, blp);
+            floatCard.addView(floatBar, blp);
 
             // 右下角 + 左下角缩放把手（对称，2026-11-14）：拖 = 改窗口大小
             // 左右下角缩放把手（对齐系统小窗）：贴边的一小块白色圆角，**平时全透明**，按住时才半透明显示
             floatResize = buildFloatResize(false);
-            FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(dp(26), dp(26));
+            // 贴边椭圆：宽 44dp、高 16dp，贴在下边框左右两端（系统小窗那种"抹着边框"的半透明块）
+            // 2026-11-14（第二版）：把手像"蚯蚓"——贴在黑框**外面**的底部透明条里，
+            // 短（40dp）、两头细中间粗（椭圆）、平时全透明，按住拖才半透明白。
+            FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(dp(40), dp(40));
             rlp.gravity = Gravity.BOTTOM | Gravity.END;
-            floatRoot.addView(floatResize, rlp);
+            rlp.rightMargin = dp(-6);
+            rlp.bottomMargin = dp(-8);
+            floatRotWrap.addView(floatResize, rlp);
             floatResizeL = buildFloatResize(true);
-            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(dp(26), dp(26));
+            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(dp(40), dp(40));
             llp.gravity = Gravity.BOTTOM | Gravity.START;
-            floatRoot.addView(floatResizeL, llp);
+            llp.leftMargin = dp(-6);
+            llp.bottomMargin = dp(-8);
+            floatRotWrap.addView(floatResizeL, llp);
 
             // 右上角「放大全屏」按钮（贴边、半透明；平时也可见一点，方便找到）
             TextView expand = new TextView(this);
@@ -1126,13 +1153,33 @@ public class MainActivity extends Activity {
             eg.setColor(0x4D000000);
             expand.setBackground(eg);
             expand.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
+                @Override public void onClick(View v) { try { exitCompatFloat(true); } catch (Throwable ignored) { } }   // 收回全屏
             });
-            FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(26), dp(26));
+
+            // 2026-11-14：旋转按钮（0/90/180/270）——整个小窗（黑框+黑边+按钮+顶部拖动条）一起转
+            TextView rotBtn = new TextView(this);
+            rotBtn.setText("↻");
+            rotBtn.setTextColor(0xE6FFFFFF);
+            rotBtn.setTextSize(12);
+            rotBtn.setGravity(Gravity.CENTER);
+            android.graphics.drawable.GradientDrawable rg2 = new android.graphics.drawable.GradientDrawable();
+            rg2.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            rg2.setColor(0x33000000);
+            rotBtn.setBackground(rg2);
+            rotBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { try { rotateFloatBy90(); } catch (Throwable ignored) { } }
+            });
+            FrameLayout.LayoutParams rlp2 = new FrameLayout.LayoutParams(dp(18), dp(18));
+            rlp2.gravity = Gravity.TOP | Gravity.END;
+            rlp2.topMargin = dp(22);
+            rlp2.rightMargin = dp(2);
+            floatCard.addView(rotBtn, rlp2);
+
+            FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(18), dp(18));
             elp.gravity = Gravity.TOP | Gravity.END;
-            elp.topMargin = dp(4);
-            elp.rightMargin = dp(4);
-            floatRoot.addView(expand, elp);
+            elp.topMargin = dp(2);
+            elp.rightMargin = dp(2);
+            floatCard.addView(expand, elp);
 
             // 左上角「关闭小窗」（很小，贴着边）：点了回到 App（不杀进程）
             TextView closeBtn = new TextView(this);
@@ -1145,16 +1192,17 @@ public class MainActivity extends Activity {
             cg.setColor(0x4D000000);
             closeBtn.setBackground(cg);
             closeBtn.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
+                @Override public void onClick(View v) { try { exitCompatFloat(false); } catch (Throwable ignored) { } }   // 只擦掉小窗，不切回 App
             });
-            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(20), dp(20));
+            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(18), dp(18));
             clp.gravity = Gravity.TOP | Gravity.START;
-            clp.topMargin = dp(4);
-            clp.leftMargin = dp(4);
-            floatRoot.addView(closeBtn, clp);
+            clp.topMargin = dp(2);
+            clp.leftMargin = dp(2);
+            floatCard.addView(closeBtn, clp);
 
-            int w = dp(Math.max(120, prefInt("floatW", 240)));
-            int h = dp(Math.max(75, prefInt("floatH", 152)));
+            int w = dp(Math.max(120, prefInt("floatW", 300)));
+            floatBottomGap = dp(18);
+            int h = Math.max(dp(80), (int) (w * floatCardRatio) + floatBottomGap);
             floatLp = new WindowManager.LayoutParams(
                     w, h,
                     Build.VERSION.SDK_INT >= 26
@@ -1163,12 +1211,36 @@ public class MainActivity extends Activity {
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                             | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-                    android.graphics.PixelFormat.OPAQUE);
+                    android.graphics.PixelFormat.TRANSLUCENT);
             floatLp.gravity = Gravity.TOP | Gravity.START;
             floatLp.x = dp(prefInt("floatX", 10));
             floatLp.y = dp(prefInt("floatY", 70));
             floatWm.addView(floatRoot, floatLp);
             inFloat = true;
+            // 2026-11-14：按实际视频比例把窗口高度贴合画面（上下抵边、左右留一点点空）；
+            // 探不到就保持默认 16:10。
+            try {
+                web.evaluateJavascript("(function(){try{var v=document.getElementById('vid');return (v&&v.videoWidth&&v.videoHeight)?(v.videoWidth+'x'+v.videoHeight):'';}catch(e){return '';}})()", new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String r) {
+                        try {
+                            if (r == null) return;
+                            String s = r.replace("\"", "").trim();
+                            int xi = s.indexOf("x");
+                            if (xi <= 0) return;
+                            int vw = Integer.parseInt(s.substring(0, xi));
+                            int vh = Integer.parseInt(s.substring(xi + 1));
+                            if (vw <= 0 || vh <= 0) return;
+                            if (floatLp == null || floatWm == null || floatRoot == null) return;
+                            // 2026-11-14：窗口比例 = 0.86 / 视频宽高比 → 画面**上下抵边**，左右各留 7% 黑边（正好放按钮）
+                            float av = (float) vw / (float) vh;
+                            floatCardRatio = 0.86f / av;
+                            int nh = Math.max(dp(80), (int) (floatLp.width * floatCardRatio) + floatBottomGap);
+                            floatLp.height = nh;
+                            try { floatWm.updateViewLayout(floatRoot, floatLp); } catch (Throwable ignored) { }
+                        } catch (Throwable ignored) { }
+                    }
+                });
+            } catch (Throwable ignored) { }
             try { web.evaluateJavascript("(window.paMini&&window.paMini(true))", null); } catch (Throwable ignored) { }
             // 2) Activity 退到后台；悬浮窗留在屏幕上继续画
             moveTaskToBack(true);
@@ -1230,18 +1302,14 @@ public class MainActivity extends Activity {
      * 2026-11-14：缩放把手做成左右对称 —— 右下角拖 = 改宽高；左下角拖 = 反过来改宽（左边框跟着走）。
      * leftSide=false 右下角；leftSide=true 左下角（宽 = 初始宽 - dx，x = 初始x + dx）。
      */
+    /**
+     * 2026-11-14（第三版）：把手 = 贴着黑框圆角的**弧线**（像抹黄油一样顺着下角的弯曲），
+     * 画在窗口底部的透明条里（黑框之外）。平时淡白可见，按住拖拽变亮；
+     * 拖拽仍然是"改宽度、高度按比例联动"，不破坏画面比例。
+     */
     private View buildFloatResize(final boolean leftSide) {
-        TextView h = new TextView(this);
-        // 2026-11-14（对齐系统小窗）：不是图标，而是贴着边框的一小块白色圆角；
-        // **平时完全透明**（看不见），按住拖拽时才变成半透明白（透明度变低 = 更明显一点）。
-        h.setText("");
-        {
-            android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-            g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-            g.setCornerRadius(dp(leftSide ? 10 : 10));
-            g.setColor(0x00FFFFFF);
-            h.setBackground(g);
-        }
+        View h = new View(this);
+        h.setBackground(new CornerWormDrawable(leftSide));
         h.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
@@ -1249,26 +1317,46 @@ public class MainActivity extends Activity {
                         fResX = e.getRawX(); fResY = e.getRawY();
                         fResW = floatLp.width; fResH = floatLp.height;
                         fResPx = floatLp.x;
-                        setHandleBg(v, 0x59FFFFFF);   // 拖拽中：半透明白，提示"这里能拉"
+                        // 旋转 90/270 时窗口宽高是对调的，这里换算回"内容宽度"
+                        fResLocalW = (floatRot == 90 || floatRot == 270) ? Math.max(dp(120), floatLp.height - floatBottomGap) : floatLp.width;
+                        setWormActive(v, true);
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         if (floatLp != null && floatWm != null) {
-                            int dx = (int) (e.getRawX() - fResX);
-                            int dy = (int) (e.getRawY() - fResY);
-                            int w = leftSide ? (fResW - dx) : (fResW + dx);
-                            w = Math.max(dp(120), w);
-                            if (leftSide) {
-                                // 左边框：宽度变化多少，x 就补回多少（保证右边框不动）
-                                floatLp.x = fResPx + (fResW - w);
+                            int dxs = (int) (e.getRawX() - fResX);
+                            int dys = (int) (e.getRawY() - fResY);
+                            // 把"屏幕方向"的拖拽量换算成"内容方向"（转 90° 后左右拖 = 内容上下拖）
+                            int dxl;
+                            // 屏幕 -> 内容 的逆旋转：90° 时屏幕的"下"= 内容的"右"，270° 反过来
+                            if (floatRot == 90) dxl = dys;
+                            else if (floatRot == 180) dxl = -dxs;
+                            else if (floatRot == 270) dxl = -dys;
+                            else dxl = dxs;
+                            int Lw = leftSide ? (fResLocalW - dxl) : (fResLocalW + dxl);
+                            Lw = Math.max(dp(120), Lw);
+                            int Lh = (int) (Lw * floatCardRatio);
+                            boolean swap = (floatRot == 90 || floatRot == 270);
+                            int wrapH = Lh + floatBottomGap;
+                            floatLp.width = swap ? wrapH : Lw;
+                            floatLp.height = swap ? Lw : wrapH;
+                            if (leftSide && floatRot == 0) floatLp.x = fResPx + (fResLocalW - Lw);   // 没旋转时保持右边框不动
+                            // 包裹层也要跟着改尺寸（否则画面不缩放）
+                            if (floatRotWrap != null) {
+                                FrameLayout.LayoutParams wlp = (FrameLayout.LayoutParams) floatRotWrap.getLayoutParams();
+                                if (wlp != null) {
+                                    wlp.width = Lw; wlp.height = wrapH;
+                                    floatRotWrap.setLayoutParams(wlp);
+                                    if (floatRot == 90) { floatRotWrap.setTranslationX(floatLp.width); floatRotWrap.setTranslationY(0); }
+                                    else if (floatRot == 180) { floatRotWrap.setTranslationX(floatLp.width); floatRotWrap.setTranslationY(floatLp.height); }
+                                    else if (floatRot == 270) { floatRotWrap.setTranslationX(0); floatRotWrap.setTranslationY(floatLp.height); }
+                                }
                             }
-                            floatLp.width = w;
-                            floatLp.height = Math.max(dp(75), fResH + dy);
                             try { floatWm.updateViewLayout(floatRoot, floatLp); } catch (Throwable ignored) { }
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
-                        setHandleBg(v, 0x00FFFFFF);   // 松手：恢复全透明（看不见）
+                        setWormActive(v, false);
                         if (floatLp != null) {
                             prefIntSet("floatW", Math.round(floatLp.width / (float) dp(1)));
                             prefIntSet("floatH", Math.round(floatLp.height / (float) dp(1)));
@@ -1281,18 +1369,98 @@ public class MainActivity extends Activity {
         });
         return h;
     }
-    /** 2026-11-14：缩放把手平时全透明，拖拽时才显示（对齐系统小窗的手感）。 */
-    private void setHandleBg(View v, int color) {
+
+    /** 把把手切到"拖拽中/平常"两种透明度。 */
+    private void setWormActive(View v, boolean active) {
+        try { ((CornerWormDrawable) v.getBackground()).setActive(active); v.invalidate(); } catch (Throwable ignored) { }
+    }
+
+    /** 沿窗口左下/右下圆角画一段弧（stroke 圆头）——"抹黄油"那一条。 */
+    private class CornerWormDrawable extends android.graphics.drawable.Drawable {
+        private final boolean left;
+        private boolean active;
+        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        CornerWormDrawable(boolean left) {
+            this.left = left;
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setStrokeWidth(dp(6));
+            paint.setColor(0x33FFFFFF);
+        }
+        void setActive(boolean a) { active = a; paint.setColor(active ? 0x99FFFFFF : 0x33FFFFFF); }
+        @Override public void draw(android.graphics.Canvas c) {
+            try {
+                float w = getBounds().width(), h = getBounds().height();
+                float r = Math.min(w, h) - dp(4);          // 贴着圆角外沿
+                android.graphics.RectF oval = new android.graphics.RectF();
+                if (left) oval.set(dp(2), dp(2), dp(2) + 2 * r, dp(2) + 2 * r);
+                else oval.set(w - dp(2) - 2 * r, dp(2), w - dp(2), dp(2) + 2 * r);
+                // 左下角只画 90°~180° 那一段；右下角画 0°~90°
+                c.drawArc(oval, left ? 90f : 0f, 90f, false, paint);
+            } catch (Throwable ignored) { }
+        }
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { paint.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    /**
+     * 2026-11-14：缩放把手 = "蚯蚓"：触摸区 56×22dp，中间画一条 40×12dp 的椭圆；
+     * 平时 alpha 很低（约 20% 白，能看见但很淡），按住拖拽时变亮（约 50% 白）。
+     * 之所以留大触摸区：椭圆的"两头"太细，直接点很难点中。
+     */
+    private void applyWormBg(View v, boolean active) {
         try {
             android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-            g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-            g.setCornerRadius(dp(10));
-            g.setColor(color);
-            v.setBackground(g);
+            g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            g.setColor(active ? 0x80FFFFFF : 0x33FFFFFF);
+            android.graphics.drawable.InsetDrawable ins = new android.graphics.drawable.InsetDrawable(g, dp(8), dp(5), dp(8), dp(5));
+            v.setBackground(ins);
         } catch (Throwable ignored) { }
     }
 
-    private void exitCompatFloat() {
+    /**
+     * 2026-11-14：小窗里的"旋转"按钮 —— 0/90/180/270 循环。
+     * 做法：把 WebView 的布局尺寸按角度对调、绕左上角旋转再平移，正好铺满卡片；
+     * 旋转 90/270 时窗口宽高也跟着对调（保持"画面上下抵边"的比例规则）。
+     */
+    /**
+     * 2026-11-14：整个小窗旋转 90°（0/90/180/270）。
+     * 旋转的是**包裹层**：黑框、黑边、按钮、顶部拖动条、弧形把手全在里面 → 一起转；
+     * 触摸由 Android 的视图矩阵自动换算，不会偏移；窗口宽高在 90/270 时对调。
+     */
+    private void rotateFloatBy90() {
+        if (!inFloat || floatLp == null || floatRotWrap == null) return;
+        try {
+            // 先算出当前"内容空间"的尺寸
+            int localW = (floatRot == 90 || floatRot == 270) ? Math.max(dp(120), floatLp.height - floatBottomGap) : floatLp.width;
+            int localH = (int) (localW * floatCardRatio);
+            int wrapH = localH + floatBottomGap;
+            floatRot = (floatRot + 90) % 360;
+            boolean swap = (floatRot == 90 || floatRot == 270);
+            floatLp.width = swap ? wrapH : localW;
+            floatLp.height = swap ? localW : wrapH;
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) floatRotWrap.getLayoutParams();
+            if (lp == null) lp = new FrameLayout.LayoutParams(localW, wrapH);
+            lp.width = localW;
+            lp.height = wrapH;
+            floatRotWrap.setLayoutParams(lp);
+            floatRotWrap.setPivotX(0);
+            floatRotWrap.setPivotY(0);
+            if (floatRot == 90) { floatRotWrap.setTranslationX(floatLp.width); floatRotWrap.setTranslationY(0); }
+            else if (floatRot == 180) { floatRotWrap.setTranslationX(floatLp.width); floatRotWrap.setTranslationY(floatLp.height); }
+            else if (floatRot == 270) { floatRotWrap.setTranslationX(0); floatRotWrap.setTranslationY(floatLp.height); }
+            else { floatRotWrap.setTranslationX(0); floatRotWrap.setTranslationY(0); }
+            floatRotWrap.setRotation(floatRot);
+            if (floatWm != null) { try { floatWm.updateViewLayout(floatRoot, floatLp); } catch (Throwable ignored) { } }
+        } catch (Throwable ignored) { }
+    }
+    private void exitCompatFloat() { exitCompatFloat(true); }
+
+    /**
+     * @param foreground true = 收回全屏（把 App 拉到前台）；false = 只擦掉小窗（留在桌面，不切回 App）
+     */
+    private void exitCompatFloat(final boolean foreground) {
         // 2026-11-14：onResume 也会自动调用这里，加个重入保护，避免"移除两次/拉两次前台"。
         if (!inFloat && floatRoot == null) return;
         try {
@@ -1300,16 +1468,26 @@ public class MainActivity extends Activity {
                 try { floatWm.removeView(floatRoot); } catch (Throwable ignored) { }
             }
             if (floatRoot != null && web != null) {
-                try { floatRoot.removeView(web); } catch (Throwable ignored) { }
+                // 2026-11-14：先还原旋转变换，否则"恢复全屏"后画面还是歪的/挤的
+                try {
+                    web.setRotation(0);
+                    web.setScaleX(1f); web.setScaleY(1f);
+                    web.setPivotX(0); web.setPivotY(0);
+                    web.setTranslationX(0); web.setTranslationY(0);
+                    web.setLayoutParams(new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                } catch (Throwable ignored) { }
+                try { if (web.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) web.getParent()).removeView(web); } catch (Throwable ignored) { }
                 try {
                     root.addView(web, 0, new FrameLayout.LayoutParams(
                             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
                 } catch (Throwable ignored) { }
             }
         } catch (Throwable ignored) { }
-        floatRoot = null; floatBar = null; floatResize = null; floatResizeL = null; inFloat = false;
+        floatRoot = null; floatCard = null; floatRotWrap = null; floatBar = null; floatResize = null; floatResizeL = null; floatRot = 0; inFloat = false;
         try { if (web != null) web.evaluateJavascript("(window.paMini&&window.paMini(false))", null); } catch (Throwable ignored) { }
-        // 把 Activity 拉回前台：优先 moveTaskToFront（有 REORDER_TASKS 权限，后台也能用），
+        if (!foreground) { return; }   // × = 只擦掉窗口，保持当前桌面/其它 App
+                // 把 Activity 拉回前台：优先 moveTaskToFront（有 REORDER_TASKS 权限，后台也能用），
         // 失败再退回 startActivity（Android 10+ 后台启动 Activity 可能被系统拦）。
         try {
             android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
