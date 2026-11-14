@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
     /** 2026-11-12：版本号写进"更多"菜单标题。
      *  起因：改完 UI 重新打包后，因为复制命令路径写错，下载目录里留的还是旧包，
      *  用户下了旧包以为"没改"。有了版本号，一眼就能确认装的是哪一版。 */
-    private static final String APP_VER = "v2.2 · 11-14";
+    private static final String APP_VER = "v2.1 · 11-14";
 
     /** v1.7：网络失败后的退避重连（3s / 10s / 30s，之后每 30s 一次），成功加载后清零 */
     private int retryCount = 0;
@@ -762,7 +762,7 @@ public class MainActivity extends Activity {
     }
 
     // 2026-11-14：检查安卓壳更新（读官网 version.json，只比 versionCode；有新版给下载按钮）
-    private static final int APP_CODE = 220;   // 与 build-apk.ps1 的 -VersionCode 保持同步
+    private static final int APP_CODE = 210;   // 与 build-apk.ps1 的 -VersionCode 保持同步
     private static final String UPDATE_JSON = "https://menhuayuchen.github.io/phone-access-releases/android/version.json";
     private void checkAppUpdate() {
         new Thread(new Runnable() {
@@ -1085,44 +1085,73 @@ public class MainActivity extends Activity {
             // 1) 把 WebView 从 Activity 摘下来（同一个对象，页面/会话都不动）
             try { root.removeView(web); } catch (Throwable ignored) { }
             floatRoot = new FrameLayout(this);
-            floatRoot.setBackgroundColor(Color.BLACK);
+            // 2026-11-14（对齐系统小窗外观）：圆角黑色底 + clipToOutline，画面四角跟着圆角裁
+            {
+                android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+                bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+                bg.setCornerRadius(dp(14));
+                bg.setColor(0xFF000000);
+                floatRoot.setBackground(bg);
+                try { floatRoot.setClipToOutline(true); } catch (Throwable ignored) { }
+            }
             floatRoot.addView(web, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
             // 顶部拖动条：拖动 = 移动窗口；"⤢" = 收回全屏；"✕" = 收回全屏（不杀进程）
             floatBar = buildFloatBar();
-            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(18));
+            // 覆盖层：FrameLayout 里后加的在上面，视频仍然铺满整个窗口（不再像以前那样被黑条占掉高度）
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(20));
             blp.gravity = Gravity.TOP;
             floatRoot.addView(floatBar, blp);
 
             // 右下角 + 左下角缩放把手（对称，2026-11-14）：拖 = 改窗口大小
+            // 左右下角缩放把手（对齐系统小窗）：贴边的一小块白色圆角，**平时全透明**，按住时才半透明显示
             floatResize = buildFloatResize(false);
-            FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(dp(28), dp(28));
+            FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(dp(26), dp(26));
             rlp.gravity = Gravity.BOTTOM | Gravity.END;
             floatRoot.addView(floatResize, rlp);
             floatResizeL = buildFloatResize(true);
-            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(dp(28), dp(28));
+            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(dp(26), dp(26));
             llp.gravity = Gravity.BOTTOM | Gravity.START;
             floatRoot.addView(floatResizeL, llp);
 
-            // 右上角「放大全屏」按钮（2026-11-14：去黑条时误删了，现在补回来，做成半透明小圆点）
+            // 右上角「放大全屏」按钮（贴边、半透明；平时也可见一点，方便找到）
             TextView expand = new TextView(this);
             expand.setText("⤢");
             expand.setTextColor(0xE6FFFFFF);
-            expand.setTextSize(15);
+            expand.setTextSize(13);
             expand.setGravity(Gravity.CENTER);
             android.graphics.drawable.GradientDrawable eg = new android.graphics.drawable.GradientDrawable();
             eg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-            eg.setColor(0x66000000);
+            eg.setColor(0x4D000000);
             expand.setBackground(eg);
             expand.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
             });
-            FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(30), dp(30));
+            FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(26), dp(26));
             elp.gravity = Gravity.TOP | Gravity.END;
-            elp.topMargin = dp(20);
+            elp.topMargin = dp(4);
             elp.rightMargin = dp(4);
             floatRoot.addView(expand, elp);
+
+            // 左上角「关闭小窗」（很小，贴着边）：点了回到 App（不杀进程）
+            TextView closeBtn = new TextView(this);
+            closeBtn.setText("×");
+            closeBtn.setTextColor(0xE6FFFFFF);
+            closeBtn.setTextSize(11);
+            closeBtn.setGravity(Gravity.CENTER);
+            android.graphics.drawable.GradientDrawable cg = new android.graphics.drawable.GradientDrawable();
+            cg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            cg.setColor(0x4D000000);
+            closeBtn.setBackground(cg);
+            closeBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
+            });
+            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(20), dp(20));
+            clp.gravity = Gravity.TOP | Gravity.START;
+            clp.topMargin = dp(4);
+            clp.leftMargin = dp(4);
+            floatRoot.addView(closeBtn, clp);
 
             int w = dp(Math.max(120, prefInt("floatW", 240)));
             int h = dp(Math.max(75, prefInt("floatH", 152)));
@@ -1203,10 +1232,16 @@ public class MainActivity extends Activity {
      */
     private View buildFloatResize(final boolean leftSide) {
         TextView h = new TextView(this);
-        h.setText(leftSide ? "◣" : "◢");
-        h.setTextColor(0xCCB8BEC8);
-        h.setTextSize(12);
-        h.setGravity(Gravity.CENTER);
+        // 2026-11-14（对齐系统小窗）：不是图标，而是贴着边框的一小块白色圆角；
+        // **平时完全透明**（看不见），按住拖拽时才变成半透明白（透明度变低 = 更明显一点）。
+        h.setText("");
+        {
+            android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+            g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            g.setCornerRadius(dp(leftSide ? 10 : 10));
+            g.setColor(0x00FFFFFF);
+            h.setBackground(g);
+        }
         h.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
@@ -1214,6 +1249,7 @@ public class MainActivity extends Activity {
                         fResX = e.getRawX(); fResY = e.getRawY();
                         fResW = floatLp.width; fResH = floatLp.height;
                         fResPx = floatLp.x;
+                        setHandleBg(v, 0x59FFFFFF);   // 拖拽中：半透明白，提示"这里能拉"
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         if (floatLp != null && floatWm != null) {
@@ -1232,6 +1268,7 @@ public class MainActivity extends Activity {
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        setHandleBg(v, 0x00FFFFFF);   // 松手：恢复全透明（看不见）
                         if (floatLp != null) {
                             prefIntSet("floatW", Math.round(floatLp.width / (float) dp(1)));
                             prefIntSet("floatH", Math.round(floatLp.height / (float) dp(1)));
@@ -1244,6 +1281,17 @@ public class MainActivity extends Activity {
         });
         return h;
     }
+    /** 2026-11-14：缩放把手平时全透明，拖拽时才显示（对齐系统小窗的手感）。 */
+    private void setHandleBg(View v, int color) {
+        try {
+            android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+            g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            g.setCornerRadius(dp(10));
+            g.setColor(color);
+            v.setBackground(g);
+        } catch (Throwable ignored) { }
+    }
+
     private void exitCompatFloat() {
         // 2026-11-14：onResume 也会自动调用这里，加个重入保护，避免"移除两次/拉两次前台"。
         if (!inFloat && floatRoot == null) return;
