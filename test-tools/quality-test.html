@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>画质压力测试图（高复杂度 / 低压缩率）</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #info { position: fixed; right: 16px; top: 12px; z-index: 10; font-family: Consolas, monospace;
+    font-size: 16px; color: #0f0; background: rgba(0,0,0,.5); padding: 6px 10px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="info">QUALITY-TEST · <span id="res">?</span></div>
+<script>
+// 目的：造一个**最难压缩**的画面，逼出两款远控软件的真实码率上限与画质取舍。
+// 内容组成（从上到下）：
+//   ① 文字墙：大量中文小字 → 文字边缘最怕压糊，也是码率杀手
+//   ② 彩色渐变 + 细噪点：渐变带最容易出现 banding/色块断层
+//   ③ 细线棋盘（1px 交替）：测锐度是否被抹平
+//   ④ 随机噪点区：几乎不可压缩，能直接把码率顶上去
+// 参数：
+//   ?motion=off    静态（画质对比用，默认）
+//   ?motion=scroll 整幅画面持续平移（等价"4K 动态视频"，测码率上限用）
+const QS = new URLSearchParams(location.search);
+const QMOTION = (QS.get('motion') || 'off').toLowerCase();
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+const W = 3840, H = 2160;      // 内部按 4K 绘制，显示时缩放
+cv.width = W; cv.height = H;
+document.getElementById('res').textContent = W + 'x' + H;
+
+// 全部内容先画到离屏 canvas；动态模式每帧把离屏按偏移贴两次（无缝循环平移）
+const off = document.createElement('canvas');
+off.width = W; off.height = H;
+const octx = off.getContext('2d', { alpha: false });
+const _save = ctx;   // 下面绘制代码统一用 octx，最后再决定怎么贴到主画布
+
+// ---- ① 文字墙 ----
+const txtY0 = 40;
+ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+ctx.fillStyle = '#e8e8e8';
+ctx.font = '26px "Microsoft YaHei", sans-serif';
+const lines = [
+  '画质压力测试：这一行如果每个字都清楚，说明文字没有被压糊。轻屏 vs UU远程 2026-11-15。',
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 !@#$%^&*()_+-=[]{};:,.?/',
+  '细笔画字符：一丿丨丶亅乙乚亠冫氵扌讠忄宀辶阝 —— 这些在低码率下最容易糊成一团。',
+  '小号数字：1234567890 1234567890 1234567890 1234567890 1234567890 1234567890',
+  'This is a fine-detail readability test for remote-desktop codecs at 4K resolution.',
+  '彩色文字：红橙黄绿青蓝紫 —— 色度子采样会让红蓝边缘最先失真。',
+];
+lines.forEach((s, i) => { ctx.fillStyle = i % 2 ? '#e8e8e8' : '#cfe6ff'; ctx.fillText(s, 40, txtY0 + i * 40); });
+
+// ---- ② 彩色渐变（带细微噪点）----
+const gy0 = 300, gh = 420;
+const grad = ctx.createLinearGradient(0, gy0, W, gy0 + gh);
+grad.addColorStop(0, '#001033'); grad.addColorStop(0.25, '#2a0a3a');
+grad.addColorStop(0.5, '#0a3a2a'); grad.addColorStop(0.75, '#3a2a0a');
+grad.addColorStop(1, '#331020');
+ctx.fillStyle = grad; ctx.fillRect(0, gy0, W, gh);
+// 每 4 px 撒一个极低幅度噪点：渐变最怕这个，低码率下会被整片抹平
+const img = ctx.getImageData(0, gy0, W, gh);
+const d = img.data;
+for (let y = 0; y < gh; y += 2) {
+  for (let x = 0; x < W; x += 2) {
+    const o = (y * W + x) * 4;
+    const n = ((x * 7 + y * 13) % 17) - 8;   // 确定性伪噪点（每次跑一致）
+    d[o] = Math.max(0, Math.min(255, d[o] + n));
+    d[o + 1] = Math.max(0, Math.min(255, d[o + 1] + n));
+    d[o + 2] = Math.max(0, Math.min(255, d[o + 2] + n));
+  }
+}
+ctx.putImageData(img, 0, gy0);
+
+// ---- ③ 细线棋盘（1px 交替，测锐度）----
+const cy0 = 760, chh = 300;
+for (let y = 0; y < chh; y++) {
+  for (let x = 0; x < W; x += 2) {
+    const on = (((x / 2) | 0) + ((y / 2) | 0)) % 2 === 0;
+    ctx.fillStyle = on ? '#ffffff' : '#000000';
+    ctx.fillRect(x, cy0 + y, 2, 1);
+  }
+}
+// 高频竖条（更细，1px 宽的明暗相间）
+for (let x = 0; x < W; x++) {
+  ctx.fillStyle = (x % 2) ? '#ffffff' : '#000000';
+  ctx.fillRect(x, cy0 + chh + 8, 1, 60);
+}
+
+// ---- ④ 随机噪点区（几乎不可压缩）----
+const ny0 = 1160, nh = 420;
+const nimg = ctx.createImageData(W, nh);
+const nd = nimg.data;
+let seed = 987654321;
+const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed & 0xff; };
+for (let i = 0; i < nd.length; i += 4) {
+  nd[i] = rnd(); nd[i + 1] = rnd(); nd[i + 2] = rnd(); nd[i + 3] = 255;
+}
+ctx.putImageData(nimg, 0, ny0);
+
+// ---- ⑤ 底部：色块阵列 + 分辨率标注 ----
+const barY = 1640, barH = 180;
+const colors = ['#ff0000','#00ff00','#0000ff','#ffff00','#ff00ff','#00ffff','#ffffff','#808080','#ff8000','#8000ff'];
+const bw = W / colors.length;
+colors.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(i * bw, barY, bw, barH); });
+ctx.fillStyle = '#000'; ctx.font = 'bold 48px Consolas, monospace';
+ctx.fillText('4K 3840x2160 · QUALITY STRESS · ' + new Date().toISOString().slice(0, 19), 40, barY + barH + 80);
+// 底部小字（再压一次文字可读性）
+ctx.fillStyle = '#9ad'; ctx.font = '22px "Microsoft YaHei", sans-serif';
+ctx.fillText('如果这段小字在手机上看不清，说明码率/分辨率被打折了；渐变区出现横向色带 = 色深被压；棋盘区糊成灰面 = 锐度丢失。', 40, H - 40);
+
+// ---- 动态模式：整幅画面持续平移（等价"4K 高复杂度视频"）----
+// 先把画好的内容存到离屏，然后每帧按偏移贴两次做无缝滚动。
+// 编码器面对"每秒 120px 的横向位移 + 高频细节"时无法靠预测省码率，能逼出真实码率上限。
+if (QMOTION === 'scroll') {
+  octx.drawImage(cv, 0, 0);
+  const speed = 120;   // px/秒
+  let t0 = performance.now();
+  const tag = document.getElementById('info');
+  function slide(t) {
+    const offset = Math.floor(((t - t0) / 1000) * speed) % W;
+    ctx.drawImage(off, -offset, 0);
+    ctx.drawImage(off, W - offset, 0);
+    if (tag) tag.textContent = 'QUALITY-TEST · 3840x2160 · MOTION=scroll';
+    requestAnimationFrame(slide);
+  }
+  requestAnimationFrame(slide);
+}
+</script>
+</body>
+</html>

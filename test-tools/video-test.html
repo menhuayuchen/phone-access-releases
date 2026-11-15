@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>4K 动态视频测试</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #info { position: fixed; left: 12px; top: 10px; z-index: 10; font-family: Consolas, monospace;
+    font-size: 15px; color: #0f0; background: rgba(0,0,0,.55); padding: 5px 9px; border-radius: 5px; }
+  /* 帧号：视频每一帧 +1（用 requestVideoFrameCallback），手机截两张可算真实接收帧率 */
+  #frameno { position: fixed; right: 20px; bottom: 60px; z-index: 10;
+    font-family: Consolas, monospace; font-size: 64px; font-weight: 700; color: #ff0;
+    text-shadow: 0 0 10px rgba(255,255,0,.4); }
+  #framelabel { position: fixed; right: 20px; bottom: 38px; z-index: 10;
+    font-family: Consolas, monospace; font-size: 14px; color: #aa0; }
+</style>
+</head>
+<body>
+<video id="v" src="test4k.mp4" autoplay loop muted playsinline></video>
+<div id="info">4K@60 动态视频 · <span id="res">?</span> · <span id="prog">0</span> 帧</div>
+<div id="frameno">0</div>
+<div id="framelabel">VIDEO FRAME# (mod 100000)</div>
+<script>
+const v = document.getElementById('v');
+const resEl = document.getElementById('res');
+const progEl = document.getElementById('prog');
+const fnEl = document.getElementById('frameno');
+let n = 0;
+resEl.textContent = '3840x2160';
+// requestVideoFrameCallback：每显示一帧回调一次，n 就是"真正被呈现的视频帧数"
+function onFrame(now, meta) {
+  n++;
+  fnEl.textContent = String(n % 100000);
+  progEl.textContent = String(n);
+  if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame);
+}
+if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame);
+else { setInterval(() => { n++; fnEl.textContent = String(n % 100000); }, 16); }
+// 强制播放（kiosk 下一般能自动播）
+v.play().catch(() => { });
+</script>
+</body>
+</html>

@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>画面变化发生器 + 毫秒时钟</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  #c { position: fixed; inset: 0; display: block; }
+  #hud { position: fixed; left: 0; right: 0; top: 0; padding: 12px 20px; display: flex; gap: 28px;
+    align-items: baseline; font-family: Consolas, "Courier New", monospace; color: #0f0;
+    background: rgba(0,0,0,.55); z-index: 10; }
+  #clock { font-size: 64px; font-weight: 700; letter-spacing: .03em; line-height: 1; }
+  #meta { font-size: 22px; color: #ff0; }
+  #tiny { font-size: 15px; color: #8a8; }
+  /* 小字横条：用来对比"文字清晰度"（压缩后还能不能看清） */
+  #smalltext { position: fixed; left: 20px; bottom: 16px; right: 20px; z-index: 10;
+    font-family: "Microsoft YaHei", sans-serif; font-size: 15px; line-height: 1.5; color: #e8e8e8; }
+  #smalltext b { color: #6cf; }
+  /* 帧号：每渲染一帧 +1。手机连续截两张，读这两个数就能算出"手机端真实收到的帧率"，
+     不依赖任何软件自报（UU 的 143fps 就是这么验证的）。 */
+  #frameno { position: fixed; right: 24px; bottom: 70px; z-index: 10;
+    font-family: Consolas, monospace; font-size: 72px; font-weight: 700; color: #ff0; line-height: 1;
+    text-shadow: 0 0 12px rgba(255,255,0,.35); }
+  #framelabel { position: fixed; right: 24px; bottom: 46px; z-index: 10;
+    font-family: Consolas, monospace; font-size: 16px; color: #aa0; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div id="clock">--:--:--.---</div>
+  <div id="meta">motion=?</div>
+  <div id="tiny">轻屏 / UU远程 对比：读这行时间，与截图时刻的电脑时间相减 = 端到端延迟</div>
+</div>
+<div id="frameno">0</div>
+<div id="framelabel">FRAME# (mod 100000)</div>
+<div id="smalltext"></div>
+<script>
+// ---------- 参数 ----------
+// ?motion=static|slow|medium|fast|extreme  画面变化强度（决定编码器要处理多少新信息）
+// ?size=full|half                          动态内容占屏比例
+const q = new URLSearchParams(location.search);
+const MOTION = (q.get('motion') || 'static').toLowerCase();
+const SIZE = (q.get('size') || 'full').toLowerCase();
+
+// ---------- 毫秒时钟 ----------
+const base = Date.now(), perf0 = performance.now();
+const pad = (n, w) => String(n).padStart(w, '0');
+const clockEl = document.getElementById('clock');
+document.getElementById('meta').textContent = 'motion=' + MOTION + (SIZE === 'half' ? ' size=half' : '');
+
+// ---------- 小字（画质对比用） ----------
+const st = document.getElementById('smalltext');
+st.innerHTML = '<b>小字清晰度测试</b>：轻屏 vs UU远程 —— 这一行如果能看清每个字，说明文字没有被压糊。'
+  + ' ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 ，“。”、（）【】……'
+  + ' 远端文字边缘是否发虚、色块是否出现断层，都能在这里看出来。';
+
+// ---------- 画面变化发生器 ----------
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+let W = 0, H = 0;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = Math.floor(innerWidth * dpr); H = Math.floor(innerHeight * dpr);
+  cv.width = W; cv.height = H;
+  cv.style.width = innerWidth + 'px'; cv.style.height = innerHeight + 'px';
+}
+addEventListener('resize', resize); resize();
+
+const sc = SIZE === 'half' ? 0.5 : 1.0;
+const N = { static: 0, slow: 1, medium: 60, fast: 240, extreme: 800 };
+const n = N[MOTION] !== undefined ? N[MOTION] : 0;
+
+// 固定随机种子：每次跑同一 motion 时画面完全一致（对比才公平）
+let seed = 12345;
+const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+const shapes = [];
+for (let i = 0; i < 60; i++) {
+  shapes.push({
+    x: rnd() * W, y: rnd() * H,
+    vx: (rnd() * 2 - 1) * 22, vy: (rnd() * 2 - 1) * 22,
+    r: 12 + rnd() * 90,
+    hue: Math.floor(rnd() * 360),
+  });
+}
+
+let last = performance.now();
+let acc = 0;             // 用于 medium 的滚动偏移
+let frameNo = 0;         // 每渲染一帧 +1（用于手机端读帧号算真实帧率）
+const frameNoEl = document.getElementById('frameno');
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  frameNo++;
+  frameNoEl.textContent = String(frameNo % 100000);
+
+  // 时钟
+  const nowMs = base + (performance.now() - perf0);
+  const d = new Date(nowMs);
+  clockEl.textContent = pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2) + ':' + pad(d.getSeconds(), 2) + '.' + pad(d.getMilliseconds(), 3);
+  document.title = nowMs.toFixed(0);
+
+  // 背景
+  ctx.fillStyle = '#0a0a12';
+  ctx.fillRect(0, 0, W, H);
+
+  if (MOTION === 'static') {
+    // 什么都不动
+  } else if (MOTION === 'slow') {
+    // 一个大圆缓慢移动：变化量很小
+    const t = now / 1000;
+    const cx = W * (0.5 + 0.35 * Math.cos(t * 0.5));
+    const cy = H * (0.5 + 0.30 * Math.sin(t * 0.5));
+    const g = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.min(W, H) * 0.35 * sc);
+    g.addColorStop(0, '#66ccff'); g.addColorStop(1, '#0a0a12');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(cx, cy, Math.min(W, H) * 0.35 * sc, 0, Math.PI * 2); ctx.fill();
+  } else if (MOTION === 'medium') {
+    // 横向滚动条纹：中等变化（类似滚动网页）
+    acc += dt * 900 * sc;
+    const step = 60 * sc;
+    ctx.save();
+    ctx.translate(-(acc % step), 0);
+    for (let x = -step; x < W + step; x += step) {
+      ctx.fillStyle = ((x / step) | 0) % 2 ? '#1b2c5a' : '#243a72';
+      ctx.fillRect(x, 0, step / 2, H);
+    }
+    ctx.restore();
+  } else {
+    // fast / extreme：一堆高速运动的彩色球（全屏持续变化，近似视频/游戏）
+    let count = Math.min(shapes.length, MOTION === 'extreme' ? 60 : 18);
+    for (let i = 0; i < count; i++) {
+      const s = shapes[i];
+      s.x += s.vx * dt * sc * (MOTION === 'extreme' ? 2.2 : 1);
+      s.y += s.vy * dt * sc * (MOTION === 'extreme' ? 2.2 : 1);
+      if (s.x < 0 || s.x > W) s.vx = -s.vx;
+      if (s.y < 0 || s.y > H) s.vy = -s.vy;
+      ctx.fillStyle = 'hsl(' + s.hue + ',85%,55%)';
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r * sc, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

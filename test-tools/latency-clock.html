@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>延迟测量时钟</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #0f0; overflow: hidden;
+    font-family: "Consolas", "Courier New", monospace; }
+  #wrap { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  #clock { font-size: 22vh; font-weight: 700; letter-spacing: .04em; line-height: 1; }
+  #hint { font-size: 2vh; color: #555; margin-top: 3vh; }
+  #seq { font-size: 3vh; color: #ff0; margin-top: 1vh; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="clock">--:--:--.---</div>
+  <div id="seq">0</div>
+  <div id="hint">轻屏 / UU远程 对比用：手机截屏后读这一行显示的时间，与截图时刻的电脑时间相减 = 端到端延迟</div>
+</div>
+<script>
+// 毫秒时钟：用 performance.now() 的高精度 + 本地时间基线，保证毫秒平滑递增
+const base = Date.now();
+const perf0 = performance.now();
+const pad = (n, w) => String(n).padStart(w, '0');
+// 序号：每次点一下屏幕 +1，方便"这一张截图是第几次采样"对账
+let seq = 0;
+document.addEventListener('click', () => { seq++; document.getElementById('seq').textContent = String(seq); });
+document.addEventListener('keydown', (e) => { if (e.key === ' ') { seq++; document.getElementById('seq').textContent = String(seq); } });
+function tick() {
+  const nowMs = base + (performance.now() - perf0);
+  const d = new Date(nowMs);
+  const hh = pad(d.getHours(), 2), mm = pad(d.getMinutes(), 2), ss = pad(d.getSeconds(), 2), ms = pad(d.getMilliseconds(), 3);
+  document.getElementById('clock').textContent = hh + ':' + mm + ':' + ss + '.' + ms;
+  // 同时把精确时间戳写进 title，截图时不可见，但便于其它工具取
+  document.title = nowMs.toFixed(0);
+  requestAnimationFrame(tick);
+}
+tick();
+</script>
+</body>
+</html>
