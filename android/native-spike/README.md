@@ -1,0 +1,87 @@
+# 原生解码原型（④ / A1~A2）
+
+> 目标：拿到 UU 同级的 **2560×1600@90 硬解**。这条路的必要性已经用真机数据确认：
+> 平板的 `[devcap] maxAvc=1920x1200@120 maxHevc=1920x1200@90` —— **WebCodecs 的上限就是 1920×1200**，
+> 而 UU 在同一块屏上跑 2560×1600 HEVC，它走的是 MediaCodec + SurfaceView。
+> 完整设计、里程碑与排期见 `docs/方案-原生解码与追平UU-2026-11-17.md`。
+
+## 这里有什么
+
+| 文件 | 内容 |
+|---|---|
+| `NativeDecodeSpike.java` | 两个东西：①`probeHevc()` 打印本机 **MediaCodec** 的真实 HEVC 能力；②`Decoder` 最小解码内核（hvcC → MediaCodec → Surface，零拷贝上屏） |
+
+**已经验证到的程度**：`javac` 对着 `android-34/android.jar` **编译通过**（Java 8 目标）。
+**还没验证**：运行时（当前没有 adb 设备连接）—— 见下面的"真机验证步骤"。
+
+## 为什么单独放这里、不塞进主 App
+
+主 App（`MainActivity.java` 97KB）是 WebView 壳，把解码塞进去风险大、也没法灰度。
+这个类只依赖 `android.media` / `android.view`，可以独立编译、独立接线：
+
+```
+android/native-spike/NativeDecodeSpike.java      ← 原型源码（本文件所在目录）
+D:\android-toolchain\lightscreen-app\app\src\main\java\com\lightscreen\app\   ← 真正参与 APK 构建的目录
+```
+
+> 注意：仓库里的 `android/lightscreen-app/src/main/java/com/lightscreen/app/MainActivity.java` 只有 457 字节（壳），
+> **真正的主 Activity 在工具链目录里**（97KB）。接原生解码时把 `NativeDecodeSpike.java` 拷到工具链那个目录，
+> 再新建一个开关 Activity（见下）。
+
+## 接线步骤（A1 + A2，约 2~3 天）
+
+1. 拷贝：`NativeDecodeSpike.java` → `D:\android-toolchain\lightscreen-app\app\src\main\java\com\lightscreen\spike\`
+   （包名 `com.lightscreen.spike`，与主 App 同 APK 不同包）。
+2. 新建 `NativePlayerActivity`（约 80 行）：
+   ```java
+   // 伪代码：SurfaceView + Decoder
+   SurfaceView sv = new SurfaceView(this);
+   setContentView(sv);
+   sv.getHolder().addCallback(new SurfaceHolder.Callback() {
+       public void surfaceCreated(SurfaceHolder h) {
+           dec = new NativeDecodeSpike.Decoder(h.getSurface());
+           src = new WsFrameSource(url);   // 见下：接 /ws-h264
+           src.start(dec);
+       }
+       public void surfaceDestroyed(SurfaceHolder h) { src.stop(); dec.release(); }
+       ...
+   });
+   ```
+3. 传输层：直接用现成的 `/ws-h264`（服务端已经会发 `h264-init{codec,description(base64),width,height}`
+   + 每帧 `[ts int32][key u8][len u32][data]`）。Java 侧需要一个最小 WebSocket 客户端
+   （握手 + 帧解析，读方向不需要掩码，约 120 行）—— **这是 A2 剩下的唯一一块**。
+4. Manifest 里加 `<activity android:name=".NativePlayerActivity" android:exported="false" />`，
+   入口做成"设置里连点 5 次版本号"这类隐藏开关，默认关闭。
+5. `AndroidManifest` 不改权限（INTERNET 已有），SurfaceView 不接收触摸，输入仍走 WebView。
+
+## 真机验证步骤（有 adb 时）
+
+```powershell
+$adb = 'D:\android-toolchain\sdk\platform-tools\adb.exe'
+& $adb devices                       # 需要看到设备
+# 1) 探针（最重要的一步）：打印 MediaCodec 真实 HEVC 上限
+& $adb shell am start -n com.lightscreen.app/.NativeProbeActivity   # 或先跑一次 logcat
+& $adb logcat -s NativeDecodeSpike | Select-Object -First 20
+# 2) 期望输出（示例）：
+#   c2.mtk.hevc.decoder hw=1 size=16x16-4096x4096 fps=... 2560x1600=1 2560x1600@90=1
+# 3) 如果 2560x1600=1 → 原生路可行（UU 就是这么做的）；=0 → 这块 SoC 真不支持，维持 1920
+```
+
+## 构建（工具链，约 20 秒，零第三方依赖）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File 'D:\android-toolchain\lightscreen-app\build-apk.ps1' `
+  -VersionCode 300 -VersionName '2.3-spike' -OutName 'lightscreen-native-spike.apk'
+```
+
+> ⚠ 该脚本最后会把产物拷到 `%USERPROFILE%\Downloads\PhoneAccess\light-screen-spike.apk` 和
+> 仓库 `dist/android/LightScreen-Android-v<版本>.apk`。**只出候选包、不上传**（发版规则）。
+
+## 风险与回退
+
+| 风险 | 缓解 |
+|---|---|
+| 不同 SoC 的 HEVC 支持差异 | `probeHevc()` 先探测；`Decoder.configure` 失败就自动回 WebView 路径 |
+| SurfaceView 吃触摸 | SurfaceView 不接收触摸事件，输入仍由 WebView 处理 |
+| 旋转/切档导致 Surface 变化 | A3 阶段处理（重建 decoder + 等关键帧，和网页端同一套 needKey 逻辑） |
+| 整体回退 | 隐藏开关默认关闭，`app.nativeDecode=false`；APK 版本号递增，旧版永久留档 |
