@@ -139,13 +139,14 @@ class NvEncSpike
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPresetGuids(IntPtr session, ref Guid codec, byte[] guids, uint cap, out uint n);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnRegisterRes(IntPtr session, IntPtr prm);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnMapRes(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnReconfig(IntPtr session, IntPtr prm);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnUnmapRes(IntPtr session, IntPtr res);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnDestroy(IntPtr session);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr FnLastError(IntPtr session);
 
     static IntPtr hLib, listPtr;
     static FnOpenEx fOpenEx; static FnInit fInit; static FnPresetEx fPresetEx; static FnPreset fPreset; static FnPresetCount fPresetCount; static FnPresetGuids fPresetGuids;
-    static FnRegisterRes fRegisterRes; static FnMapRes fMapRes; static FnUnmapRes fUnmapRes;
+    static FnRegisterRes fRegisterRes; static FnMapRes fMapRes; static FnUnmapRes fUnmapRes; static FnReconfig fReconfig;
     static FnCreateBs fCreateBs; static FnEncode fEncode; static FnLockBs fLockBs;
     static FnUnlockBs fUnlockBs; static FnDestroy fDestroy; static FnLastError fLastError;
 
@@ -326,6 +327,7 @@ class NvEncSpike
         fLockBs = (FnLockBs)GetFn(17, typeof(FnLockBs));
         fUnlockBs = (FnUnlockBs)GetFn(18, typeof(FnUnlockBs));
         fRegisterRes = (FnRegisterRes)GetFn(30, typeof(FnRegisterRes));
+        fReconfig = (FnReconfig)GetFn(32, typeof(FnReconfig));
         fMapRes = (FnMapRes)GetFn(25, typeof(FnMapRes));
         fUnmapRes = (FnUnmapRes)GetFn(26, typeof(FnUnmapRes));
         fPresetCount = (FnPresetCount)GetFn(8, typeof(FnPresetCount));
@@ -508,8 +510,8 @@ class NvEncSpike
                     enableEncodeAsync = 1,   // 异步：EncodePicture 立即返回，用完成事件轮询（同步模式在 DX 互操作下会卡住）
                     enablePTD = 1,
                     encodeConfig = configBuf,
-                    maxEncodeWidth = (uint)outW,
-                    maxEncodeHeight = (uint)outH,
+                    maxEncodeWidth = (uint)Math.Max(outW, 2560),   // 会话级上限留给未来 reconfigure
+                    maxEncodeHeight = (uint)Math.Max(outH, 1600),
                     tuningInfo = (s_args != null && s_args.Length > 8 && s_args[8].StartsWith("tun")) ? int.Parse(s_args[8].Substring(3)) : NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                     bufferFormat = NV_ENC_BUFFER_FORMAT_NV12
                 };
@@ -517,6 +519,7 @@ class NvEncSpike
                 int rc2 = fInit(session, initBuf);
                 if (rc2 != NV_ENC_SUCCESS) { Console.WriteLine("FAIL: InitializeEncoder rc=" + rc2 + " " + LastErr()); return false; }
                 Console.WriteLine("nvenc init ok " + outW + "x" + outH + "@" + fps + " " + kbps + "kbps " + codecName + (cbr ? " cbr" : " vbr"));
+                configBufKeep = configBuf; curFps = fps; curKbps = kbps;
             }
             finally { Marshal.FreeHGlobal(initBuf); }
 
@@ -537,12 +540,13 @@ class NvEncSpike
             hEncEvent = CreateEvent(IntPtr.Zero, false, false, null);
             if (hEncEvent == IntPtr.Zero) { Console.WriteLine("FAIL: CreateEvent"); return false; }
             Console.WriteLine("completion event ok");
+            try { StartControlReader(); } catch (Exception ce) { Console.Error.WriteLine("control reader 启动失败: " + ce.Message); }
             return true;
         }
         finally
         {
             Marshal.FreeHGlobal(presetBuf);
-            Marshal.FreeHGlobal(configBuf);
+            if (configBufKeep == IntPtr.Zero) Marshal.FreeHGlobal(configBuf);   // 成功时保留给 reconfigure
         }
     }
 
@@ -551,6 +555,10 @@ class NvEncSpike
     // 必须先 nvEncRegisterResource 注册、再 nvEncMapInputResource 映射，
     // 然后把 mappedResource 当 inputBuffer、mappedBufferFmt 当 bufferFmt。
     static IntPtr hEncEvent = IntPtr.Zero;
+    static IntPtr configBufKeep = IntPtr.Zero;      // reconfigure 要一直引用它，不能释放
+    static int curFps = 60, curKbps = 20000;
+    static IntPtr initParamsKeep = IntPtr.Zero;
+    static bool reconfigOk = false;
     static IntPtr mappedResource = IntPtr.Zero;
     static int mappedFmt = NV_ENC_BUFFER_FORMAT_NV12;
 
@@ -740,6 +748,114 @@ class NvEncSpike
         so.Write(avcc, 0, avcc.Length);
         so.Flush();
         frameIdxOut++;
+    }
+    // ===== N3：换档不重启 =====
+    // 服务端通过 stdin 发一行 JSON：{"kbps":20000,"fps":90}（分辨率变化仍要重启，这里直接报错退出让服务端拉新的）
+    static void StartControlReader()
+    {
+        var th = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                string line;
+                var stdin = Console.OpenStandardInput();
+                var sr = new System.IO.StreamReader(stdin);
+                while ((line = sr.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+                    int kbps = -1, fps = -1, w = -1, h = -1;
+                    try
+                    {
+                        kbps = JsonInt(line, "kbps"); fps = JsonInt(line, "fps");
+                        w = JsonInt(line, "w"); h = JsonInt(line, "h");
+                    }
+                    catch { }
+                    if (w > 0 && h > 0 && (w != outW || h != outH))
+                    {
+                        Console.Error.WriteLine("reconfigure: 分辨率变化需要重启（" + w + "x" + h + " vs " + outW + "x" + outH + "）");
+                        try { Environment.Exit(3); } catch { }
+                        return;
+                    }
+                    if (kbps > 0 && fps > 0) ApplyReconfigure(kbps, fps);
+                    else if (kbps > 0) ApplyReconfigure(kbps, curFps);
+                    else if (fps > 0) ApplyReconfigure(curKbps, fps);
+                }
+            }
+            catch (Exception e) { Console.Error.WriteLine("control reader: " + e.Message); }
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    static int JsonInt(string s, string key)
+    {
+        int i = s.IndexOf("\"" + key + "\"");
+        if (i < 0) return -1;
+        int c = s.IndexOf(':', i);
+        if (c < 0) return -1;
+        int j = c + 1;
+        while (j < s.Length && (s[j] == ' ' || s[j] == '\t')) j++;
+        int st = j;
+        while (j < s.Length && char.IsDigit(s[j])) j++;
+        if (j <= st) return -1;
+        return int.Parse(s.Substring(st, j - st));
+    }
+
+    static void ApplyReconfigure(int kbpsNew, int fpsNew)
+    {
+        if (configBufKeep == IntPtr.Zero || hEncEvent == IntPtr.Zero) { Console.Error.WriteLine("reconfigure: 未初始化"); return; }
+        try
+        {
+            // 更新 NV_ENC_CONFIG 的码率目标
+            int offRc = (int)Marshal.OffsetOf(typeof(ConfigHead), "rcParams");
+            int offAvg = (int)Marshal.OffsetOf(typeof(RcParamsHead), "averageBitRate");
+            int offMax = (int)Marshal.OffsetOf(typeof(RcParamsHead), "maxBitRate");
+            int offVbv = (int)Marshal.OffsetOf(typeof(RcParamsHead), "vbvBufferSize");
+            Marshal.WriteInt32(configBufKeep, offRc + offAvg, kbpsNew * 1000);
+            Marshal.WriteInt32(configBufKeep, offRc + offMax, (int)(kbpsNew * 1000L * 3 / 2));
+            Marshal.WriteInt32(configBufKeep, offRc + offVbv, (int)(kbpsNew * 1000L * 2));
+
+            // NV_ENC_RECONFIGURE_PARAMS: version(0) reserved(4) reInitEncodeParams(8, 1800 字节)
+            //   然后 resetEncoder:1 forceIDR:1 reserved1:30 (offset 8+1800=1808)，再 reserved2(1812)
+            IntPtr rc = Marshal.AllocHGlobal(2048);
+            try
+            {
+                Zero(rc, 2048);
+                uint ver = (uint)(NVENCAPI_VERSION | (2u << 16) | (0x7u << 28) | (1u << 31));
+                Marshal.WriteInt32(rc, 0, unchecked((int)ver));
+                var ih = new InitHead
+                {
+                    version = VER_INIT,
+                    encodeGUID = codecName == "h264" ? new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf") : GUID_CODEC_HEVC,
+                    presetGUID = GUID_PRESET_P1,
+                    encodeWidth = (uint)outW,
+                    encodeHeight = (uint)outH,
+                    darWidth = (uint)srcW,
+                    darHeight = (uint)srcH,
+                    frameRateNum = (uint)fpsNew,
+                    frameRateDen = 1,
+                    enableEncodeAsync = 1,
+                    enablePTD = 1,
+                    encodeConfig = configBufKeep,
+                    maxEncodeWidth = (uint)Math.Max(outW, 2560),
+                    maxEncodeHeight = (uint)Math.Max(outH, 1600),
+                    tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                    bufferFormat = NV_ENC_BUFFER_FORMAT_NV12
+                };
+                Marshal.StructureToPtr(ih, IntPtr.Add(rc, 8), false);
+                Marshal.WriteInt32(rc, 8 + 1800, 0x3);      // resetEncoder=1 | forceIDR=1
+                int ret = fReconfig(session, rc);
+                if (ret == NV_ENC_SUCCESS)
+                {
+                    curFps = fpsNew; curKbps = kbpsNew;
+                    Console.Error.WriteLine("reconfigure ok kbps=" + kbpsNew + " fps=" + fpsNew + "（未重启）");
+                }
+                else Console.Error.WriteLine("reconfigure rc=" + ret + " " + LastErr());
+            }
+            finally { Marshal.FreeHGlobal(rc); }
+        }
+        catch (Exception e) { Console.Error.WriteLine("reconfigure 异常: " + e.Message); }
     }
     static bool GrabAndScale()
     {

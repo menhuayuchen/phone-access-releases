@@ -1448,7 +1448,9 @@ function h264Start() {
       const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
-      const np = spawn(NATIVE_ENC_EXE, nargs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const np = spawn(NATIVE_ENC_EXE, nargs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      // 2026-11-17（N3）：stdin 留一条控制通道 —— 码率/帧率变化时热更新，不重启（换档中断 0ms）
+      np.__native = true;
       h264.proc = np;
       h264.startedAt = Date.now();
       h264AttachNative(np);
@@ -7796,6 +7798,7 @@ async function handler(req, res) {
       // ⚠ 用户**手动**改码率仍然重建（他要的是"我设 8M 就现在生效"，不能拖到下次重启）。
       // 真正需要重建的另外几项：分辨率 / 帧率 / codec / 采集区域（mon/rect）/ qf / intra-refresh。
       const __onlyKbps = (__diff.length === 1 && __diff[0] === 'kbps' && m.auto === true);
+      let __nativeHot = false;   // 原生编码器热更新（真正不重启）
       // 2026-11-12（透明化）：记录/清除"自动降档"。
       // auto:true = 页面自己做的临时调整（记录 from→to 供页面解释）；
       // 用户显式下发（不带 auto）**无论帧率有没有变**都清空记录 —— 否则"手动 120→90"
@@ -7813,6 +7816,21 @@ async function handler(req, res) {
       } catch { }
       if (__same) {
         try { console.log('h264: 画质未变化，跳过重启（' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps）'); } catch (e) { }
+      } else if (h264.proc && h264.proc.__native && __diff.every(function (d) { return d === 'kbps' || d === 'fps'; })) {
+        // 2026-11-17（N3 换档不重启）：原生编码器支持热更新 —— 码率/帧率变化不用重启，
+        // 画面完全不中断（换档中断从 523~1000ms 变成 0ms）。分辨率变化仍走下面的重启分支。
+        try {
+          h264.proc.stdin.write(JSON.stringify({ kbps: H264_KBPS, fps: H264_FPS }) + '\n');
+          __nativeHot = true;
+          console.log('h264: [native] 热更新 kbps=' + H264_KBPS + ' fps=' + H264_FPS + '（不重启）');
+        } catch (e) {
+          console.log('h264: [native] 热更新失败，改为重启：' + String(e && e.message || e));
+          h264.restartAt = Date.now();
+          h264.restartWhy = '画质变更 ' + (__diff.join(',') || '');
+          try { h264.proc.kill(); } catch { }
+          h264.proc = null; h264.initInfo = null;
+          if (h264AnyViewer()) h264Ensure();
+        }
       } else if (__onlyKbps) {
         // 只改码率目标：不 kill 编码器（画面不中断）。目标值已在上面存进 H264_KBPS/H264_REQ。
         h264.pendingKbps = H264_KBPS;
@@ -7850,7 +7868,7 @@ async function handler(req, res) {
         }
       } catch { }
       try { if (m.auto !== true) saveH264QualityState(); } catch { }
-      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps), capped: _capPrimary, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps || __nativeHot), capped: _capPrimary, hot: __nativeHot, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
         // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
         prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
         device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, since: DEVICE.at, notes: DEVICE.notes } });
