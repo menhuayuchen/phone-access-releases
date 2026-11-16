@@ -7768,6 +7768,9 @@ async function handler(req, res) {
       const s = (m.stats && typeof m.stats === 'object') ? m.stats : {};
       try {
         console.log('[wc264-diag] on=' + (m.on ? 1 : 0) + ' hw=' + String(m.hw || '-')
+          // 2026-11-17：ws=1 表示这条是 WebSocket+WebCodecs 通道（不是 WebRTC）的自报；
+          // codec 是**这次实际在解**的编码（平板走 WS+HEVC 时这里应该是 hevc）。
+          + ' ws=' + n(m.ws) + ' codec=' + String(m.codec || '-')
           + ' rtp=' + n(s.rtp) + ' dec=' + n(s.decoded) + ' drop=' + n(s.dropped)
           + ' cfg=' + n(s.cfg) + ' sps=' + n(s.spsChanges) + ' q=' + n(s.queue) + ' ovf=' + n(s.overflowWaits)
           + ' gaps=' + (n(s.gaps)) + ' ts=' + n(s.tsEma)

@@ -4427,6 +4427,10 @@ async function startH264() {
     }
   });
   const connectWs = () => {  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  // 2026-11-17（WS+HEVC 诊断）：走 WebSocket 时不会产生 [wc264-diag]（那套是 WebRTC 的），
+  // 平板上的 HEVC 到底解成什么样就完全看不见。每 30 秒上报一条精简诊断（服务端照样打
+  // [wc264-diag] 行，多 ws=1 标记），用它确认"平板走的是 WS+HEVC、解码多少 fps、多少 Mbps"。
+  try { if (!window.__wsDiagTimer) window.__wsDiagTimer = setInterval(ws264Diag, 30000); } catch (e) { }
   const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID);
   h264.ws = sock;
   sock.binaryType = 'arraybuffer';
@@ -4522,6 +4526,39 @@ async function startH264() {
   if (useWt) { startWtTransport(); return; }
   connectWs();
 }function restartH264() { if (h264Supported()) startH264(); else startMjpeg(); }
+// 2026-11-17（WS+HEVC 诊断）：WebSocket 通道的周期自报。字段与 [wc264-diag] 对齐，
+// 服务端只多一个 ws=1 和 codec=；mbps 用 wsBytes 的增量算（这是**实际收到**的码率）。
+function ws264Diag() {
+  try {
+    if (state.mode !== 'h264' || !h264.ws) return;
+    const now = Date.now();
+    const bytes = h264.wsBytes || 0;
+    // 第一次只建基线（不拿"页面加载以来的总量"当瞬时码率，否则会报出几百 Mbps 的假峰值）
+    if (!h264.diagAt) { h264.diagAt = now; h264.diagBytes = bytes; return; }
+    const dt = Math.max(1000, now - h264.diagAt);
+    const mbps = (bytes - (h264.diagBytes || 0)) * 8 / dt / 1000;   // bits/ms/1000 = Mbit/s
+    h264.diagAt = now; h264.diagBytes = bytes;
+    const cv = h264.canvas;
+    const cw = (cv && cv.width) ? cv.width : (vid.videoWidth || 0);
+    const ch = (cv && cv.height) ? cv.height : (vid.videoHeight || 0);
+    const body = JSON.stringify({
+      on: 1, ws: 1, hw: 'ws-webcodecs',
+      client: (function () { try { return (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { return ''; } })(),
+      stats: { ws: 1, dec: h264.frames | 0, drop: h264.errs | 0, cfg: h264.decoderCfg | 0 },
+      cw: cw, ch: ch,
+      vw: vid.videoWidth || 0, vh: vid.videoHeight || 0,
+      fps: Math.round((h264.fps || 0) * 10) / 10,
+      mbps: Math.round(mbps * 10) / 10,
+      codec: String(h264.codec || ''),
+      hevc: (typeof __hevcCap !== 'undefined') ? __hevcCap : null,
+      devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null,
+      err: String(h264.lastErr || '').slice(-120),
+      ua: navigator.userAgent
+    });
+    fetch('/wc264-diag?k=' + encodeURIComponent(KEY), { method: 'POST', headers: { 'content-type': 'application/json' }, body: body, cache: 'no-store' })
+      .catch(function () { });
+  } catch (e) { }
+}
 function startMjpeg() {
   stopRtc264('switch-to-mjpeg');                       // 降级到低频画面时不要留着 WebRTC264 会话
   try { setNote('已切到低频画面(诊断)', 6000); } catch (e) { }
@@ -11147,7 +11184,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.9';
+export const PAGE_VER = '2026-11-16.10';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
