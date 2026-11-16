@@ -4528,6 +4528,11 @@ async function startH264() {
           h264.decoder.configure({ codec: m.codec, description: desc, optimizeForLatency: true });
           h264.streamW = m.width || 0;
           h264.streamH = m.height || 0;
+          // 2026-11-17（平板实测踩到的真 bug）：VideoDecoder 在 configure()/flush() 之后**必须先喂关键帧**，
+          // 否则抛 "A key frame is required after configure() or flush()"，一连串错误又被判成"解不了"。
+          // 我们接的是**运行中的实时流**，连上的瞬间多半是 delta 帧 —— 所以这里标记"等关键帧"，
+          // 收到第一个 key 帧之前把 delta 全丢掉（关键帧间隔 0.5 秒，最多等半秒）。
+          h264.needKey = true;
           h264.configured = true; h264.bootTries = 0; h264.errCount = 0; setNote('HD init ok', 4000);
         } catch (e) {
           console.log('h264 configure failed', e && e.message);
@@ -4568,6 +4573,13 @@ async function startH264() {
     try { if (!h264.decoder || h264.decoder.state !== 'configured') return; } catch (e) { return; }
     const ts = new DataView(ev.data).getInt32(0);
     const key = buf[4] === 1;
+    // 2026-11-17（真 bug）：configure()/flush() 之后解码器要求第一帧必须是关键帧，
+    // 否则抛 "A key frame is required after configure() or flush()"。实时流连上的瞬间多半是
+    // delta 帧 —— 等关键帧之前全部丢掉（关键帧间隔 0.5s，最多等半秒）。
+    if (h264.needKey) {
+      if (!key) return;
+      h264.needKey = false;
+    }
     const len = new DataView(ev.data).getUint32(5);
     if (len <= 0 || buf.length < 9 + len) return;
     try {
@@ -11301,7 +11313,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.16';
+export const PAGE_VER = '2026-11-16.17';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
