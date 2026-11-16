@@ -4339,7 +4339,19 @@ async function startH264() {
     let _forceWsHevc = false;
     try { _forceWsHevc = (new URLSearchParams(location.search).get('hevcws') === '1'); } catch (e) { }
     const _isWv = _forceWsHevc || /; wv\)/.test(navigator.userAgent || '') || /Version\/4\.0.*Chrome/i.test(navigator.userAgent || '');
-    if (h264.codec === 'hevc' && _isWv && !window.__paWsHevcTriedH264) {
+    // 2026-11-17（关键修正，平板实测踩到）：resolveSessionCodec() 的门禁里含 **rtp**（WebRTC SDP
+    // 能不能谈 H.265）—— 那是 WebRTC 专属条件，**WS 通道根本不需要它**。平板实测 rtp 不稳定（有时 0），
+    // 于是它一路判成 h264、被分到第二路（1920 H.264），我们上线的 WS+HEVC 压根没被用上。
+    // 这里补一条：只要 WebCodecs 有硬件 HEVC（wc=1 hw=1）且没被降级过，就允许走 WS+HEVC。
+    let _wsHevcCap = false;
+    try { _wsHevcCap = !!(typeof __hevcCap !== 'undefined' && __hevcCap.wc && __hevcCap.hw); } catch (e) { _wsHevcCap = false; }
+    let _blocked = false;
+    try { _blocked = (typeof hevcFallbackBlocked === 'function') ? hevcFallbackBlocked() : false; } catch (e) { _blocked = false; }
+    if (_isWv && _wsHevcCap && !_blocked && !window.__paWsHevcTriedH264) {
+      if (h264.codec !== 'hevc') {
+        h264.codec = 'hevc';
+        try { console.log('hevc: WS 通道不需要 rtp，按 wc=1/hw=1 走 HEVC'); } catch (e) { }
+      }
       if (window.__paWsHevc !== 1) { window.__paWsHevc = 1; setNote('HEVC 走 WebSocket 通道（硬件解码）', 6000); }
     } else if (window.__paWsHevc === 1 && h264.codec !== 'hevc') {
       window.__paWsHevc = 0;      // 回落成 H.264 时解除强制 WS（H.264 用 WebRTC 更省电、延迟更低）
@@ -11245,7 +11257,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.12';
+export const PAGE_VER = '2026-11-16.13';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
