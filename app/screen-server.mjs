@@ -475,6 +475,27 @@ function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
     return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps: f, kbps };
   } catch { return null; }
 }
+// 记录/更新"这台终端能吃的最大档"（两个入口都用它：/h264-quality POST 与 /h264-stream-pick）
+function devProfNoteCap(cid, devCap) {
+  try {
+    const k = String(cid || '').slice(0, 40);
+    if (!k || !devCap || typeof devCap !== 'object' || !devCap.max) return null;
+    const e = devProfEntry(k);
+    if (!e) return null;
+    const cap = devProfCapFromDevCap(devCap, CAPTURE_W, fpsCap);
+    if (!cap) return null;
+    const before = JSON.stringify(e.cap || null);
+    e.cap = cap; e.devAt = Date.now(); e.at = Date.now();
+    devProfSave();
+    if (before !== JSON.stringify(cap)) {
+      const dm = devCap.max || {};
+      console.log('[devprof] ' + k.slice(0, 24) + ' 能力上限 ' + cap.w + 'x' + cap.h + '@' + cap.fps
+        + ' ' + cap.kbps + 'kbps（终端探测 max=' + (dm.w || '?') + 'x' + (dm.h || '?') + '@' + (dm.f || '?')
+        + ' hz=' + (Number(devCap.hz) | 0) + ' 探测次数=' + (Number(devCap.n) | 0) + '）');
+    }
+    return cap;
+  } catch { return null; }
+}
 // 这台设备**当前该用的上限** = devCap 推算档，再按阶梯降级往下压。没有记录 → null（照旧）。
 // 降档顺序（2026-11-16 实测修正）：看门狗触发的是"**有会话但 8 秒没帧**"，也就是"这个分辨率
 // 根本解不出来"。只降帧率没用（连 30fps 也解不出），所以**第一档就先把发送宽度降一档、封 60fps**，
@@ -2536,10 +2557,18 @@ function s2StartEncoder() {
 }
 
 function s2ApplyProfile(w, fps, kbps) {
+  // 2026-11-16（bug 修）：原来缺字段时用 1280/30/12000 兜底 —— 页面手动改帧率/码率时不带 width，
+  // 结果把第二路从 2560 悄悄打成 **1280x800**（平板就被锁在 1280，见日志
+  // "[第二路] 档位变化 1280x120@50000"）。现在缺哪个字段就**保留当前值**，只有真给了才改。
+  const cur = S2.profile || null;
+  const baseW = Number(cur && cur.w) > 0 ? Number(cur.w) : Math.min(1920, S2_MAX_W);
+  const baseFps = Number(cur && cur.fps) > 0 ? Number(cur.fps) : 60;
+  const baseKbps = Number(cur && cur.kbps) > 0 ? Number(cur.kbps) : 12000;
+  const nw = Number(w), nf = Number(fps), nk = Number(kbps);
   const p = {
-    w: evenDown(Math.max(640, Math.min(S2_MAX_W, Math.round(Number(w) || 1280)))),
-    fps: Math.max(10, Math.min(S2_MAX_FPS, Math.round(Number(fps) || 30))),
-    kbps: Math.max(2000, Math.min(S2_MAX_KBPS, Math.round(Number(kbps) || 12000)))
+    w: evenDown(Math.max(640, Math.min(S2_MAX_W, Math.round((Number.isFinite(nw) && nw >= 640) ? nw : baseW)))),
+    fps: Math.max(10, Math.min(S2_MAX_FPS, Math.round((Number.isFinite(nf) && nf >= 10) ? nf : baseFps))),
+    kbps: Math.max(2000, Math.min(S2_MAX_KBPS, Math.round((Number.isFinite(nk) && nk >= 2000) ? nk : baseKbps)))
   };
   p.h = evenDown(Math.max(360, Math.round(p.w * CAP_H / CAP_W)));
   const key = s2Key(p);
@@ -2552,6 +2581,21 @@ function s2ApplyProfile(w, fps, kbps) {
   else if (h264DualOn) h264ForceRestart('第二路档位变化 ' + key);
   setTimeout(() => { if (S2.profile && !S2.proc && S2.status.sessions > 0) s2StartEncoder(); }, 300);
   return p;
+}
+// 2026-11-16：给"这台设备"算第二路该用什么档（设备请求 ∩ 设备能力上限 ∩ 两路像素预算）。
+// 为什么要能力上限：页面 stream-pick 里的 fps 来自 localStorage（用户以前手选过 120），
+// 平板在 1920@120 H.264 上解不动；不压的话第二路又会把它喂爆。
+function s2PlanFor(cid, w, fps, kbps) {
+  let lim = null;
+  try { lim = devProfCeiling(cid); } catch { lim = null; }
+  const reqW = Number(w) >= 640 ? Math.round(Number(w)) : 0;
+  const reqF = Number(fps) >= 10 ? Math.round(Number(fps)) : 0;
+  let wantW = Math.min(S2_MAX_W, reqW || (lim ? lim.w : Math.min(1920, H264_W)));
+  let wantF = Math.min(S2_MAX_FPS, reqF || (lim ? lim.fps : 60));
+  if (lim) { wantW = Math.min(wantW, lim.w); wantF = Math.min(wantF, lim.fps); }
+  wantF = Math.min(wantF, s2BudgetFps(wantW, wantF));
+  const wantK = lim ? lim.kbps : (Number(kbps) > 0 ? Math.round(Number(kbps)) : 0);
+  return { w: wantW, fps: wantF, kbps: wantK };
 }
 
 function s2StopAll(why) {
@@ -2702,16 +2746,26 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
   // 并且把原因写清楚。
   if (wantCodec === 'h264' && H264_CODEC === 'hevc') {
     if (s2CanRun()) {
-      if (!S2.profile) {
-        // 用主路同档做第二路：不为回落设备单独调档，避免两路参数不同反复重建主编码器
-        S2.profile = { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS };
-      }
       S2.codecFallback = true;
-      if (!S2.ownerClient || Date.now() - (S2.ownerAt || 0) > 90 * 1000) { S2.ownerClient = cid; }
+      // 2026-11-16（bug 修："平板一直锁在 1280"）：第二路是"只收 H.264 的设备"专用的共享通道，
+      // 规则改成**最后请求的设备拥有它**。以前只在"没人拥有 / 租约 90 秒过期"时才换主人，
+      // 而每台设备来问都会刷新 ownerAt —— 先来的设备（例如一个旧页面的桌面标签）永久占着第二路，
+      // 平板只能吃它留下的档位（实测日志 "[第二路] 页面走第二路（档位 1280x120@50000）"）。
+      // 现在：请求者不是主人就直接交给它，档位按它自己的请求 ∩ 设备能力上限重算
+      // （s2ApplyProfile 幂等：档位没变不会重建主编码器）。
+      if (S2.ownerClient !== cid) {
+        S2.ownerClient = cid;
+        try { console.log('rtc264: [第二路] 主人换成 client=' + (cid || '-')); } catch { }
+      }
       S2.ownerAt = Date.now();
+      try {
+        const pl = s2PlanFor(cid, w, fps, kbps);
+        s2ApplyProfile(pl.w, pl.fps, pl.kbps);
+      } catch { }
       releasePrimaryIf(cid);   // 走第二路的设备不能占着主路主人（否则会把 HEVC 设备挤到第二路）
       try { s2StartSidecar(); } catch { }
-      console.log('rtc264: [第二路] 主路 HEVC，这台设备只收 h264 → 走第二路（client=' + (cid || '-') + '）');
+      console.log('rtc264: [第二路] 主路 HEVC，这台设备只收 h264 → 走第二路（client=' + (cid || '-') + '，档位 '
+        + (S2.profile ? s2Key(S2.profile) : '-') + '）');
       try { s2StartEncoder(); } catch { }
       return { stream: 2, reason: 'codec-fallback', owner: false, profile: S2.profile };
     }
@@ -2747,13 +2801,21 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
       try { s2StopAll('第二路档位与主路相同，改用主路（省一份 GPU 编码）'); } catch { }
       return { stream: 1, reason: 'merge-to-primary', owner: false, profile: null };
     }
+    // 2026-11-16：主人可以按自己的请求把第二路调回来（幂等；上面那个"没 width 就变 1280"的坑
+    // 就是靠这里自愈的：页面重连/刷新时会把设备真实想要的档位再报一次）。
+    if (DEVICE.level === 0) {
+      try {
+        const pl = s2PlanFor(cid, w, fps, kbps);
+        s2ApplyProfile(pl.w, pl.fps, pl.kbps);
+      } catch { }
+    }
     releasePrimaryIf(cid);   // 同上：一直在第二路看的设备，也不该占着主路主人
     return { stream: 2, reason: 'my-second', owner: false, profile: S2.profile || null };
   }
   // 第二路空着 → 给这台设备单开
   if (DEVICE.level === 0 && (!S2.ownerClient || (Date.now() - (S2.ownerAt || 0) > 90 * 1000))) {
-    const fps2 = s2BudgetFps(want.w, want.fps);
-    const p = s2ApplyProfile(want.w, Math.min(want.fps, fps2), want.kbps);
+    const pl = s2PlanFor(cid, w, fps, kbps);
+    const p = s2ApplyProfile(pl.w, pl.fps, pl.kbps);
     S2.ownerClient = cid;
     S2.ownerAt = Date.now();
     releasePrimaryIf(cid);   // 同上：拿到第二路就不再是主路主人
@@ -7245,6 +7307,9 @@ async function handler(req, res) {
       const jr = (code, obj) => { try { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); } catch { } };
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-16（P0-1/P0-3）：分流请求里也带 devCap（页面 stream-pick 发的），
+      // 先把它记下来 —— 第二路档位要靠"设备能力上限"来算（s2PlanFor → devProfCeiling）。
+      try { devProfNoteCap(String(m.client || ''), m.devCap); } catch { }
       try {
         // 2026-11-12：先问主路有没有 HEVC 观众（/health 的 hevcSessions 是实时的）。
         // 有 → H.264-only 设备分到第二路（主路 HEVC 不动）；没有 → 走主路，让主编码器直接切 H.264。
@@ -7321,21 +7386,7 @@ async function handler(req, res) {
       //    手动档一律不动 —— 用户的选择必须有权威，页面那边会用徽标说明"设备上限多少"。
       const _dpcid = String(m.client || '').slice(0, 40);
       if (_dpcid && m.devCap && typeof m.devCap === 'object') {
-        try {
-          const e = devProfEntry(_dpcid);
-          const cap = devProfCapFromDevCap(m.devCap, CAPTURE_W, fpsCap);
-          if (cap && e) {
-            const before = JSON.stringify(e.cap || null);
-            e.cap = cap; e.devAt = Date.now(); e.at = Date.now();
-            devProfSave();
-            if (before !== JSON.stringify(cap)) {
-              const dm = m.devCap.max || {};
-              console.log('[devprof] ' + _dpcid.slice(0, 24) + ' 能力上限 ' + cap.w + 'x' + cap.h + '@' + cap.fps
-                + ' ' + cap.kbps + 'kbps（终端探测 max=' + (dm.w || '?') + 'x' + (dm.h || '?') + '@' + (dm.f || '?')
-                + ' hz=' + (Number(m.devCap.hz) | 0) + ' 探测次数=' + (Number(m.devCap.n) | 0) + '）');
-            }
-          }
-        } catch { }
+        try { devProfNoteCap(_dpcid, m.devCap); } catch { }
       }
       if (m.auto === true && _dpcid) {
         try {
