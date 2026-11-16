@@ -1680,7 +1680,7 @@ async function hqModeBoot() {
     hqModeLoad();
     // 2026-11-16（P0-1）：起步档要用**终端解码能力**的结果，先等探测跑完（最多 1.2 秒）。
     // 探测本身就 500ms（量刷新率）+ 若干次 isConfigSupported，正常会在 1 秒内完成。
-    try { if (typeof waitDevCap === 'function') await waitDevCap(1200); } catch (e) { }
+    try { if (typeof waitDevCap === 'function') await waitDevCap(1800); } catch (e) { }
     if (HQMODE.pin) {
       // 用户固定过：按固定的组合启动（可能是全自动、也可能是某几项自动）
       await hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps);
@@ -2884,7 +2884,7 @@ try {
 //   · 随 /h264-quality 与 [wc264-diag] 上报，服务端据此算每台设备的上限并记住（阶梯降级 P0-3）。
 // 注意：isConfigSupported 只代表"平台声称能解"，真解不动时由服务端的阶梯降级兜底 ——
 //       所以这里**只降不升**：没有探测结果时，自动档位完全走原来的逻辑。
-var __devCap = { done: 0, at: 0, hz: 0, dpr: 0, mem: 0, sw: 0, sh: 0, inner: '', codecs: {}, max: null, n: 0, why: '', err: 0 };
+var __devCap = { done: 0, at: 0, hz: 0, dpr: 0, mem: 0, sw: 0, sh: 0, inner: '', codecs: {}, max: null, maxHevc: null, n: 0, why: '', err: 0 };
 // H.264 level（avc1.6400NN，High profile）：按"每帧宏块数 + 宏块率"挑最小的够用 level。
 // 为什么必须按 level 算：拿 4.0 去问 2560x1600，平台会按"格式不支持"直接判死 → 能力被低估。
 var __devCapAvcT = [[31, 3600, 108000], [32, 5120, 216000], [40, 8192, 245760], [41, 8192, 245760],
@@ -2915,7 +2915,7 @@ function __devCapDev() {
     var d = __devCap || {};
     return {
       done: d.done | 0, hz: d.hz | 0, dpr: d.dpr || 0, mem: d.mem || 0, sw: d.sw | 0, sh: d.sh | 0,
-      inner: d.inner || '', max: d.max || null, codecs: d.codecs || {}, n: d.n | 0, why: d.why || ''
+      inner: d.inner || '', max: __devCapEffectiveMax() || d.max || null, maxAvc: d.max || null, maxHevc: d.maxHevc || null, codecs: d.codecs || {}, n: d.n | 0, why: d.why || ''
     };
   } catch (e) { return null; }
 }
@@ -2934,20 +2934,35 @@ function __devCapStepHz(hz) {
 function __devCapPick(capF, capK, capW) {
   try {
     var d = __devCap;
-    if (!d || !d.done || !d.max) return null;
+    if (!d || !d.done) return null;
+    // 2026-11-17：用**实际会用的 codec** 的上限 —— 平板走 WS+HEVC 时，它的 HEVC 上限（2560）
+    // 比 H.264（1920）高一档；只用 H.264 的结果会把 HEVC 设备也压到 1920。
+    var mx = (typeof __devCapEffectiveMax === 'function') ? __devCapEffectiveMax() : null;
+    if (!mx) mx = d.max;
+    if (!mx) return null;
     var wMax = Number(capW) || 2560;
-    var w = Math.min(Number(d.max.w) || 1280, wMax);
+    var w = Math.min(Number(mx.w) || 1280, wMax);
     // 2026-11-16（保守修正，重要）：WebCodecs 的 isConfigSupported **不是所有实现都按分辨率
     // 查硬件能力**（本机桌面浏览器 9 个候选全部 supported）。所以探测结果最多把宽度降到 1920：
     //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
     //   · 1280/1600 这种更低档**只由服务端阶梯降级**决定（真失败两次才降一档，有证据才降）。
     if (w < 1920 && wMax >= 1920) w = 1920;
-    var f = Math.min(Number(d.max.f) || 30, __devCapStepHz(d.hz), Number(capF) || 120);
+    var f = Math.min(Number(mx.f) || 30, __devCapStepHz(d.hz), Number(capF) || 120);
     f = Math.max(30, Math.round(f));
     var k = Math.round(w * f * 0.12 / 1000) * 1000;      // 经验：0.12 bit/像素/帧（1920x1200@60 ≈ 14M）
     k = Math.max(8000, Math.min(20000, k));
     if (Number(capK) > 0) k = Math.min(k, Number(capK));
-    return { w: w, fps: f, kbps: k, hz: d.hz | 0, max: d.max };
+    return { w: w, fps: f, kbps: k, hz: d.hz | 0, max: mx };
+  } catch (e) { return null; }
+}
+// 这台设备"当前 codec"能吃下的最大档：HEVC 可用（且页面会走 HEVC）就用 HEVC 的探测结果。
+function __devCapEffectiveMax() {
+  try {
+    var d = __devCap || {};
+    var hevcOk = false;
+    try { hevcOk = !!(__hevcCap.wc && __hevcCap.hw); } catch (e) { hevcOk = false; }
+    if (hevcOk && d.maxHevc) return d.maxHevc;
+    return d.max || null;
   } catch (e) { return null; }
 }
 try {
@@ -2969,25 +2984,37 @@ try {
       __devCap.at = Date.now();
       try {
         console.log('devcap: hz=' + (__devCap.hz | 0) + ' dpr=' + __devCap.dpr + ' mem=' + __devCap.mem
-          + ' max=' + (__devCap.max ? (__devCap.max.w + 'x' + __devCap.max.h + '@' + __devCap.max.f) : '-')
+          + ' maxAvc=' + (__devCap.max ? (__devCap.max.w + 'x' + __devCap.max.h + '@' + __devCap.max.f) : '-')
+          + ' maxHevc=' + (__devCap.maxHevc ? (__devCap.maxHevc.w + 'x' + __devCap.maxHevc.h + '@' + __devCap.maxHevc.f) : '-')
           + ' n=' + (__devCap.n | 0) + ' ' + (why || '') + ' 用时 ' + (Date.now() - t0) + 'ms');
       } catch (e) { }
     };
     // ① 先量屏幕实际刷新率：WebView 里拿不到 screen.refreshRate，只能数 500ms 的 rAF。
     var hzN = 0, hzT = performance.now();
-    var probeLadder = function () {
-      // ② 逐个问候选档（分辨率优先、帧率次之）。**顺序问**而不是并发：安卓的 MediaCodec
-      //    能力查询是串行的，并发十几个既慢又可能互相打架；每档 400ms 上限、整体 1.4 秒收工。
-      var CAND = [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
-                  [1920, 1200, 120], [1920, 1200, 90], [1920, 1200, 60],
-                  [1600, 1000, 60], [1280, 800, 60], [1280, 800, 30]];
-      var i = 0;
+    // 2026-11-17：**H.264 和 HEVC 两条阶梯并行问**（都是 isConfigSupported，不真建解码器）。
+    // 为什么必须问 HEVC：平板走 WS+HEVC 硬解时，它的 HEVC 解码能力上限（2560x1600）比 H.264
+    // （1920x1200）高一档；只问 H.264 会把走 HEVC 的设备也压到 1920，拿不到 UU 那种 2560@90。
+    var ladderLeft = 2;
+    var ladderDone = function (why) {
+      ladderLeft--;
+      if (ladderLeft > 0) return;
+      var mx = (__devCap.max || __devCap.maxHevc);
+      finish(mx ? 'ok' : (why || 'none-supported'));
+    };
+    var runLadder = function (kind) {
+      var CAND = (kind === 'hevc')
+        ? [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60], [1920, 1200, 90], [1920, 1200, 60]]
+        : [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
+           [1920, 1200, 120], [1920, 1200, 90], [1920, 1200, 60],
+           [1600, 1000, 60], [1280, 800, 60], [1280, 800, 30]];
+      var i = 0, last = '';
       var step = function () {
-        if (i >= CAND.length) return finish(__devCap.max ? 'ok' : 'none-supported');
-        if (Date.now() - t0 > 1400) return finish('timeout');
+        if (i >= CAND.length) return ladderDone(last || (kind === 'hevc' ? 'hevc-none' : 'avc-none'));
+        if (Date.now() - t0 > 1800) return ladderDone('timeout-' + kind);
         var c = CAND[i++];
         var cfg = {
-          codec: __devCapAvcCodec(c[0], c[1], c[2]), codedWidth: c[0], codedHeight: c[1],
+          codec: (kind === 'hevc') ? __devCapHevcCodec(c[0], c[1], c[2]) : __devCapAvcCodec(c[0], c[1], c[2]),
+          codedWidth: c[0], codedHeight: c[1],
           hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true
         };
         var settled = false;
@@ -2997,8 +3024,13 @@ try {
           __devCap.n = (__devCap.n | 0) + 1;
           try {
             if (ok) {
-              __devCap.codecs.avc = 1;
-              if (!__devCap.max) __devCap.max = { w: c[0], h: c[1], f: c[2] };
+              if (kind === 'hevc') {
+                __devCap.codecs.hevc = 1;
+                if (!__devCap.maxHevc) __devCap.maxHevc = { w: c[0], h: c[1], f: c[2] };
+              } else {
+                __devCap.codecs.avc = 1;
+                if (!__devCap.max) __devCap.max = { w: c[0], h: c[1], f: c[2] };
+              }
             }
           } catch (e) { }
           step();
@@ -3011,13 +3043,30 @@ try {
       };
       step();
     };
+    var probeLadder = function () {
+      // 2026-11-16：**顺序问**而不是并发（安卓 MediaCodec 能力查询是串行的）；
+      // 两种 codec 各一条阶梯、并行跑，整体 1.8 秒收工。
+      var hevcOk = false;
+      try { hevcOk = !!(__hevcCap.wc && __hevcCap.hw); } catch (e) { hevcOk = false; }
+      if (hevcOk) runLadder('hevc'); else ladderDone('hevc-unavailable');
+      runLadder('avc');
+    };
     var hzTick = function () {
       hzN++;
       if (performance.now() - hzT < 500 && hzN < 80) { requestAnimationFrame(hzTick); return; }
       try { __devCap.hz = Math.round(hzN * 1000 / Math.max(1, performance.now() - hzT)); } catch (e) { __devCap.hz = 60; }
-      probeLadder();
+      startProbe();
     };
-    try { requestAnimationFrame(hzTick); } catch (e) { __devCap.hz = 60; probeLadder(); }
+    var _probeStarted = false;
+    var startProbe = function () { if (_probeStarted) return; _probeStarted = true; probeLadder(); };
+    try { requestAnimationFrame(hzTick); } catch (e) { __devCap.hz = 60; startProbe(); }
+    // 2026-11-17 兜底：页面在**后台**打开时 rAF 根本不触发（实测 WebView 切后台/标签不可见就是这样），
+    // 能力探测会永远 done=0 → 自动画质退回"写死"的旧逻辑。600ms 后按 60Hz 先把阶梯跑完。
+    setTimeout(function () {
+      if (_probeStarted) return;
+      try { if (!__devCap.hz) __devCap.hz = 60; } catch (e) { }
+      startProbe();
+    }, 600);
   })();
 } catch (e) { __devCap.done = 1; __devCap.why = 'throw'; }
 // 等探测跑完（页面启动时的自动画质要用它的结果；最多等 ms 毫秒）
@@ -11184,7 +11233,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.10';
+export const PAGE_VER = '2026-11-16.11';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
