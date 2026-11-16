@@ -5365,11 +5365,35 @@ cmdtext.addEventListener('keydown', (e) => {
 // ---- 输入：坐标换算 --------------------------------------------------------
 const media = () => (state.mode === 'h264' && h264.canvas) ? h264.canvas : (isVideoMode() ? vid : img);
 
+// 2026-11-17（输入延迟阶段 0）：**stage 矩形按帧缓存**。
+// 原来 contentBox()/toScreen() 每次 pointermove 都调 stage.getBoundingClientRect() ——
+// 这是强制同步布局（forced layout）：只要两次读之间页面改过任何样式（HUD、光标点、缩放），
+// 浏览器就得重排一次，手机上实测每次 2~10ms，直接算进"手到画面动"的延迟里。
+// 缓存策略：同一帧内复用（16ms），并在真正会改变布局的事件上失效（尺寸/旋转/滚动/缩放）。
+var __paBoxCache = null, __paBoxAt = 0, __paBoxDirty = true;
+function paBoxDirty() { __paBoxCache = null; __paBoxDirty = true; }
+function stageRect() {
+  var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  if (__paBoxCache && !__paBoxDirty && (now - __paBoxAt) < 16) return __paBoxCache;
+  var r = stage.getBoundingClientRect();
+  __paBoxCache = r; __paBoxAt = now; __paBoxDirty = false;
+  return r;
+}
+try {
+  window.addEventListener('resize', paBoxDirty, true);
+  window.addEventListener('orientationchange', paBoxDirty, true);
+  window.addEventListener('scroll', paBoxDirty, true);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', paBoxDirty, { passive: true });
+    window.visualViewport.addEventListener('scroll', paBoxDirty, { passive: true });
+  }
+} catch (e) { }
+
 function contentBox() {
   // 用 stage 的矩形，而不是 el.getBoundingClientRect()：
   // 画面缩放时 el 带着 CSS transform，getBoundingClientRect() 会返回放大后的框，
   // 再把指针坐标反算回未缩放坐标就会二次缩放，点哪都偏。stage 不受 transform 影响。
-  const r = stage.getBoundingClientRect();
+  const r = stageRect();
   const _vs = videoSourceSize();
   const nw = _vs.w;
   const nh = _vs.h;
@@ -5393,7 +5417,7 @@ function toScreen(cx, cy) {
   // 此时仍按 view.scale 反算会让「点哪都偏」——实测平板偏 1.5 倍。用 stage 的实际缩放做校验，
   // 只有当它和 view.scale 一致时才反算，否则把缩放状态归位。
   if (view.scale !== 1) {
-    const r = stage.getBoundingClientRect();
+    const r = stageRect();
     const realScale = stage.offsetWidth ? (r.width / stage.offsetWidth) : 1;
     if (Math.abs(realScale - view.scale) > 0.02) {
       view.scale = 1; view.tx = 0; view.ty = 0;
@@ -5433,7 +5457,7 @@ function toPage(sx, sy) {
   let x = box.left + fx * box.width, y = box.top + fy * box.height;
   // 画面缩放后，远程光标/黄点落在放大后的显示位置
   if (view.scale !== 1) {
-    const r = stage.getBoundingClientRect();
+    const r = stageRect();
     x = r.left + view.tx + (x - r.left) * view.scale;
     y = r.top + view.ty + (y - r.top) * view.scale;
   }
@@ -5455,14 +5479,14 @@ function scheduleDotHide() {
   }, 5000);
 }
 function showDot(x, y) {
-  const r = stage.getBoundingClientRect();
+  const r = stageRect();
   dot.style.left = (x - r.left) + 'px';
   dot.style.top = (y - r.top) + 'px';
   dot.style.display = 'block';
   scheduleDotHide();
 }
 function ripple(x, y) {
-  const r = stage.getBoundingClientRect();
+  const r = stageRect();
   const d = document.createElement('div');
   d.className = 'ripple';
   d.style.left = (x - r.left) + 'px';
@@ -11410,7 +11434,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.26';
+export const PAGE_VER = '2026-11-16.27';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
