@@ -9,9 +9,10 @@
 
 | 文件 | 内容 |
 |---|---|
-| `NativeDecodeSpike.java` | 两个东西：①`probeHevc()` 打印本机 **MediaCodec** 的真实 HEVC 能力；②`Decoder` 最小解码内核（hvcC → MediaCodec → Surface，零拷贝上屏） |
+| `NativeDecodeSpike.java` | 三个东西：①`probeHevc()` 打印本机 **MediaCodec** 的真实 HEVC 能力；②`Decoder` 最小解码内核（hvcC → MediaCodec → Surface，零拷贝上屏）；③`FrameSource` 传输层接口 |
+| `WsFrameSource.java` | 最小 **WebSocket 客户端**（RFC6455 握手 + 帧解析），直连服务端现成的 `/ws-h264`；已对齐 `[ts int32BE][key u8][len uint32BE][data]` 与 `h264-init` JSON |
 
-**已经验证到的程度**：`javac` 对着 `android-34/android.jar` **编译通过**（Java 8 目标）。
+**已经验证到的程度**：两个类 `javac` 对着 `android-34/android.jar` **编译通过**（Java 8 目标，6 个 class）。
 **还没验证**：运行时（当前没有 adb 设备连接）—— 见下面的"真机验证步骤"。
 
 ## 为什么单独放这里、不塞进主 App
@@ -47,9 +48,9 @@ D:\android-toolchain\lightscreen-app\app\src\main\java\com\lightscreen\app\   �
        ...
    });
    ```
-3. 传输层：直接用现成的 `/ws-h264`（服务端已经会发 `h264-init{codec,description(base64),width,height}`
-   + 每帧 `[ts int32][key u8][len u32][data]`）。Java 侧需要一个最小 WebSocket 客户端
-   （握手 + 帧解析，读方向不需要掩码，约 120 行）—— **这是 A2 剩下的唯一一块**。
+3. 传输层：**已写好** `WsFrameSource`（接现成的 `/ws-h264`；服务端发 `h264-init{codec,description(base64),width,height}`
+   + 每帧 `[ts int32BE][key u8][len uint32BE][data]`）。注意 **wss/TLS 未实现** —— 局域网/回环直接用 `ws://`，
+   走 tailnet 的 https 域名时要换成本机 http 端口（或后续补 TLS）。
 4. Manifest 里加 `<activity android:name=".NativePlayerActivity" android:exported="false" />`，
    入口做成"设置里连点 5 次版本号"这类隐藏开关，默认关闭。
 5. `AndroidManifest` 不改权限（INTERNET 已有），SurfaceView 不接收触摸，输入仍走 WebView。
