@@ -2232,6 +2232,8 @@ let dualSwitchTimer = null;
 
 // 现在该不该跑两路？
 function h264WantDual() {
+  // 2026-11-17（阶段 2）：原生编码器只出一条零拷贝流，不能和两路并存 → 原生模式下一律不开两路。
+  if (h264NativeWanted()) return false;
   // 2026-11-12：codec 回落例外 —— 主路 HEVC、有 H.264-only 设备要第二路时，
   // 即使 perSessionQuality 没开也要跑"一次采集两路编码"（主 HEVC + 第二路 H.264）。
   if (!PER_SESSION_Q && !S2.codecFallback) return false;
@@ -7414,7 +7416,9 @@ async function handler(req, res) {
       '== 编码/画面 ==',
       JSON.stringify({
         enabled: H264_ENABLED, capable: H264_CAPABLE, reason: H264_REASON, encoder: H264_ENCODER, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
-        viewers: h264.clients.size, lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT,
+        viewers: h264.clients.size,
+      // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
+      nativeEncoder: h264NativeWanted(), lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT,
     input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws }
       }),
       '',
@@ -8197,6 +8201,8 @@ async function handler(req, res) {
       fps: H264_FPS,
       kbps: H264_KBPS,
       viewers: h264.clients.size,
+      // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
+      nativeEncoder: h264NativeWanted(),
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
       // 单窗口采集（实验）：非 0 表示正在抓这个窗口

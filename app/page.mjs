@@ -4385,6 +4385,9 @@ async function startH264() {
   try { st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })).json(); } catch (e) { st = null; }
   h264.wt = (st && st.wt) || null;
   h264.rtcEnabled = !!(st && st.rtc && st.rtc.enabled);
+  // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
+  // 那所有客户端都要走 WS —— 因为原生编码器一条流服务所有人，不能和 ffmpeg/RTC 并存。
+  try { if (st && st.nativeEncoder === true) window.__paNativeEncoder = true; } catch (e) { }
   // 2026-11-12 HEVC P1：能力门禁 + 配置/URL 共同决定这次走哪个 codec。
   // 探不到硬件 HEVC（老安卓/无硬解）就直接用 H.264，不黑屏、不重试。
   try { h264.codec = await resolveSessionCodec(st); } catch (e) { h264.codec = 'h264'; }
@@ -4398,7 +4401,7 @@ async function startH264() {
     // ?hevcws=1 可以**强制**走这条通道（平板排障/验收用；桌面端也能用它复现 WebView 的行为）
     let _forceWsHevc = false;
     try { _forceWsHevc = (new URLSearchParams(location.search).get('hevcws') === '1'); } catch (e) { }
-    const _isWv = _forceWsHevc || /; wv\)/.test(navigator.userAgent || '') || /Version\/4\.0.*Chrome/i.test(navigator.userAgent || '');
+    const _isWv = _forceWsHevc || window.__paNativeEncoder === true || /; wv\)/.test(navigator.userAgent || '') || /Version\/4\.0.*Chrome/i.test(navigator.userAgent || '');
     // 2026-11-17（关键修正，平板实测踩到）：resolveSessionCodec() 的门禁里含 **rtp**（WebRTC SDP
     // 能不能谈 H.265）—— 那是 WebRTC 专属条件，**WS 通道根本不需要它**。平板实测 rtp 不稳定（有时 0），
     // 于是它一路判成 h264、被分到第二路（1920 H.264），我们上线的 WS+HEVC 压根没被用上。
