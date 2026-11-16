@@ -4579,11 +4579,14 @@ async function startH264() {
           if (window.__paWsHevc === 1) {
             window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
             const _why1 = 'configure:' + String((e && e.message) || 'fail') + ' codec=' + String(m.codec || '');
-            try { markHevcFallback('ws-hevc:' + String((e && e.message) || 'configure')); } catch (e2) { }
+            // 2026-11-17（反复重连的根因）：**不要** markHevcFallback —— 那会把 HEVC 全局关掉
+            // （30 秒/10 分钟），于是平板改报 h264 → 被分流到第二路 → 每次重连都重建主编码器 → 没画面 → 再重试，
+            // 就是用户看到的"反复重连"。真机已证明 WebRTC 的 H.265 是通的，WS 失败只该关掉 **WS 这条路**。
+            try { window.__paWsHevcFailed = 1; } catch (e2) { }
             try { wsFailReport(_why1); } catch (e2) { }
             try { wsDetachForFallback(); } catch (e2) { }
             try { h264.decoder.close(); } catch (e2) { }
-            setNote('这台设备的 WebCodecs 解不了 HEVC，已回到 H.264', 7000);
+            setNote('这条 WebSocket 通道的 HEVC 不行，改用 WebRTC（HEVC）', 7000);
             setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300);
             return;
           }
@@ -4650,14 +4653,14 @@ async function startH264() {
       if (h264.errs >= 8) {
         h264.errs = 0;
         try { h264.decoder.close(); } catch (e2) { }
-        // 2026-11-17：WS+HEVC 连续解码失败（平台"声称支持"但真解不出来）→ 先回 H.264，
-        // 否则会一直在这条路上重启。markHevcFallback 会在 30 秒/10 分钟内挡住再试 HEVC。
+        // 2026-11-17：WS 通道连续解码失败 → 只关掉 **WS 这条路**，不要全局关 HEVC
+        // （全局关掉会让设备改报 h264 → 被分到第二路 → 主编码器反复重建 → 用户看到"反复重连"）。
         if (window.__paWsHevc === 1) {
           window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
-          try { markHevcFallback('ws-hevc:decode-fail'); } catch (e2) { }
+          try { window.__paWsHevcFailed = 1; } catch (e2) { }
           try { wsFailReport('decode-fail:' + String((e && e.message) || '') + ' errs=' + (h264.errs | 0)); } catch (e2) { }
           try { wsDetachForFallback(); } catch (e2) { }
-          setNote('HEVC 解码失败，已回到 H.264', 6000);
+          setNote('WebSocket 通道的 HEVC 解码失败，改用 WebRTC（HEVC）', 6000);
         }
         restartH264();
       }
@@ -4670,13 +4673,14 @@ async function startH264() {
   };
   h264.failTimer = setTimeout(function () {
     if (state.mode === 'h264' && !h264.configured) {
-      // 2026-11-17：WS+HEVC 5 秒还没配置成功 → 直接回 H.264（markHevcFallback 会阻止再试 HEVC）
+      // 2026-11-17：WS 通道 5 秒没 init → 只关掉 WS 这条路并切回 WebRTC（HEVC 仍可用），
+      // 不要 markHevcFallback（那会全局关 HEVC → 改报 h264 → 第二路重建 → 反复重连）。
       if (window.__paWsHevc === 1) {
         window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
-        try { markHevcFallback('ws-hevc:5s-no-init'); } catch (e2) { }
+        try { window.__paWsHevcFailed = 1; } catch (e2) { }
         try { wsFailReport('5s-no-init codec=' + String(h264.codec || '') + ' wsState=' + (h264.ws ? h264.ws.readyState : '-')); } catch (e2) { }
         try { wsDetachForFallback(); } catch (e2) { }
-        setNote('HEVC 通道没起来，已回到 H.264', 6000);
+        setNote('WebSocket 通道没起来，改用 WebRTC（HEVC）', 6000);
         restartH264();
         return;
       }
@@ -11374,7 +11378,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.21';
+export const PAGE_VER = '2026-11-16.22';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
