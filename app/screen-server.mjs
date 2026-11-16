@@ -163,6 +163,14 @@ let rtcActiveAt = 0;   // 最近一次有 RTC 观众/刚开启的时间（用于
 // 这里用 ffmpeg（bin\ffmpeg.exe，h264_mf 编码）产出 fragmented MP4，手机用 MSE 硬解，
 // 同画质带宽降到 10–20 Mbps。ffmpeg 缺失或页面不支持 MSE 时自动回落到 MJPEG。
 const cfgH264 = cfgScreen.h264 || {};
+// 2026-11-17（码率自适应 P0-A）：默认从"固定 CBR"改成 **VBR + CQ（内容自适应）**。
+// 实测（本机 1920x1200@60，ddagrab 实拍）：
+//   CBR 20M  ：静止 **17.5Mbps**（烧满） / 动画 18.2Mbps
+//   VBR cq28 ：静止 **4.6Mbps**（−74%） / 动画 18.4Mbps（maxrate 还能冲到 1.5 倍预算）
+// 这就是 UU 那种"静止 2.4M ↔ 滚动几十 M"的曲线，而延迟参数（p1/ull/zerolatency）完全不变。
+// 想回老的固定码率：product.config.json → screen.h264.rateControl = "cbr"（不用改代码、不用重打包）。
+const H264_RC = (String(cfgH264.rateControl || 'vbr').toLowerCase() === 'cbr') ? 'cbr' : 'vbr';
+const H264_CQ = Math.max(10, Math.min(40, Number(cfgH264.cq) || 28));
 const FFMPEG_EXE = join(HERE, 'bin', 'ffmpeg.exe');
 const H264_ENABLED = cfgH264.enabled !== false && fileExists(FFMPEG_EXE);
 // 2026-11-09 自用实验版：解除帧率/码率上限。实测本机 ddagrab 能抓 210fps、NVENC 理论 1000+fps。
@@ -290,7 +298,8 @@ if (H264_ENABLED && H264_ENCODER === 'nvenc') {
   } catch (e) { H264_ZEROCOPY = false; }
 }
 H264_NATIVE = H264_ZEROCOPY && H264_W >= CAP_W && H264_W >= 2560;
-console.log('h264: encoder=' + H264_ENCODER + (H264_ENABLED ? '' : '（h264 未启用）') + ' 零拷贝=' + (H264_ZEROCOPY ? '可用' : '不可用（走过滤器）'));
+console.log('h264: encoder=' + H264_ENCODER + (H264_ENABLED ? '' : '（h264 未启用）') + ' 零拷贝=' + (H264_ZEROCOPY ? '可用' : '不可用（走过滤器）')
+  + ' 码率控制=' + (H264_RC === 'vbr' ? ('vbr(cq' + H264_CQ + '，内容自适应)') : 'cbr(固定)'));
 
 // ---- HEVC（H.265）P1 灰度开关（2026-11-12）--------------------------------
 // 默认必须是 H.264：只有 screen.h264.codec === "hevc" 才启用这条编码路径，
@@ -1145,6 +1154,18 @@ function h264GopArgs(fps) {
   };
 }
 
+// 2026-11-17（码率自适应）：NVENC 的码率控制参数。vbr = 内容自适应（CQ 定质量、maxrate 封顶），
+// cbr = 老行为（固定码率）。延迟相关参数（p1/ull/zerolatency/lookahead 0/surfaces 2）两边一致。
+function nvencRcArgs(kbps, kind) {
+  const k = Math.max(2000, Math.round(Number(kbps) || 20000));
+  if (H264_RC !== 'vbr') {
+    if (kind === 'hevc') return ['-rc', 'cbr', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2', '-b:v', String(k) + 'K'];
+    return ['-rc', 'cbr_ld_hq', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2', '-b:v', String(k) + 'K'];
+  }
+  return ['-rc', 'vbr', '-cq', String(H264_CQ), '-b:v', String(k) + 'K',
+    '-maxrate', String(Math.round(k * 1.5)) + 'K', '-bufsize', String(k * 2) + 'K'];
+}
+
 // 编码参数（ddagrab 全屏采集和单窗口采集共用）。只含编码器部分，不含封装尾巴。
 function h264EncOnly() {
   const g = h264GopArgs(H264_FPS);
@@ -1159,8 +1180,8 @@ function h264EncOnly() {
         '-g', g.gop, '-bf', '0', '-profile:v', 'main', '-tag:v', 'hvc1', ...g.extra];
     }
     return ['-c:v', 'hevc_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1',
-      '-rc', 'cbr', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2',
-      '-profile:v', 'main', '-b:v', String(H264_KBPS) + 'K', '-g', g.gop, '-bf', '0', '-tag:v', 'hvc1', ...g.extra];
+      ...nvencRcArgs(H264_KBPS, 'hevc'),
+      '-profile:v', 'main', '-g', g.gop, '-bf', '0', '-tag:v', 'hvc1', ...g.extra];
   }
   return [
     // 编码器：NVENC（硬编，延迟低、CPU 几乎为 0）优先；不可用时回退 h264_mf（软编低延迟档）
@@ -1171,7 +1192,7 @@ function h264EncOnly() {
         ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '22',
            '-b:v', String(H264_KBPS) + 'K', '-maxrate', String(H264_KBPS) + 'K', '-bufsize', String(H264_KBPS * 2) + 'K',
            '-g', g.gop, '-bf', '0', ...(H264_NATIVE ? ['-profile:v', 'high', '-level', '5.2'] : []), ...g.extra]
-        : ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc', 'cbr_ld_hq', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2', ...(H264_NATIVE ? ['-profile:v', 'high', '-level', '5.2'] : []), '-b:v', String(H264_KBPS) + 'K', '-g', g.gop, '-bf', '0', ...g.extra])
+        : ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', ...nvencRcArgs(H264_KBPS, 'h264'), ...(H264_NATIVE ? ['-profile:v', 'high', '-level', '5.2'] : []), '-g', g.gop, '-bf', '0', ...g.extra])
       : ['-c:v', 'h264_mf', '-scenario', 'display_remoting', '-rate_control', 'ld_vbr', '-quality', H264_QF ? '90' : '70', '-b:v', String(H264_KBPS) + 'K', '-g', g.gop, '-bf', '0']),
   ];
 }
@@ -2413,9 +2434,10 @@ function s2ConnectAudio() {
 function s2EncArgs(fps, kbps) {
   const gop = String(Math.max(1, Math.round(fps / 2)));
   if (H264_ENCODER === 'nvenc') {
+    // 2026-11-17：第二路也走同一套码率控制（静止时同样掉下来，别再固定烧 13.8M）
     return ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1',
-      '-rc', 'cbr_ld_hq', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2',
-      '-b:v', String(kbps) + 'K', '-g', gop, '-bf', '0'];
+      ...nvencRcArgs(kbps, 'h264'),
+      '-g', gop, '-bf', '0'];
   }
   return ['-c:v', 'h264_mf', '-scenario', 'display_remoting', '-rate_control', 'ld_vbr',
     '-quality', '70', '-b:v', String(kbps) + 'K', '-g', gop, '-bf', '0'];
