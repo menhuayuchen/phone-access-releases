@@ -3014,8 +3014,15 @@ try {
       finish(mx ? 'ok' : (why || 'none-supported'));
     };
     var runLadder = function (kind) {
+      // 2026-11-17（平板实测）：它自报 HEVC 上限只有 1920x1200@90，而 UU 在同一块屏上能跑 2560 HEVC。
+      // 差别的关键在于 **level**：我们按"分辨率×帧率"算出最小 level（2560x1600@60 → L150），
+      // 而平台往往只对外宣称较低的 level（4.1）就一律拒绝 —— 但解码器实际能吃下更大分辨率。
+      // 所以 HEVC 阶梯后面追加两个"**低 level 探测**"候选（第 4 个字段 = 强制 level）：
+      // 平台若接受 L123(4.1)/L120(4.0) 下的 2560，就说明它是被 level 卡住、真实能力没这么低。
       var CAND = (kind === 'hevc')
-        ? [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60], [1920, 1200, 90], [1920, 1200, 60]]
+        ? [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
+           [2560, 1600, 60, 123], [2560, 1600, 90, 123], [2560, 1600, 30, 120],
+           [1920, 1200, 90], [1920, 1200, 60]]
         : [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
            [1920, 1200, 120], [1920, 1200, 90], [1920, 1200, 60],
            [1600, 1000, 60], [1280, 800, 60], [1280, 800, 30]];
@@ -3025,7 +3032,9 @@ try {
         if (Date.now() - t0 > 1800) return ladderDone('timeout-' + kind);
         var c = CAND[i++];
         var cfg = {
-          codec: (kind === 'hevc') ? __devCapHevcCodec(c[0], c[1], c[2]) : __devCapAvcCodec(c[0], c[1], c[2]),
+          codec: (kind === 'hevc')
+            ? (c[3] ? ('hvc1.1.6.L' + c[3] + '.90') : __devCapHevcCodec(c[0], c[1], c[2]))
+            : __devCapAvcCodec(c[0], c[1], c[2]),
           codedWidth: c[0], codedHeight: c[1],
           hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true
         };
@@ -4529,6 +4538,7 @@ async function startH264() {
             const _why1 = 'configure:' + String((e && e.message) || 'fail') + ' codec=' + String(m.codec || '');
             try { markHevcFallback('ws-hevc:' + String((e && e.message) || 'configure')); } catch (e2) { }
             try { wsFailReport(_why1); } catch (e2) { }
+            try { wsDetachForFallback(); } catch (e2) { }
             try { h264.decoder.close(); } catch (e2) { }
             setNote('这台设备的 WebCodecs 解不了 HEVC，已回到 H.264', 7000);
             setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300);
@@ -4552,6 +4562,10 @@ async function startH264() {
     const buf = new Uint8Array(ev.data);
     if (buf.length < 9) return;
     if (!h264.configured) return;
+    // 2026-11-17（平板实测踩到的竞态）：解码器可能已被关（切档/回落/重建），但旧 socket 还在喂帧，
+    // 结果是一串 "Cannot call 'decode' on a closed codec" —— 被误判成"HEVC 解不了"再回落一次。
+    // 这里按解码器状态硬挡：不是 configured 就直接丢帧。
+    try { if (!h264.decoder || h264.decoder.state !== 'configured') return; } catch (e) { return; }
     const ts = new DataView(ev.data).getInt32(0);
     const key = buf[4] === 1;
     const len = new DataView(ev.data).getUint32(5);
@@ -4570,6 +4584,7 @@ async function startH264() {
           window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
           try { markHevcFallback('ws-hevc:decode-fail'); } catch (e2) { }
           try { wsFailReport('decode-fail:' + String((e && e.message) || '') + ' errs=' + (h264.errs | 0)); } catch (e2) { }
+          try { wsDetachForFallback(); } catch (e2) { }
           setNote('HEVC 解码失败，已回到 H.264', 6000);
         }
         restartH264();
@@ -4588,6 +4603,7 @@ async function startH264() {
         window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
         try { markHevcFallback('ws-hevc:5s-no-init'); } catch (e2) { }
         try { wsFailReport('5s-no-init codec=' + String(h264.codec || '') + ' wsState=' + (h264.ws ? h264.ws.readyState : '-')); } catch (e2) { }
+        try { wsDetachForFallback(); } catch (e2) { }
         setNote('HEVC 通道没起来，已回到 H.264', 6000);
         restartH264();
         return;
@@ -4605,6 +4621,14 @@ async function startH264() {
 }function restartH264() { if (h264Supported()) startH264(); else startMjpeg(); }
 // 2026-11-17：WS+HEVC 通道**失败原因**上报。平板不能开 devtools，没有这条的话，
 // 下次只能看到"回落了 H.264"却完全不知道为什么（服务端会打一行 [ws-fail]）。
+// 2026-11-17（平板实测）：回落/重建前把旧 socket 摘干净 —— 否则它继续喂帧，
+// 会在已关闭的解码器上 decode 报错，被误判成 HEVC 解不了再回落一次。
+function wsDetachForFallback() {
+  try { h264.configured = false; } catch (e) { }
+  try { if (h264.ws) { h264.ws.onmessage = null; h264.ws.onclose = null; h264.ws.onerror = null; h264.ws.close(); } } catch (e) { }
+  try { h264.ws = null; } catch (e) { }
+  try { if (h264.failTimer) { clearTimeout(h264.failTimer); h264.failTimer = null; } } catch (e) { }
+}
 function wsFailReport(why) {
   try {
     fetch('/wc264-diag?k=' + encodeURIComponent(KEY), {
@@ -11277,7 +11301,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.14';
+export const PAGE_VER = '2026-11-16.16';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
