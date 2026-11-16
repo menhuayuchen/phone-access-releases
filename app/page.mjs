@@ -5523,6 +5523,18 @@ function stopLongRing(ok) {
 
 
 async function postEvents(evs) {
+  // 2026-11-17（输入延迟阶段 0）：**优先复用已经在跑的视频 WebSocket（/ws-h264）**。
+  // 现在每个输入批次是一次 /input POST：手机上白白多一次 HTTP 请求往返 + 请求头，
+  // 走 tailnet/弱网时还要吃 TCP 慢启动与队头阻塞。这条 WS 本来就是为视频建好的、一直开着，
+  // 客户端往上发一帧 {"t":"in","ev":[…] } 就能直接注入。
+  // WS 不可用时（RTC 路径 / 老页面 / WS 正在重连）仍然回落到 /input，行为不变。
+  try {
+    var _ws = (typeof h264 !== 'undefined' && h264) ? h264.ws : null;
+    if (_ws && _ws.readyState === 1) {
+      _ws.send(JSON.stringify({ t: 'in', ev: evs }));
+      return;
+    }
+  } catch (e) { }
   try {
     await fetch('/input', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ events: evs }) });
@@ -11398,7 +11410,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.25';
+export const PAGE_VER = '2026-11-16.26';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

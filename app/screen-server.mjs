@@ -154,6 +154,9 @@ let rawStamp = 0;
 // 各自写死 1280 / 1280×800，非 16:10 屏上两者会不一致。
 const rtc = createRtc({ log: (m) => console.log('rtc: ' + m), rawStampFn: () => rawStamp, prime: { width: RTC_W, height: RTC_H } });
 const input = createInput({ log: (m) => console.log('input: ' + m) });
+// 2026-11-17（输入延迟阶段 0）：输入事件的来源计数（http = 老 /input 通道，ws = 复用视频 WS 的新通道）。
+// 只做可观测性，不参与逻辑；/h264-status 里能看到 http/ws 各发了多少。
+const INPUT_STATS = { http: 0, ws: 0, since: Date.now() };
 const decoder = createDecoder({ onFrame: (i420, w, h) => rtc.video(i420, w, h), log: (m) => console.log(m), width: RTC_W });
 let rtcMode = false;   // 流畅模式：MJPEG 帧解码后推给 WebRTC
 let rtcActiveAt = 0;   // 最近一次有 RTC 观众/刚开启的时间（用于没人看时让抓屏休息）
@@ -3031,6 +3034,25 @@ function attachH264Ws(server, key) {
     console.log('h264: viewer connected (' + h264.clients.size + ')');
     h264Start();
     h264SendInit(ws);
+    // 2026-11-17（输入延迟阶段 0）：**把输入放进这条已经建立的 WebSocket**。
+    // 为什么不走 HTTP：现在每个输入批次都是一次 /input POST —— 手机上每次要付
+    // HTTP 头 + 请求往返；走 tailnet/弱网时还要吃 TCP 慢启动与队头阻塞。
+    // 这条 WS 本来就为视频建立了、一直开着，客户端往上发一帧 JSON 就能注入，
+    // 没有请求往返、没有额外连接、也没有 HTTP 头开销。
+    // 协议：客户端发文本帧 {"t":"in","ev":[{...}]}（ev 直接是原来 /input 的事件对象）。
+    // 保留 /input HTTP 通道做兜底（老页面 / RTC 路径 / WS 没起来时）。
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      try {
+        const s = String(data);
+        if (s.indexOf('"in"') < 0) return;
+        const m = JSON.parse(s);
+        if (!m || m.t !== 'in') return;
+        const evs = Array.isArray(m.ev) ? m.ev : [];
+        for (const ev of evs) { try { input.send(ev); } catch (e) { } }
+        INPUT_STATS.ws += evs.length;
+      } catch (e) { }
+    });
     ws.on('close', () => {
       h264.clients.delete(ws);
       console.log('h264: viewer closed (' + h264.clients.size + ')');
@@ -7272,7 +7294,8 @@ async function handler(req, res) {
       '== 编码/画面 ==',
       JSON.stringify({
         enabled: H264_ENABLED, capable: H264_CAPABLE, reason: H264_REASON, encoder: H264_ENCODER, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
-        viewers: h264.clients.size, lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT
+        viewers: h264.clients.size, lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT,
+    input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws }
       }),
       '',
       '== WebRTC264 ==',
@@ -8038,6 +8061,8 @@ async function handler(req, res) {
       fps: H264_FPS,
       kbps: H264_KBPS,
       viewers: h264.clients.size,
+      // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
+      input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
       // 单窗口采集（实验）：非 0 表示正在抓这个窗口
       win: H264_WIN,
       // 单窗口采集时，被采集窗口客户区在屏幕上的物理矩形（页面输入坐标用）
@@ -8342,7 +8367,8 @@ async function handler(req, res) {
       try {
         const m = JSON.parse(body || '{}');
         const evs = Array.isArray(m.events) ? m.events : (m.t ? [m] : []);
-        for (const ev of evs) input.send(ev);
+        for (const ev of evs) { input.send(ev); }
+        INPUT_STATS.http += evs.length;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, sent: evs.length, ...input.stats() }));
       } catch { res.writeHead(400); res.end('bad json'); }
