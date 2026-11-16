@@ -2965,6 +2965,21 @@ function __devCapPick(capF, capK, capW) {
     //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
     //   · 1280/1600 这种更低档**只由服务端阶梯降级**决定（真失败两次才降一档，有证据才降）。
     if (w < 1920 && wMax >= 1920) w = 1920;
+    // 2026-11-17（真机实测修正，重要）：**HEVC 下允许按物理屏宽放行**，不再信 isConfigSupported。
+    // 证据（平板 TB335FC 真机）：探测自报 maxHevc=1920x1200@90，但把编码器切到 2560x1600 后，
+    // 它的 WS+HEVC 通道实测解到 **73fps / 11Mbps**、无 ws-fail —— 说明 isConfigSupported 对 HEVC
+    // 分辨率判断**偏保守**（它按 level 卡，而解码器实际能吃）。所以：
+    //   物理屏宽（screen.width * dpr，平板 = 2560）≥ 2400 且 HEVC 可用时，允许提到物理宽（上限 2560）。
+    // 安全网仍在：真解不动 → 服务端阶梯先降帧率、再降分辨率，页面侧也有三层回落。
+    try {
+      var _hevcOn = false;
+      try { _hevcOn = !!(typeof __hevcCap !== 'undefined' && __hevcCap.wc && __hevcCap.hw); } catch (e) { _hevcOn = false; }
+      var _physW = Math.round((Number(d.sw) || 0) * (Number(d.dpr) || 1));
+      if (_hevcOn && _physW >= 2400 && (Number(mx.w) || 0) >= 1920) {
+        var _target = Math.min(2560, _physW, wMax);
+        if (_target > w) w = _target;
+      }
+    } catch (e) { }
     // 2026-11-17（零风险真机实验开关）：?forcew=2560 覆盖探测出来的宽度上限。
     // 为什么需要：平板那次 **2560 的 init 是被接受的**（失败原因是"缺关键帧"，不是 configure 拒绝），
     // 说明 isConfigSupported 对分辨率的判断比真实解码能力**保守**。这个开关用来在真机上验证
@@ -4720,6 +4735,7 @@ function ws264Diag() {
       client: (function () { try { return (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { return ''; } })(),
       stats: { ws: 1, dec: h264.frames | 0, drop: h264.errs | 0, cfg: h264.decoderCfg | 0 },
       cw: cw, ch: ch,
+      sw: (h264.streamW | 0), sh: (h264.streamH | 0),
       vw: vid.videoWidth || 0, vh: vid.videoHeight || 0,
       fps: Math.round((h264.fps || 0) * 10) / 10,
       mbps: Math.round(mbps * 10) / 10,
@@ -11358,7 +11374,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.20';
+export const PAGE_VER = '2026-11-16.21';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

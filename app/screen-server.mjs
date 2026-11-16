@@ -7840,6 +7840,8 @@ async function handler(req, res) {
           + ' over=' + n(s.arrOver) + ' under=' + n(s.arrUnder)
           + ' lost=' + n(m.lost) + ' pli=' + n(m.pli)
           + ' canvas=' + n(m.cw) + 'x' + n(m.ch) + ' vid=' + n(m.vw) + 'x' + n(m.vh)
+          // 2026-11-17：WS 路径（useTrack）下 canvas/vid 可能为 0，靠 init 宣告的 stream 尺寸取证
+          + ' stream=' + n(m.sw) + 'x' + n(m.sh)
           + ' fps=' + n(m.fps) + ' mbps=' + n(m.mbps) + ' buf=' + n(m.buf) + 'ms'
           // 2026-11-11：手机端刷新节奏 vs 呈现节奏。判断"解码 120 只画 60"归谁。
           + ' raf=' + n(m.raf) + 'Hz 解=' + (Math.round((Number(m.decHz) || 0) * 10) / 10)
