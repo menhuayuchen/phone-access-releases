@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>latency-bar — 毫秒条形时钟（可程序化解码）</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/*
+  latency-bar.html —— 给端到端延迟测量用，**不需要 OCR**：
+  · 画布四边有 4px 白框 —— 手机上量出「内容区」的左右边界
+  · 中间一条白色横条，长度 = 当前这一秒内已过去的毫秒数 / 1000
+    => 从手机截图量出横条右端，就能算出「截图那一刻屏幕上显示的是第几毫秒」
+  · 每 100ms 画一个刻度短线，便于人工核对
+  · 右上角同时画一个数字时钟（只供人看，不参与计算）
+
+  用法：电脑全屏打开本页 -> 手机远程看它 -> 截图 ->
+        量出 (barEnd - contentLeft) / (contentRight - contentLeft) * 1000 = 显示毫秒
+        再用电脑侧「发起截图时刻」减去「显示时刻」得到端到端延迟。
+*/
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+let W = 2560, H = 1600;
+function resize() {
+  W = cv.width = Math.round(window.innerWidth * (window.devicePixelRatio || 1));
+  H = cv.height = Math.round(window.innerHeight * (window.devicePixelRatio || 1));
+}
+resize();
+window.addEventListener('resize', resize);
+
+const BAR_H = 360;
+const BORDER = 8;
+
+function draw() {
+  const now = new Date();
+  const ms = now.getMilliseconds();
+  const frac = ms / 1000;
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+
+  // 白边框（手机上用来定位内容区）
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = BORDER;
+  ctx.strokeRect(BORDER / 2, BORDER / 2, W - BORDER, H - BORDER);
+
+  // 刻度：每 100ms 一根，长 60px，从底部往上
+  ctx.fillStyle = '#666';
+  for (let i = 1; i <= 9; i++) {
+    const x = Math.round((W - 2 * BORDER) * i / 10) + BORDER;
+    ctx.fillRect(x - 2, H - BORDER - 90, 4, 60);
+  }
+
+  // 条形时钟：宽度 = 秒内进度
+  const y = Math.round(H / 2 - BAR_H / 2);
+  const full = W - 2 * BORDER;
+  const w = Math.round(full * frac);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(BORDER, y, w, BAR_H);
+
+  // 参考刻度线（在条上每 200ms 一根黑线，方便核对）
+  ctx.fillStyle = '#000';
+  for (let i = 1; i <= 4; i++) {
+    const x = BORDER + Math.round(full * i / 5);
+    ctx.fillRect(x - 2, y, 4, BAR_H);
+  }
+
+  // 数字时钟（供人看）
+  const p2 = (n) => String(n).padStart(2, '0');
+  ctx.fillStyle = '#0f0';
+  ctx.font = 'bold ' + Math.round(H / 14) + 'px Consolas, monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'top';
+  ctx.fillText(p2(now.getHours()) + ':' + p2(now.getMinutes()) + ':' + p2(now.getSeconds()) + '.' + String(ms).padStart(3, '0'), W - 60, 60);
+
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
