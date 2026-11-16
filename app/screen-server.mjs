@@ -7433,14 +7433,21 @@ async function handler(req, res) {
       }
       if (m.auto === true && _dpcid) {
         try {
-          const lim = devProfCeiling(_dpcid);
-          if (lim) {
-            let clamped = false;
-            if (Number.isFinite(Number(m.fps)) && Number(m.fps) > lim.fps) { m.fps = lim.fps; clamped = true; }
-            if (Number.isFinite(Number(m.width)) && Number(m.width) > lim.w) { m.width = lim.w; clamped = true; }
-            if (Number.isFinite(Number(m.kbps)) && Number(m.kbps) > lim.kbps) { m.kbps = lim.kbps; clamped = true; }
-            if (clamped) console.log('[devprof] 自动档按 ' + _dpcid.slice(0, 24) + ' 的记忆上限压到 '
-              + lim.w + 'x' + lim.h + '@' + lim.fps + ' ' + lim.kbps + 'kbps（step=' + lim.step + '）');
+          // 2026-11-17（真机实验开关）：带 forceW 的请求跳过"设备能力上限"。
+          // 用途：验证"isConfigSupported 判断保守、真实解码其实能上 2560"这个假设。
+          // 只在页面显式带 ?forcew= 时生效，普通用户请求完全不受影响。
+          if (Number(m.forceW) >= 640) {
+            try { console.log('[devprof] 实验：按 forceW=' + Number(m.forceW) + ' 跳过档位上限（client=' + _dpcid.slice(0, 24) + '）'); } catch { }
+          } else {
+            const lim = devProfCeiling(_dpcid);
+            if (lim) {
+              let clamped = false;
+              if (Number.isFinite(Number(m.fps)) && Number(m.fps) > lim.fps) { m.fps = lim.fps; clamped = true; }
+              if (Number.isFinite(Number(m.width)) && Number(m.width) > lim.w) { m.width = lim.w; clamped = true; }
+              if (Number.isFinite(Number(m.kbps)) && Number(m.kbps) > lim.kbps) { m.kbps = lim.kbps; clamped = true; }
+              if (clamped) console.log('[devprof] 自动档按 ' + _dpcid.slice(0, 24) + ' 的记忆上限压到 '
+                + lim.w + 'x' + lim.h + '@' + lim.fps + ' ' + lim.kbps + 'kbps（step=' + lim.step + '）');
+            }
           }
         } catch { }
       }

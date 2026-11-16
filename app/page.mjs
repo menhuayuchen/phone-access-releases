@@ -1656,6 +1656,12 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   try {
     if (HQMODE.autoFps && Number(HQMODE.autoStartW) > 0) body.width = Math.round(HQMODE.autoStartW);
   } catch (e) { }
+  // 2026-11-17（真机实验）：?forcew=2560 时把意图也告诉服务端，
+  // 否则服务端会按"设备能力上限"把 2560 压回 1920，实验就做不成。
+  try {
+    var _fwv = Number(new URLSearchParams(location.search).get('forcew') || 0);
+    if (_fwv >= 640) body.forceW = Math.round(_fwv);
+  } catch (e) { }
   // 2026-11-17（换档不断流的体验层）：这次如果**真的会换档**（帧率或宽度与当前实际不同），
   // 先弹一句提示 —— 换档会重建编码器、画面冻结 1~2 秒（会话/解码器不会重协商，已实测），
   // 有这句话用户就不会以为"卡死了"。纯文案，失败也不影响链路。
@@ -2959,6 +2965,14 @@ function __devCapPick(capF, capK, capW) {
     //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
     //   · 1280/1600 这种更低档**只由服务端阶梯降级**决定（真失败两次才降一档，有证据才降）。
     if (w < 1920 && wMax >= 1920) w = 1920;
+    // 2026-11-17（零风险真机实验开关）：?forcew=2560 覆盖探测出来的宽度上限。
+    // 为什么需要：平板那次 **2560 的 init 是被接受的**（失败原因是"缺关键帧"，不是 configure 拒绝），
+    // 说明 isConfigSupported 对分辨率的判断比真实解码能力**保守**。这个开关用来在真机上验证
+    // "2560 到底能不能解"，验证通过再把探测策略改掉；不带参数时行为完全不变。
+    try {
+      var _fw = Number(new URLSearchParams(location.search).get('forcew') || 0);
+      if (_fw >= 640 && _fw > w) w = Math.min(_fw, wMax);
+    } catch (e) { }
     var f = Math.min(Number(mx.f) || 30, __devCapStepHz(d.hz), Number(capF) || 120);
     f = Math.max(30, Math.round(f));
     var k = Math.round(w * f * 0.12 / 1000) * 1000;      // 经验：0.12 bit/像素/帧（1920x1200@60 ≈ 14M）
@@ -11344,7 +11358,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.19';
+export const PAGE_VER = '2026-11-16.20';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
