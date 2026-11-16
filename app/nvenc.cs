@@ -181,10 +181,12 @@ class NvEncSpike
         int fps = args.Length > 4 ? int.Parse(args[4]) : 60;
         int kbps = args.Length > 5 ? int.Parse(args[5]) : 20000;
         codecName = args.Length > 6 ? args[6].ToLowerInvariant() : "hevc";
+        wsMode = args.Length > 8 && args[8] == "ws";
         bool cbr = args.Length > 7 && args[7].ToLowerInvariant() == "cbr";
 
         s_args = args;
-        try { Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }); } catch { }
+        if (wsMode) { try { Console.SetOut(Console.Error); } catch { } }   // ws 模式下 stdout 只放二进制协议，日志全部走 stderr
+        else { try { Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }); } catch { } }
         try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
 
         if (!InitDxgi()) { Console.WriteLine("FAIL: dxgi"); return; }
@@ -200,16 +202,14 @@ class NvEncSpike
         var cpu0 = proc.TotalProcessorTime;
         int intervalMs = Math.Max(1, 1000 / Math.Max(1, fps));
 
-        using (var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20))
+        using (var fs = new FileStream(wsMode ? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "nvenc-ws.tmp") : outPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20))
         {
             while (sw.Elapsed.TotalSeconds < seconds)
             {
                 long t0 = sw.ElapsedMilliseconds;
-                if (frames < 3) Console.WriteLine("  loop#" + frames + " t=" + sw.ElapsedMilliseconds + "ms");
                 bool got;
                 if (s_args != null && s_args.Length > 8 && s_args[8].StartsWith("tun")) { try { dev.ImmediateContext.Flush(); } catch { } got = true; }   // 隔离测试：不经过 VideoProcessor，直接编一块空纹理
                 else { try { got = GrabAndScale(); } catch (Exception ex) { Console.WriteLine("grab err: " + ex.Message); got = false; } }
-                if (frames < 3) Console.WriteLine("  grab=" + got);
                 if (got)
                 {
                     bool forceIdr = (frames % gop) == 0;
@@ -606,6 +606,141 @@ class NvEncSpike
         }
         finally { Marshal.FreeHGlobal(reg); Marshal.FreeHGlobal(map); }
     }
+    // ===== N2：输出成"服务端 /ws-h264 同款"格式，便于直接接入现有链路 =====
+    // 约定（stdout）：第一行是人类可读的 init JSON（以 \n 结尾），之后全是二进制帧：
+    //   [ts uint32 BE][key uint8][len uint32 BE][data=4 字节长度前缀的 NAL 序列]
+    // 说明：这正好是 h264SendFrame() 发给浏览器的东西，服务端只要透传即可。
+    static bool wsMode = false;
+    static bool initSent = false;
+    static byte[] vps, sps, pps;
+    static long frameIdxOut = 0;
+
+    static void EmitInitIfNeeded(long ts, byte[] frameData)
+    {
+        if (initSent) return;
+        if (vps == null || sps == null || pps == null) return;
+        byte[] hvcC = BuildHvcC();
+        string json = "{\"type\":\"h264-init\",\"codec\":\"hvc1.1.6.L153.90\",\"kind\":\"hevc\",\"description\":\""
+            + Convert.ToBase64String(hvcC) + "\",\"timescale\":90000,\"width\":" + outW + ",\"height\":" + outH + "}\n";
+        byte[] jb = System.Text.Encoding.UTF8.GetBytes(json);
+        var so = Console.OpenStandardOutput();
+        so.Write(jb, 0, jb.Length);
+        so.Flush();
+        initSent = true;
+        Console.Error.WriteLine("ws init 已发送，hvcC " + hvcC.Length + " 字节，首帧 " + frameData.Length + " 字节");
+    }
+
+    static byte[] BuildHvcC()
+    {
+        // HEVCDecoderConfigurationRecord：从 SPS 里取 profile/tier/level，再附 VPS/SPS/PPS 三个数组
+        byte[] s = sps;   // 含 2 字节 NAL 头
+        int p = 2;
+        byte profByte = s[p + 1];
+        int profileSpace = (profByte >> 6) & 3;
+        int tierFlag = (profByte >> 5) & 1;
+        int profileIdc = profByte & 0x1F;
+        byte[] compat = new byte[4]; Array.Copy(s, p + 2, compat, 0, 4);
+        byte[] constraint = new byte[6]; Array.Copy(s, p + 6, constraint, 0, 6);
+        byte levelIdc = s[p + 12];
+
+        var ms = new System.IO.MemoryStream();
+        ms.WriteByte(1);
+        ms.WriteByte((byte)((profileSpace << 6) | (tierFlag << 5) | profileIdc));
+        ms.Write(compat, 0, 4);
+        ms.Write(constraint, 0, 6);
+        ms.WriteByte(levelIdc);
+        ms.WriteByte(0xF0); ms.WriteByte(0x00);        // min_spatial_segmentation_idc = 0
+        ms.WriteByte(0xFC);                             // parallelismType = 0
+        ms.WriteByte(0xFD);                             // chromaFormat = 1 (420)
+        ms.WriteByte(0xF8);                             // bitDepthLuma = 8
+        ms.WriteByte(0xF8);                             // bitDepthChroma = 8
+        ms.WriteByte(0x00); ms.WriteByte(0x00);         // avgFrameRate
+        ms.WriteByte(0x0F);                             // numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
+        ms.WriteByte(3);                                // numOfArrays
+        WriteArray(ms, 32, vps);
+        WriteArray(ms, 33, sps);
+        WriteArray(ms, 34, pps);
+        return ms.ToArray();
+    }
+
+    static void WriteArray(System.IO.MemoryStream ms, int nalType, byte[] nal)
+    {
+        ms.WriteByte((byte)(0x80 | nalType));           // completeness=1
+        ms.WriteByte(0x00); ms.WriteByte(0x01);         // numNalus = 1
+        ms.WriteByte((byte)(nal.Length >> 8)); ms.WriteByte((byte)(nal.Length & 0xFF));
+        ms.Write(nal, 0, nal.Length);
+    }
+
+    // 把一块 Annex-B 码流拆成 NAL，转成 4 字节长度前缀的 AVCC 帧，并顺手收集 VPS/SPS/PPS
+    static byte[] AnnexBToAvcc(byte[] data, out bool isKey)
+    {
+        isKey = false;
+        var list = new System.Collections.Generic.List<byte[]>();
+        int i = 0;
+        while (i < data.Length - 3)
+        {
+            int start = -1, hdr = 0;
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) { start = i; hdr = 3; }
+            else if (i + 3 < data.Length && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) { start = i; hdr = 4; }
+            if (start < 0) { i++; continue; }
+            int nalStart = start + hdr;
+            if (nalStart >= data.Length) break;
+            int type = (data[nalStart] >> 1) & 0x3F;
+            // 找下一个起始码
+            int next = data.Length;
+            for (int j = nalStart + 1; j < data.Length - 2; j++)
+            {
+                if (data[j] == 0 && data[j + 1] == 0 && (data[j + 2] == 1 || (data[j + 2] == 0 && j + 3 < data.Length && data[j + 3] == 1))) { next = j; break; }
+            }
+            int len = next - nalStart;
+            if (len > 0)
+            {
+                byte[] nal = new byte[len];
+                Array.Copy(data, nalStart, nal, 0, len);
+                if (type == 32) vps = nal;
+                else if (type == 33) sps = nal;
+                else if (type == 34) pps = nal;
+                else
+                {
+                    if (type == 19 || type == 20) isKey = true;
+                    list.Add(nal);
+                }
+            }
+            i = next;
+        }
+        int total = 0;
+        foreach (var n in list) total += 4 + n.Length;
+        byte[] avcc = new byte[total];
+        int o = 0;
+        foreach (var n in list)
+        {
+            avcc[o] = (byte)(n.Length >> 24); avcc[o + 1] = (byte)(n.Length >> 16);
+            avcc[o + 2] = (byte)(n.Length >> 8); avcc[o + 3] = (byte)n.Length;
+            o += 4;
+            Array.Copy(n, 0, avcc, o, n.Length);
+            o += n.Length;
+        }
+        return avcc;
+    }
+
+    static void EmitWsFrame(byte[] annexb, long ts)
+    {
+        bool key;
+        byte[] avcc = AnnexBToAvcc(annexb, out key);
+        if (avcc.Length == 0) return;
+        EmitInitIfNeeded(ts, avcc);
+        if (!initSent) return;
+        byte[] head = new byte[9];
+        head[0] = (byte)(ts >> 24); head[1] = (byte)(ts >> 16); head[2] = (byte)(ts >> 8); head[3] = (byte)ts;
+        head[4] = (byte)(key ? 1 : 0);
+        head[5] = (byte)(avcc.Length >> 24); head[6] = (byte)(avcc.Length >> 16);
+        head[7] = (byte)(avcc.Length >> 8); head[8] = (byte)avcc.Length;
+        var so = Console.OpenStandardOutput();
+        so.Write(head, 0, 9);
+        so.Write(avcc, 0, avcc.Length);
+        so.Flush();
+        frameIdxOut++;
+    }
     static bool GrabAndScale()
     {
         SharpDX.DXGI.OutputDuplicateFrameInformation fi;
@@ -680,9 +815,7 @@ class NvEncSpike
         Marshal.WriteInt32(picBuf, 68, 1);   // pictureStruct: NV_ENC_PIC_STRUCT_FRAME = 1（0 不是合法值）
         Marshal.WriteInt32(picBuf, 72, 0xFF); // pictureType: NV_ENC_PIC_TYPE_UNKNOWN = 0xFF
 
-        if (frameIdx < 3) Console.WriteLine("  -> EncodePicture 调用前");
         int rc = fEncode(session, picBuf);
-        if (frameIdx < 3) Console.WriteLine("  -> EncodePicture 返回 rc=" + rc);
         if (rc != NV_ENC_SUCCESS && rc != NV_ENC_ERR_NEED_MORE_INPUT)
         {
             string le = LastErr(); Console.WriteLine("EncodePicture rc=" + rc + (le == "" ? "（无错误文本）" : (" err=" + le)));
@@ -702,17 +835,15 @@ class NvEncSpike
             if (lrc == NV_ENC_ERR_NEED_MORE_INPUT) return total;
             if (lrc != NV_ENC_SUCCESS) { Console.WriteLine("LockBitstream rc=" + lrc + " " + LastErr()); return total; }
             int size = Marshal.ReadInt32(lockBuf, 36);
-            if (frameIdx < 3) Console.WriteLine("  -> locked size=" + size);
             // NV_ENC_LOCK_BITSTREAM 真实布局：bitstreamSizeInBytes@36、outputTimeStamp@40(8B)、outputDuration@48(8B)、
             // **bitstreamBufferPtr@56**（之前写成 40，取到的是时间戳 → 空指针）
             IntPtr data = Marshal.ReadIntPtr(lockBuf, 56);
-            if (frameIdx < 3) Console.WriteLine("  -> data=0x" + data.ToString("X") + " size=" + size);
-            if (size > 0 && data == IntPtr.Zero) Console.WriteLine("  !! 码流指针为空（size=" + size + "）");
             if (size > 0 && data != IntPtr.Zero)
             {
                 byte[] buf = new byte[size];
                 Marshal.Copy(data, buf, 0, size);
-                fs.Write(buf, 0, size); fs.Flush();
+                if (wsMode) EmitWsFrame(buf, frameIdx * 33333);
+                else { fs.Write(buf, 0, size); fs.Flush(); }
                 total += size;
             }
             fUnlockBs(session, bsBuf);

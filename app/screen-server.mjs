@@ -1237,6 +1237,101 @@ function h264ResetCounters() {
   h264.frames = 0;
 }
 
+// ============================================================================
+// 2026-11-17（阶段 2 / N2 试接）：**原生编码器通道**（零拷贝 DXGI+NVENC，nvenc.exe）。
+// 它的输出格式故意做成和 /ws-h264 完全一致：第一行 init JSON，之后
+//   [ts uint32BE][key u8][len uint32BE][data=4 字节长度前缀的 NAL]
+// 所以这里只需要拼 initInfo + 逐帧 h264SendFrame，其它（WS 广播、诊断、看门狗）全部复用现成的。
+// 默认关闭：配置 screen.h264.nativeEncoder = true 才走；失败/缺文件自动回退 ffmpeg。
+// ============================================================================
+const NATIVE_ENC_EXE = join(HERE, 'bin', 'nvenc.exe');
+function h264NativeWanted() {
+  if (!H264_ENABLED) return false;
+  if (H264_CODEC !== 'hevc') return false;
+  if (H264_ENCODER !== 'nvenc') return false;
+  if (!fileExists(NATIVE_ENC_EXE)) return false;
+  try { return !!(cfgH264 && cfgH264.nativeEncoder === true); } catch { return false; }
+}
+
+function h264AttachNative(proc) {
+  const isCurrent = () => h264.proc === proc;
+  let buf = Buffer.alloc(0);
+  let inited = false;
+  proc.stdout.on('data', (d) => {
+    if (!isCurrent()) return;
+    h264.bytes += d.length;
+    buf = Buffer.concat([buf, d]);
+    if (!inited) {
+      const nl = buf.indexOf(0x0a);
+      if (nl < 0) { if (buf.length > 64 * 1024) { buf = Buffer.alloc(0); } return; }
+      let j = null;
+      try { j = JSON.parse(buf.slice(0, nl).toString('utf8')); } catch { j = null; }
+      buf = buf.slice(nl + 1);
+      if (!j || j.type !== 'h264-init') {
+        // 第一行不是 init：可能是旧格式/异常，直接当失败处理（交给上层回退）
+        h264.lastError = 'native: 首行不是 h264-init';
+        try { proc.kill(); } catch { }
+        return;
+      }
+      const hvcC = j.description ? Buffer.from(String(j.description), 'base64') : null;
+      h264.initInfo = {
+        avcC: null,
+        hvcC: hvcC,
+        kind: 'hevc',
+        sampleEntry: 'hvc1',
+        timescale: Number(j.timescale) || 90000,
+        width: Number(j.width) || H264_W,
+        height: Number(j.height) || H264_H,
+        codec: String(j.codec || 'hvc1.1.6.L153.90'),
+        sprop: null
+      };
+      try {
+        const hi = hvcC ? hevcHvcCInfo(hvcC) : null;
+        if (hi && hi.vps.length && hi.sps.length && hi.pps.length) {
+          h264.initInfo.sprop = {
+            vps: hi.vps[0].toString('base64'),
+            sps: hi.sps[0].toString('base64'),
+            pps: hi.pps[0].toString('base64'),
+            profile: String(hi.profile), level: String(hi.level), tier: String(hi.tier)
+          };
+        }
+      } catch { }
+      inited = true;
+      console.log('h264: [native] init ' + h264.initInfo.codec + ' ' + h264.initInfo.width + 'x' + h264.initInfo.height
+        + ' hvcC=' + (hvcC ? hvcC.length : 0) + 'B');
+      for (const ws of h264.clients) { try { h264SendInit(ws); } catch { } }
+    }
+    // 逐帧：[ts][key][len][data]
+    let off = 0;
+    while (buf.length - off >= 9) {
+      const ts = buf.readInt32BE(off);
+      const key = buf[off + 4] === 1;
+      const len = buf.readUInt32BE(off + 5);
+      if (len <= 0 || len > 32 * 1024 * 1024) { buf = Buffer.alloc(0); break; }
+      if (buf.length - off < 9 + len) break;
+      const data = buf.subarray(off + 9, off + 9 + len);
+      off += 9 + len;
+      h264.frames++;
+      h264.tsUs = ts;
+      h264.lastFrameAt = Date.now();
+      for (const ws of h264.clients) { try { h264SendFrame(ws, ts, key, data); } catch { } }
+    }
+    if (off > 0) buf = buf.subarray(off);
+  });
+  proc.stderr.on('data', (d) => {
+    if (!isCurrent()) return;
+    const s = String(d).trim();
+    if (s) {
+      h264.lastError = s.split('\n').slice(-1)[0];
+      console.log('h264: [native] ' + h264.lastError.slice(0, 200));
+    }
+  });
+  proc.on('exit', (code) => {
+    if (h264.proc === proc) { h264.proc = null; h264.killPending = false; }
+    console.log('h264: [native] exit code=' + code);
+  });
+}
+
 // ffmpeg 输出/退出都走这里：旧进程（被 h264Stop 脱钩的）一律忽略，避免把解析器搅烂
 function h264AttachEncoder(proc) {
   const isCurrent = () => h264.proc === proc;
@@ -1345,6 +1440,24 @@ function h264Start() {
   // ffmpeg 报 Error opening output files: No such file or directory，秒退两次后
   // 整条清晰模式被标记不可用 60 秒，页面直接回落到 WS。
   const dual = h264DualOn && h264WantDual();
+  // 2026-11-17（阶段 2 / N2）：原生编码器优先。它自己抓屏+缩放+编码（零拷贝），
+  // 不支持两路输出，所以只在单路 HEVC 且配置开启时走；任何异常都回退到下面的 ffmpeg 路径。
+  if (!dual && h264NativeWanted() && !H264_WIN) {
+    try {
+      h264ResetCounters();
+      const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
+        (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
+      console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
+      const np = spawn(NATIVE_ENC_EXE, nargs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      h264.proc = np;
+      h264.startedAt = Date.now();
+      h264AttachNative(np);
+      return;
+    } catch (e) {
+      console.log('h264: [native] 启动失败，回退 ffmpeg：' + String(e && e.message || e));
+      h264.proc = null;
+    }
+  }
   const args = [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
     // 2026-11-11（B2）：-y 是给「两路模式下第二路写命名管道」用的 —— ffmpeg 的 file 协议会把已存在的
