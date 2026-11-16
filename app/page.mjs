@@ -3803,6 +3803,9 @@ async function rtc264Stats() {
         const body = JSON.stringify({
           on: !!_wd.on,
           hw: _wd.hw || '',
+          // 2026-11-16（P0-1/P0-3）：带上 client，服务端日志里才能把"这台设备的档位上限"
+          // 和它的诊断对上（[wc264-diag] ... devprof=1920x1200@60/s1）。
+          client: (function () { try { return (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { return ''; } })(),
           // 2026-11-14（P4 兜底二）：把会话 id 带上，服务端据此做"diag 心跳超时"兜底 ——
           // 万一进后台那次 {bg:1} 请求丢了，也能靠"心跳断了"把僵尸会话关掉。
           sid: String((RTC264 && RTC264.sid) || ''),
@@ -11087,7 +11090,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.5';
+export const PAGE_VER = '2026-11-16.6';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

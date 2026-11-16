@@ -7700,6 +7700,24 @@ async function handler(req, res) {
             + ' 抽帧=' + n(m.pq.sk) + ' 超限=' + n(m.pq.cap) + ' drew=' + n(m.pq.drew) + ' arr=' + n(m.pq.arr)
             + ' per=' + (Math.round(Number(m.pq.perUs) / 10) / 100) + 'ms boost=' + n(m.pq.boost)) : '-')
           + ' fs试=' + n(m.fsTries) + (m.fsErr ? (' fs错=' + String(m.fsErr)) : '')
+          // 2026-11-16（P0-1/P0-3）：终端解码能力 + 服务端给它的档位上限。
+          // 排查"平板为什么自己降档"先看这条：devcap 是平台自称能力，devprof 是（可能已被
+          // 阶梯降级压过的）实际上限，/sN 里的 N 就是降了几档。
+          + ' devcap=' + (function () {
+            var d = m.devCap || null;
+            if (!d || !d.done) return '?';
+            var mx = d.max || {};
+            return String(mx.w || '?') + 'x' + String(mx.h || '?') + '@' + String(mx.f || '?')
+              + ' hz=' + n(d.hz) + ' mem=' + n(d.mem) + '/n' + n(d.n) + (d.why ? ('/' + String(d.why).slice(0, 12)) : '');
+          })()
+          + ' devprof=' + (function () {
+            try {
+              var cid = String(m.client || LAST_WATCH.client || '');
+              if (!cid) return '-';
+              var lim = devProfCeiling(cid);
+              return lim ? (lim.w + 'x' + lim.h + '@' + lim.fps + '/s' + lim.step) : '-';
+            } catch (e) { return '-'; }
+          })()
           + ' err=' + String(m.err || '').slice(0, 160)
           + ' ua=' + String(m.ua || '').slice(0, 90));
       } catch { }
