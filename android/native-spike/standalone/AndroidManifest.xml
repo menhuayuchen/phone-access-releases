@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 原生解码验证用独立 App（不并入发布版轻屏 APK）。
+     用途：在真机上一键打印 MediaCodec 的真实 HEVC 上限，并试播 /ws-h264 的 HEVC 流到 SurfaceView。
+     构建：build-spike-apk.ps1（aapt2/javac/d8/zipalign/apksigner，debug 签名，约 20 秒）。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.lightscreen.spike">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:label="轻屏原生解码验证"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".SpikeActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density"
+            android:exported="true"
+            android:label="轻屏原生解码验证"
+            android:screenOrientation="sensorLandscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
