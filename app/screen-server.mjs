@@ -3149,6 +3149,11 @@ function attachH264Ws(server, key) {
     console.log('h264: viewer connected (' + h264.clients.size + ')');
     h264Start();
     h264SendInit(ws);
+    // 2026-11-17（N2/N3）：原生编码器 → 新观众连入时**立刻要一个 IDR**，
+    // 不用等 0.5 秒的周期关键帧（否则新设备连上要黑半秒）。
+    try {
+      if (h264.proc && h264.proc.__native && h264.proc.stdin) h264.proc.stdin.write('{"key":1}\n');
+    } catch { }
     // 2026-11-17（输入延迟阶段 0）：**把输入放进这条已经建立的 WebSocket**。
     // 为什么不走 HTTP：现在每个输入批次都是一次 /input POST —— 手机上每次要付
     // HTTP 头 + 请求往返；走 tailnet/弱网时还要吃 TCP 慢启动与队头阻塞。

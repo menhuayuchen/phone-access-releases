@@ -213,7 +213,8 @@ class NvEncSpike
                 else { try { got = GrabAndScale(); } catch (Exception ex) { Console.WriteLine("grab err: " + ex.Message); got = false; } }
                 if (got)
                 {
-                    bool forceIdr = (frames % gop) == 0;
+                    bool forceIdr = forceKeyNext || (frames % gop) == 0;
+                    if (forceKeyNext) forceKeyNext = false;
                     long ts = frames * (1000000L / Math.Max(1, fps));
                     int n = EncodeOne(forceIdr, frames, ts, fs);
                     if (n > 0)
@@ -559,6 +560,7 @@ class NvEncSpike
     static int curFps = 60, curKbps = 20000;
     static IntPtr initParamsKeep = IntPtr.Zero;
     static bool reconfigOk = false;
+    static volatile bool forceKeyNext = false;   // 客户端连入/请求关键帧时置位
     static IntPtr mappedResource = IntPtr.Zero;
     static int mappedFmt = NV_ENC_BUFFER_FORMAT_NV12;
 
@@ -764,11 +766,11 @@ class NvEncSpike
                 {
                     line = line.Trim();
                     if (line.Length == 0) continue;
-                    int kbps = -1, fps = -1, w = -1, h = -1;
+                    int kbps = -1, fps = -1, w = -1, h = -1, key = -1;
                     try
                     {
                         kbps = JsonInt(line, "kbps"); fps = JsonInt(line, "fps");
-                        w = JsonInt(line, "w"); h = JsonInt(line, "h");
+                        w = JsonInt(line, "w"); h = JsonInt(line, "h"); key = JsonInt(line, "key");
                     }
                     catch { }
                     if (w > 0 && h > 0 && (w != outW || h != outH))
@@ -777,6 +779,7 @@ class NvEncSpike
                         try { Environment.Exit(3); } catch { }
                         return;
                     }
+                    if (key == 1) { forceKeyNext = true; Console.Error.WriteLine("收到立刻出 IDR 请求"); continue; }
                     if (kbps > 0 && fps > 0) ApplyReconfigure(kbps, fps);
                     else if (kbps > 0) ApplyReconfigure(kbps, curFps);
                     else if (fps > 0) ApplyReconfigure(curKbps, fps);
