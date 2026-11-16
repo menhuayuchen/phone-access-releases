@@ -476,7 +476,16 @@ body.ha-right #paHandle {
   .paSheetFoot { margin-top: 7px; padding-top: 7px; }
   .paSheetFoot button { height: 34px; }
 }
-}
+
+/* 2026-11-16：更矮的视口（如 2354x1080 横屏手机，CSS 高约 309px）再压一档 */
+@media (max-height: 360px) {
+  #paSheet { padding: 6px 8px 8px; border-radius: 18px; }
+  .paGrab { margin-bottom: 5px; }
+  .paGrid { gap: 4px; }
+  .paGrid button, #paBtns > button { height: 34px; font-size: 11.5px; border-radius: 10px; }
+  .paSheetFoot { margin-top: 5px; padding-top: 5px; }
+  .paSheetFoot button { height: 30px; font-size: 11.5px; }
+}}
 
 /* --- 全屏模式已下线，下面这段原来控制 body.fs 的显隐，已删除 --- */
 
