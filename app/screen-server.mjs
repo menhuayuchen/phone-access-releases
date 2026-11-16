@@ -7570,8 +7570,16 @@ async function handler(req, res) {
         w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, ir: H264_IR_MS,
         mon: H264_MON, rect: JSON.stringify(H264_RECT || null), native: H264_NATIVE
       };
-      let __same = true;
-      for (const kk of Object.keys(__before)) { if (__before[kk] !== __after[kk]) { __same = false; break; } }
+      let __diff = [];
+      for (const kk of Object.keys(__before)) { if (__before[kk] !== __after[kk]) __diff.push(kk); }
+      const __same = (__diff.length === 0);
+      // 2026-11-17（换档不断流 P0-C 第一刀）：**自动档只改码率目标**时不再重建编码器。
+      // 为什么：VBR 下实际码率由内容决定，目标只影响 maxrate/质量上限；而 ffmpeg CLI 没法在线改目标，
+      // 重建一次就断 1~2 秒。AUTOQ / 自动降码率每隔几十秒就调一次 kbps —— 以前每次都打断画面。
+      // 现在：目标记下来（下次自然重启时生效），画面完全不中断。
+      // ⚠ 用户**手动**改码率仍然重建（他要的是"我设 8M 就现在生效"，不能拖到下次重启）。
+      // 真正需要重建的另外几项：分辨率 / 帧率 / codec / 采集区域（mon/rect）/ qf / intra-refresh。
+      const __onlyKbps = (__diff.length === 1 && __diff[0] === 'kbps' && m.auto === true);
       // 2026-11-12（透明化）：记录/清除"自动降档"。
       // auto:true = 页面自己做的临时调整（记录 from→to 供页面解释）；
       // 用户显式下发（不带 auto）**无论帧率有没有变**都清空记录 —— 否则"手动 120→90"
@@ -7583,9 +7591,15 @@ async function handler(req, res) {
           H264_AUTO = { at: 0, from: 0, to: 0 };
         }
       } catch (e) { }
-      try { if (!__same) console.log('h264: 画质变更 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps  client=' + String(m.client || '-') + ' stream=' + String(m.stream || 1) + ' auto=' + (m.auto === true)); } catch { }
+      try {
+        if (!__same && !__onlyKbps) console.log('h264: 画质变更 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps  client=' + String(m.client || '-') + ' stream=' + String(m.stream || 1) + ' auto=' + (m.auto === true));
+        else if (__onlyKbps) console.log('h264: 码率目标 ' + H264_KBPS + 'kbps（VBR 内容自适应，不重建编码器；下次重启生效）  client=' + String(m.client || '-') + ' auto=' + (m.auto === true));
+      } catch { }
       if (__same) {
         try { console.log('h264: 画质未变化，跳过重启（' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps）'); } catch (e) { }
+      } else if (__onlyKbps) {
+        // 只改码率目标：不 kill 编码器（画面不中断）。目标值已在上面存进 H264_KBPS/H264_REQ。
+        h264.pendingKbps = H264_KBPS;
       } else {
         if (h264.proc) { try { h264.proc.kill(); } catch { } h264.proc = null; }
         h264.initInfo = null; h264.pending = Buffer.alloc(0); h264.tsUs = 0;
@@ -7608,7 +7622,7 @@ async function handler(req, res) {
         }
       } catch { }
       try { if (m.auto !== true) saveH264QualityState(); } catch { }
-      qreply({ ok: true, changed: !__same, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps), width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
         // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
         prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
         device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, since: DEVICE.at, notes: DEVICE.notes } });
