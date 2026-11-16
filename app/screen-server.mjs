@@ -8216,9 +8216,29 @@ async function handler(req, res) {
             unlockOnWake: !!(readJson(join(HERE, 'product.config.json'), {}).security || {}).unlockOnWake,
   // 2026-11-08：页面按 profile 决定是否显示「唤醒后不要求登录」（发布版隐藏）
   profile: String((readJson(join(HERE, 'product.config.json'), {}).profile) || 'selfuse'),
-  // 2026-11-08 功能检测：规则里有唤醒时间、但系统里没有对应的唤醒任务 → 今晚不会自动醒。
-  // 实测踩过：唤醒任务会因非提权应用/清理而悄悄丢失，页面必须能提示重建（否则用户以为设好了）。
-  wakeMissing: !!(Array.isArray(docS.rules) ? docS.rules : []).some((r) => r && r.wakeTime) && !(globalThis.__paMergedTasks || []).some((t) => t && t.wake),
+            // 2026-11-08 功能检测：规则里有唤醒时间、但系统里没有对应的唤醒任务 → 今晚不会自动醒。
+            // 实测踩过：唤醒任务会因非提权应用/清理而悄悄丢失，页面必须能提示重建（否则用户以为设好了）。
+            // 2026-11-16 修正：唤醒任务是 **SYSTEM 身份** 注册的，普通用户（包括本服务）用 schtasks
+            // 根本查不到它；原来只看 mergedTasks.some(t => t.wake)，每次 StatusOnly 刷新把 tasks 覆盖成
+            // "只有休眠任务"后就会误报缺失。现在优先信任引擎的 applied 报告：上次应用成功且建出了
+            // -唤醒 任务、且没有 errors，就认为唤醒任务存在。
+            wakeMissing: (Array.isArray(docS.rules) ? docS.rules : []).some((r) => r && r.wakeTime) && !(
+              (last && last.ok !== false && Array.isArray(last.applied) && last.applied.some((n) => /-唤醒$/.test(String(n)))
+                && !(Array.isArray(last.errors) && last.errors.length))
+              || (globalThis.__paMergedTasks || []).some((t) => t && t.wake)
+            ),
+            // 2026-11-16：把「上次应用结果」也交给页面 —— 用户能看到到底成没成、失败原因是什么、
+            // 以及建出了哪些任务。原来这些只写在 power-engine.log 里，页面上完全看不到。
+            lastApply: (last && !last.statusOnly) ? {
+              at: String(last.at || ''),
+              ok: last.ok !== false,
+              applied: Array.isArray(last.applied) ? last.applied : [],
+              removed: Array.isArray(last.removed) ? last.removed : [],
+              skipped: Array.isArray(last.skipped) ? last.skipped : [],
+              errors: Array.isArray(last.errors) ? last.errors : [],
+              warnings: Array.isArray(last.warnings) ? last.warnings : [],
+              wakeBuilt: Array.isArray(last.applied) && last.applied.some((n) => /-唤醒$/.test(String(n)))
+            } : null,
             last: last || null
           });
         } catch (e) { }

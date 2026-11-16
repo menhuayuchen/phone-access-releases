@@ -8939,7 +8939,23 @@ bindImg(img);
       // 2026-11-16：时间逻辑提示区（只提醒、不拦截）。用户填的时间组合起来未必是想要的效果，
       // 比如"只睡 2 分钟""跨天理解错""马上就到点了"，这里实时算给他看。
       + '<div id="pwLogic" style="display:none;font-size:12px;line-height:1.8;margin-top:8px;padding:9px 11px;border-radius:8px;background:#26200f;border:1px solid #4a3d17;color:#ffc861"></div>'
-      + ((st && st.wakeMissing) ? '<div style="color:#ff6b6b;font-size:12px;font-weight:700;margin-top:8px;line-height:1.7">⚠ 检测到「唤醒任务」缺失：今晚的定时休眠不会自动唤醒。请点下面的「保存并应用」重建（会弹一次管理员授权）。</div>' : '')
+      // 2026-11-16：把「上次应用结果」显示出来。之前这些只写在 power-engine.log 里，
+      // 用户完全看不到"到底建没建、失败原因是什么"，只能等第二天发现没醒。
+      + (function () {
+        const la = st && st.lastApply;
+        if (!la) return '';
+        const t = la.at ? String(la.at).slice(11, 19) : '';
+        if (la.ok && la.wakeBuilt) {
+          return '<div style="color:#8CE58C;font-size:12px;margin-top:8px;line-height:1.7">✅ 上次应用成功（' + esc2(t) + '）：休眠 + 唤醒任务都已建立（共 ' + (la.applied || []).length + ' 个）。</div>';
+        }
+        if (la.ok && !la.wakeBuilt) {
+          return '<div style="color:#ffb454;font-size:12px;margin-top:8px;line-height:1.7">⚠ 上次应用成功（' + esc2(t) + '），但<b>没有建立唤醒任务</b>。如果规则里有唤醒时间，请点「保存并应用」重试；如果只是休眠规则，可以忽略。</div>';
+        }
+        return '<div style="color:#ff6b6b;font-size:12px;font-weight:700;margin-top:8px;line-height:1.7">❌ 上次应用<b>失败</b>（' + esc2(t) + '）：'
+          + esc2((la.errors && la.errors[0]) || '未知原因')
+          + '<br>定时唤醒<b>不会生效</b>。点下面的「保存并应用」重试（会弹一次管理员授权）。</div>';
+      })()
+      + ((st && st.wakeMissing) ? '<div id="pwMiss" style="color:#ff6b6b;font-size:12px;font-weight:700;margin-top:8px;line-height:1.7">⚠ 检测到「唤醒任务」缺失：今晚的定时休眠不会自动唤醒。<button id="pwFix" style="margin-left:8px;background:#7a2a2a;color:#fff;border:1px solid #a33;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer">一键重建唤醒任务</button><span id="pwFixMsg" style="color:#ffb454;font-weight:400;margin-left:8px"></span></div>' : '')
       + '<div style="color:#6b7078;font-size:11.5px;margin-top:6px;line-height:1.7">休眠可以被定时叫醒（醒来回到原界面）；完全关机后叫不醒。'
       + '<b style="color:#ffb454">保存带「唤醒」的规则时会弹一次管理员授权</b>：定时唤醒要用系统身份注册计划任务，普通用户身份注册的闹钟在部分机器上到点不醒（已实测）。'
       + '另外，如果这台机器的主板 BIOS 没开 RTC 唤醒，系统侧闹钟登记了也不会醒 —— 请先点上面的「自检」：'
@@ -9006,6 +9022,18 @@ bindImg(img);
       return '';
     };
     const msg = (t, c) => { const m = box.querySelector('#pwMsg'); if (m) { m.innerHTML = esc2(t); m.style.color = c || '#868c96'; } };
+    // 2026-11-16：「一键重建唤醒任务」按钮。用事件委托绑在 wrap 上 ——
+    // 面板每次 paint 都会重建 innerHTML，直接绑在按钮上会随重绘丢失，委托只绑一次。
+    wrap.addEventListener('click', (e) => {
+      const el = e.target;
+      if (!el || el.id !== 'pwFix') return;
+      try {
+        const applyBtn = wrap.querySelector('#pwApply');
+        if (applyBtn) applyBtn.click();
+        const m2 = wrap.querySelector('#pwFixMsg');
+        if (m2) m2.textContent = '正在应用…（请到电脑上点一次「是」）';
+      } catch (e2) { }
+    });
     const stopPoll = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; } };
     const paint = (st) => {
       lastSt = st || null;
