@@ -2347,10 +2347,26 @@ const WC264 = {
     } else if (m.type === "error") {
       this.lastErr = String(m.message || "decode");
       console.warn("wc264", this.lastErr);
-      // 2026-11-12 HEVC P1：HEVC 解码器建不起来/报错 → 自动回 H.264（只做一次，交给 hevcToH264 去重）
-      if (this.codec === "hevc" && !this.hevcFallbackDone) {
-        this.hevcFallbackDone = true;
-        try { hevcToH264("worker: " + this.lastErr); } catch (e) { }
+      // 2026-11-17（反复重连的第二个根因）：**单次解码报错不许全局回落 H.264**。
+      // 现象：HEVC 会话里偶尔一次 "dec: Decoding error"（多半是编码器重建/SPS 切换瞬间）
+      //      → hevcToH264() 全局关 HEVC 30 秒~10 分钟 → 平板改报 h264 → 被分到第二路 →
+      //      第二路要重建主编码器 → 又断流 → 又报错 → 无限重连。
+      // 现在：60 秒内累计 2 次才真回落；单次只重建本次会话（HEVC 不变）。
+      if (this.codec === "hevc") {
+        var _now = Date.now();
+        try {
+          window.__hevcErrLog = (window.__hevcErrLog || []).filter(function (t) { return _now - t < 60000; });
+          window.__hevcErrLog.push(_now);
+        } catch (e) { }
+        var _n = 0;
+        try { _n = (window.__hevcErrLog || []).length; } catch (e) { _n = 2; }
+        if (_n >= 2 && !this.hevcFallbackDone) {
+          this.hevcFallbackDone = true;
+          try { hevcToH264("worker: " + this.lastErr + "（60 秒内第 " + _n + " 次）"); } catch (e) { }
+        } else {
+          try { console.log("wc264: HEVC 解码单次报错（60 秒内第 " + _n + " 次），只重建会话，不回落"); } catch (e) { }
+          try { rtc264Retry('dec-error'); } catch (e) { }
+        }
       }
     }
   },
@@ -3168,7 +3184,11 @@ function hevcNegFailed() {
 function hevcFallbackBlocked() {
   if (HEVC_NEG_FAIL_AT) return (Date.now() - HEVC_NEG_FAIL_AT) < HEVC_NEG_FAIL_MS;
   if (!HEVC_OFF_AT_MEM) return false;
-  var win = __hevcCap.hw ? HEVC_RETRY_MS : HEVC_OFF_MS;
+  // 2026-11-17：能力探测没跑完（done=0，例如页面在后台被冻结）时 hw 恒为 0 ——
+  // 那会把回落窗口套成"10 分钟不试 HEVC"，正好把好设备锁在 H.264 上（实测就是这么卡住的）。
+  // 探测结果未知时一律用短窗口（30 秒），别用长窗口。
+  var _hwKnown = !!__hevcCap.done;
+  var win = (!_hwKnown || __hevcCap.hw) ? HEVC_RETRY_MS : HEVC_OFF_MS;
   return (Date.now() - HEVC_OFF_AT_MEM) < win;
 }
 function markHevcFallback(why) {
@@ -11378,7 +11398,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.22';
+export const PAGE_VER = '2026-11-16.23';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
