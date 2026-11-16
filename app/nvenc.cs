@@ -155,6 +155,10 @@ class NvEncSpike
     [DllImport("kernel32.dll")] static extern bool SetEvent(IntPtr h);
     [DllImport("kernel32.dll")] static extern bool ResetEvent(IntPtr h);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    // 2026-11-17（关键性能修复）：Windows 默认计时器粒度 15.6ms —— Thread.Sleep(6) 实际睡 ~15ms，
+    // 120fps 目标只能跑到 65fps。timeBeginPeriod(1) 把粒度降到 1ms。
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     static readonly IntPtr DPI_PER_MONITOR_V2 = new IntPtr(-4);
 
@@ -186,6 +190,7 @@ class NvEncSpike
         bool cbr = args.Length > 7 && args[7].ToLowerInvariant() == "cbr";
 
         s_args = args;
+        try { timeBeginPeriod(1); } catch { }
         if (wsMode) { try { Console.SetOut(Console.Error); } catch { } }   // ws 模式下 stdout 只放二进制协议，日志全部走 stderr
         else { try { Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }); } catch { } }
         try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
@@ -197,6 +202,8 @@ class NvEncSpike
         if (!InitEncoder(fps, kbps, cbr)) { return; }
 
         long frames = 0, bytes = 0, keyBytes = 0;
+        long lastEncAt = 0;
+        int _statTick = 0;
         int gop = Math.Max(1, fps / 2);
         var sw = Stopwatch.StartNew();
         var proc = Process.GetCurrentProcess();
@@ -211,8 +218,17 @@ class NvEncSpike
                 bool got;
                 if (s_args != null && s_args.Length > 8 && s_args[8].StartsWith("tun")) { try { dev.ImmediateContext.Flush(); } catch { } got = true; }   // 隔离测试：不经过 VideoProcessor，直接编一块空纹理
                 else { try { got = GrabAndScale(); } catch (Exception ex) { Console.WriteLine("grab err: " + ex.Message); got = false; } }
+                // 2026-11-17（CFR 补帧）：DXGI 桌面复制只在画面变化时出帧 —— 静止桌面时会掉到 3~4fps，
+                // 手机上看着像卡住（ffmpeg 路径靠 -r 做 CFR 补帧，没有这个问题）。
+                // 这里在"这一拍没新帧"时把**上一帧纹理**再编一次：CPU/GPU 成本极低，但节奏保持恒定。
+                if (!got)
+                {
+                    long sinceLast = sw.ElapsedMilliseconds - lastEncAt;
+                    if (sinceLast >= intervalMs - 1 && nv12Tex != null && frames > 0) got = true;
+                }
                 if (got)
                 {
+                    lastEncAt = sw.ElapsedMilliseconds;
                     bool forceIdr = forceKeyNext || (frames % gop) == 0;
                     if (forceKeyNext) forceKeyNext = false;
                     long ts = frames * (1000000L / Math.Max(1, fps));
@@ -223,6 +239,12 @@ class NvEncSpike
                         if (forceIdr && frames == 0) { keyBytes = n; Console.WriteLine("first keyframe " + n + " bytes"); }
                         frames++;
                     }
+                }
+                if (++_statTick % Math.Max(1, fps) == 0 && nMeas > 0)
+                {
+                    double tf = (double)System.Diagnostics.Stopwatch.Frequency;
+                    Console.Error.WriteLine("STATS 平均 每帧: encode=" + (tEncode * 1000.0 / tf / nMeas).ToString("F2") + "ms wait=" + (tWait * 1000.0 / tf / nMeas).ToString("F2") + "ms lock=" + (tLock * 1000.0 / tf / nMeas).ToString("F2") + "ms  n=" + nMeas);
+                    tEncode = tWait = tLock = 0; nMeas = 0;
                 }
                 int spent = (int)(sw.ElapsedMilliseconds - t0);
                 if (spent < intervalMs) System.Threading.Thread.Sleep(intervalMs - spent);
@@ -561,6 +583,7 @@ class NvEncSpike
     static IntPtr initParamsKeep = IntPtr.Zero;
     static bool reconfigOk = false;
     static volatile bool forceKeyNext = false;   // 客户端连入/请求关键帧时置位
+static long tGrab = 0, tEncode = 0, tLock = 0, tWait = 0, nMeas = 0;
     static IntPtr mappedResource = IntPtr.Zero;
     static int mappedFmt = NV_ENC_BUFFER_FORMAT_NV12;
 
@@ -934,7 +957,9 @@ class NvEncSpike
         Marshal.WriteInt32(picBuf, 68, 1);   // pictureStruct: NV_ENC_PIC_STRUCT_FRAME = 1（0 不是合法值）
         Marshal.WriteInt32(picBuf, 72, 0xFF); // pictureType: NV_ENC_PIC_TYPE_UNKNOWN = 0xFF
 
+        long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         int rc = fEncode(session, picBuf);
+        tEncode += System.Diagnostics.Stopwatch.GetTimestamp() - _t0;
         if (rc != NV_ENC_SUCCESS && rc != NV_ENC_ERR_NEED_MORE_INPUT)
         {
             string le = LastErr(); Console.WriteLine("EncodePicture rc=" + rc + (le == "" ? "（无错误文本）" : (" err=" + le)));
@@ -942,7 +967,9 @@ class NvEncSpike
         }
 
         // 2026-11-17：异步模式 —— 等完成事件（2 秒超时，够 4K 一帧）
+        long _t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         uint wr = WaitForSingleObject(hEncEvent, 2000);
+        tWait += System.Diagnostics.Stopwatch.GetTimestamp() - _t1;
         if (wr != 0 && wr != 0x80) { Console.WriteLine("EncodePicture 等事件超时 wr=" + wr); }
         int total = 0;
         for (int guard = 0; guard < 8; guard++)
@@ -950,7 +977,9 @@ class NvEncSpike
             Zero(lockBuf, 256);
             Marshal.WriteInt32(lockBuf, 0, unchecked((int)VER_LOCK_BS));
             Marshal.WriteIntPtr(lockBuf, 8, bsBuf);
+            long _t2 = System.Diagnostics.Stopwatch.GetTimestamp();
             int lrc = fLockBs(session, lockBuf);
+            tLock += System.Diagnostics.Stopwatch.GetTimestamp() - _t2; nMeas++;
             if (lrc == NV_ENC_ERR_NEED_MORE_INPUT) return total;
             if (lrc != NV_ENC_SUCCESS) { Console.WriteLine("LockBitstream rc=" + lrc + " " + LastErr()); return total; }
             int size = Marshal.ReadInt32(lockBuf, 36);
