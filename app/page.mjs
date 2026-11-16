@@ -2919,12 +2919,16 @@ function __devCapDev() {
     };
   } catch (e) { return null; }
 }
-// 屏幕刷新率 → 标准帧率档（87Hz 的屏要算 90：实测 WebView 的 rAF 会低报 1~3Hz）
+// 屏幕刷新率 → 标准帧率档（P0-B 帧率跟屏）。
+// 为什么用"平台台阶"而不是"hz+3"：WebView 里 rAF 实测会低报（平板 90Hz 屏实测 **78Hz**，
+// 因为探测时页面正在解码 1280@120 有卡顿），用 hz+3 会把它判成 60，平板永远上不去 90。
+// 台阶：≥100 → 120；≥70 → 90；≥48 → 60；否则 30。
 function __devCapStepHz(hz) {
-  var ST = [30, 60, 90, 120, 144, 165, 240];
-  var h = Number(hz) || 60, out = 60;
-  for (var i = 0; i < ST.length; i++) { if (ST[i] <= h + 3) out = ST[i]; }
-  return out;
+  var h = Number(hz) || 60;
+  if (h >= 100) return 120;
+  if (h >= 70) return 90;
+  if (h >= 48) return 60;
+  return 30;
 }
 // 这台设备的"自动画质起步档"。没有探测结果 / 老浏览器 → 返回 null（调用方走原逻辑）。
 function __devCapPick(capF, capK, capW) {
@@ -11090,10 +11094,11 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.7';
+export const PAGE_VER = '2026-11-16.8';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
   // 用函数式替换 + 全局：href 里带 & 和 sig，避免 $ 之类被 replace 当成替换模式；
   // 用 /g 是因为注释里也可能出现同一个占位符（踩过一次：只换第一处，href 反而没换）。
   .replace(/__MANIFEST_HREF__/g, () => manifestHref);
+

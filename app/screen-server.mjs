@@ -435,7 +435,7 @@ function devProfLoad() {
       if (!v || typeof v !== 'object') continue;
       DEVPROF[k] = {
         step: Math.max(0, Math.min(8, Number(v.step) || 0)),
-        fails: 0, okSince: 0, lastStepAt: Number(v.lastStepAt) || 0,
+        fails: 0, okSince: 0, lastStepAt: Number(v.lastStepAt) || 0, lastStepDownAt: Number(v.lastStepDownAt) || 0,
         cap: (v.cap && typeof v.cap === 'object') ? v.cap : null,
         at: Number(v.at) || 0, devAt: Number(v.devAt) || 0
       };
@@ -450,7 +450,7 @@ function devProfEntry(cid) {
   if (!k) return null;
   let p = DEVPROF[k];
   if (!p) {
-    p = DEVPROF[k] = { step: 0, fails: 0, okSince: 0, lastStepAt: 0, cap: null, at: 0, devAt: 0 };
+    p = DEVPROF[k] = { step: 0, fails: 0, okSince: 0, lastStepAt: 0, lastStepDownAt: 0, cap: null, at: 0, devAt: 0 };
     // 防无界增长：超过 200 台就丢最久没来过的
     const keys = Object.keys(DEVPROF);
     if (keys.length > 200) {
@@ -460,6 +460,15 @@ function devProfEntry(cid) {
   }
   return p;
 }
+// 屏幕刷新率 → 标准帧率档（P0-B 帧率跟屏）。和页面侧 __devCapStepHz 用**同一套台阶**，
+// 否则会出现"页面要 90、服务端按 hz+3 压回 60"的自相矛盾（平板 90Hz 屏的 rAF 实测只有 78Hz）。
+function fpsForHz(hz, maxFps) {
+  const h = Number(hz) || 60;
+  let f = 60;
+  if (h >= 100) f = 120; else if (h >= 70) f = 90; else if (h >= 48) f = 60; else f = 30;
+  const cap = Number(maxFps) > 0 ? Number(maxFps) : fpsCap;
+  return Math.max(30, Math.min(f, cap));
+}
 // 由页面上报的 devCap 推算"这台终端能吃的最大档"（没有 devCap → null，一切照旧）
 function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
   try {
@@ -467,13 +476,8 @@ function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
     const maxW = Number(pcMaxW) > 0 ? Number(pcMaxW) : CAPTURE_W;
     const maxF = Number(pcMaxF) > 0 ? Number(pcMaxF) : fpsCap;
     let w = Math.min(Number(dc.max.w) || 1280, maxW);
-    let f = Math.min(Number(dc.max.f) || 30, maxF);
-    const hz = Number(dc.hz) || 60;
-    let hzF = 30;
-    // DEVPROF_FPS_STEPS 是**降序**的，第一个满足的就是"屏幕刷新率能给到的最大标准档"
-    // （这里必须 break：不 break 会一路赋到最小的 30fps —— 实测把平板压成了 1920@30）。
-    for (const s of DEVPROF_FPS_STEPS) { if (s <= hz + 3 && s <= maxF) { hzF = s; break; } }
-    f = Math.min(f, hzF);
+    // 帧率 = min(设备解码上限, 屏幕刷新台阶, 服务端上限)
+    let f = Math.min(Number(dc.max.f) || 30, fpsForHz(dc.hz, maxF));
     w = evenDown(Math.max(640, Math.round(w)));
     // 2026-11-16（保守修正）：WebCodecs 的能力探测并非所有实现都按分辨率查硬件
     // （本机桌面浏览器 9 个候选全部 supported），所以**探测最多把宽度降到 1920**；
@@ -506,10 +510,12 @@ function devProfNoteCap(cid, devCap) {
   } catch { return null; }
 }
 // 这台设备**当前该用的上限** = devCap 推算档，再按阶梯降级往下压。没有记录 → null（照旧）。
-// 降档顺序（2026-11-16 实测修正）：看门狗触发的是"**有会话但 8 秒没帧**"，也就是"这个分辨率
-// 根本解不出来"。只降帧率没用（连 30fps 也解不出），所以**第一档就先把发送宽度降一档、封 60fps**，
-// 再不行才封 30fps、继续降宽。PLAN 里每项 = [宽度降几档, 帧率上限]。
-const DEVPROF_PLAN = [[0, 0], [1, 60], [1, 30], [2, 30], [3, 30], [3, 30], [3, 30], [3, 30], [3, 30]];
+// 降档顺序（2026-11-17 P0-B 修正）：**先降帧率，再降分辨率**。
+// 原因：帧率跟屏（90/120）是这一轮新放开的，解码器最先扛不住的就是"帧率"而不是"尺寸"，
+// 而分辨率掉一档是用户一眼可见的画质损失。所以：
+//   step1 = 只把帧率封到 60（宽度不动）→ step2 = 宽度降一档 + 60 → step3 = 30fps → 再继续降宽。
+// PLAN 里每项 = [宽度降几档, 帧率上限]。
+const DEVPROF_PLAN = [[0, 0], [0, 60], [1, 60], [1, 30], [2, 30], [3, 30], [3, 30], [3, 30], [3, 30]];
 function devProfCeiling(cid) {
   const p = DEVPROF[String(cid || '').slice(0, 40)];
   if (!p || !p.cap) return null;
@@ -537,6 +543,7 @@ function devProfNoteFail(cid, lastFrameMs) {
   if (p.fails < 2) { devProfSave(); return; }
   p.fails = 0; p.okSince = 0;
   p.step = Math.min(8, (Number(p.step) || 0) + 1);
+  p.lastStepDownAt = Date.now();
   devProfSave();
   const lim = devProfCeiling(cid);
   try {
@@ -550,6 +557,9 @@ function devProfNoteOk(cid) {
   const now = Date.now();
   if (!p.okSince) { p.okSince = now; return; }
   if (now - p.okSince < 120000) return;
+  // 2026-11-17（防振荡）：刚降过档的 10 分钟内不自动升回 —— 否则"90fps 解不动 → 降 60 → 稳定 → 升 90
+  // → 又解不动"会变成每几分钟卡一次的死循环。要升就等用户重新打开页面（页面会重新探测上报）。
+  if (p.lastStepDownAt && now - Number(p.lastStepDownAt) < 10 * 60 * 1000) return;
   p.okSince = now;
   p.step = Math.max(0, Number(p.step) - 1);
   devProfSave();
@@ -7434,6 +7444,7 @@ async function handler(req, res) {
             p.lastStepAt = nowF;
             p.fails = 0; p.okSince = 0; p.at = nowF;
             p.step = Math.min(DEVPROF_PLAN.length - 1, (Number(p.step) || 0) + 1);
+            p.lastStepDownAt = nowF;
             devProfSave();
             const lim = devProfCeiling(_dpcid);
             console.log('[devprof] ' + _dpcid.slice(0, 24) + ' 页面报告无画面（' + String(m.devFail).slice(0, 40) + '）→ 立即降一档'
