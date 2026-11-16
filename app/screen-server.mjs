@@ -1045,6 +1045,15 @@ function processH264Buffer() {
       if (h264.clients.size || rtc264Status.sessions > 0) notePush(h264.tsUs);
     }
     h264.frames += samples.length;
+    // 2026-11-17（②的验收计量）：切档会重建编码器，用户会看到 1~2 秒画面停住。
+    // 这里在"重建后第一帧回来"时打一行，把**实际中断时长**记下来 —— 有了数字才能验收
+    // "切档中断 <1s"，也才能在以后调参数时看到变好还是变坏。
+    if (h264.restartAt && samples.length) {
+      const _gap = Date.now() - h264.restartAt;
+      console.log('[switch] 切档中断 ' + _gap + 'ms（' + (h264.restartWhy || '画质变更') + ' → 首帧回来 '
+        + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps codec=' + H264_CODEC + '）');
+      h264.restartAt = 0; h264.restartWhy = '';
+    }
     if (h264.frames > 0 && H264_CAPABLE !== true) h264MarkAvailable();
     h264.pending = h264.pending.subarray(mdat.end);
     continue;
@@ -2515,6 +2524,8 @@ function s2ProcessBuffer() {
 // 强制重建主编码器（档位变化、需要换第二路参数时用）
 function h264ForceRestart(why) {
   console.log('h264: 重建编码器（' + why + '）');
+  // 2026-11-17（②计量）：记下重建起点，首帧回来时打 [switch] 中断时长
+  try { h264.restartAt = Date.now(); h264.restartWhy = String(why || ''); } catch { }
   if (h264.proc || h264.killPending) { h264.startQueued = true; h264Stop(); }
   else h264Ensure();
 }
@@ -7612,9 +7623,21 @@ async function handler(req, res) {
         // 只改码率目标：不 kill 编码器（画面不中断）。目标值已在上面存进 H264_KBPS/H264_REQ。
         h264.pendingKbps = H264_KBPS;
       } else {
-        if (h264.proc) { try { h264.proc.kill(); } catch { } h264.proc = null; }
+        // 2026-11-17（②计量）：记下切档起点；重建后首帧回来时打 [switch] 中断时长
+        h264.restartAt = Date.now();
+        h264.restartWhy = '画质变更 ' + (__diff.join(',') || '');
+        // 2026-11-17（切档中断 <1s）：原来是固定 setTimeout(…, 300) 等旧进程退干净 ——
+        // 实测中断 1008~1125ms，卡在 1 秒线上。改成**一收到旧进程 exit 就立刻拉新的**
+        // （旧进程一般 50~150ms 就退），省掉这段固定等待。
+        const _oldProc = h264.proc;
+        if (_oldProc) {
+          try { _oldProc.once('exit', () => { if (!h264.proc && h264AnyViewer()) h264Ensure(); }); } catch { }
+          try { _oldProc.kill(); } catch { }
+          h264.proc = null;
+        } else if (h264AnyViewer()) {
+          h264Ensure();
+        }
         h264.initInfo = null; h264.pending = Buffer.alloc(0); h264.tsUs = 0;
-        if (h264AnyViewer()) setTimeout(() => { if (!h264.proc) h264Ensure(); }, 300);
       }
       // 2026-11-10：设备审查兜底 —— 手调也不能超过这台机器能承受的上限（只降不升）
       try { deviceApplyCaps(); } catch { }
