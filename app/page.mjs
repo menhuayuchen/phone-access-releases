@@ -1464,6 +1464,8 @@ async function hqGet() {
 function hqApply(j) {
   if (!j || !j.ok) return;
   HQMODE.effFps = Number(j.fps) || 0; HQMODE.effKbps = Number(j.kbps) || 0;
+  // 2026-11-17（换档提示）：记住服务端**实际发送宽度**，切档前用来判断"这次会不会真的变档"。
+  try { HQMODE.effW = Number(j.width) || 0; } catch (e) { }
   // 2026-11-13：把服务端实际帧率上报给 Android 壳（paAppBridge），让壳按 60/90/120 切屏幕刷新；
   // 浏览器里没有这个桥，调用直接跳过。
   try { if (window.paAppBridge && paAppBridge.setFps) paAppBridge.setFps(Math.round(HQMODE.effFps || 0)); } catch (e) { }
@@ -1653,6 +1655,16 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   // 2560 —— 平板设 2560 后反复黑屏重连的直接原因就在这里）。
   try {
     if (HQMODE.autoFps && Number(HQMODE.autoStartW) > 0) body.width = Math.round(HQMODE.autoStartW);
+  } catch (e) { }
+  // 2026-11-17（换档不断流的体验层）：这次如果**真的会换档**（帧率或宽度与当前实际不同），
+  // 先弹一句提示 —— 换档会重建编码器、画面冻结 1~2 秒（会话/解码器不会重协商，已实测），
+  // 有这句话用户就不会以为"卡死了"。纯文案，失败也不影响链路。
+  try {
+    var _wNow = Number(HQMODE.effW) || 0;
+    var _fNow = Number(HQMODE.effFps) || 0;
+    var _willSwitch = (Number(body.fps) && _fNow && Number(body.fps) !== _fNow)
+      || (Number(body.width) && _wNow && Number(body.width) !== _wNow);
+    if (_willSwitch && typeof setNote === 'function') setNote('正在切换画质…（画面会停 1 秒左右）', 2600);
   } catch (e) { }
 
   var rj = null;
@@ -11233,7 +11245,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.11';
+export const PAGE_VER = '2026-11-16.12';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
