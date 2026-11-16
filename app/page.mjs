@@ -4526,7 +4526,9 @@ async function startH264() {
           // 不要直接降到 1920 或低频画面 —— 那两层是给"真解不动"的设备用的。
           if (window.__paWsHevc === 1) {
             window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
+            const _why1 = 'configure:' + String((e && e.message) || 'fail') + ' codec=' + String(m.codec || '');
             try { markHevcFallback('ws-hevc:' + String((e && e.message) || 'configure')); } catch (e2) { }
+            try { wsFailReport(_why1); } catch (e2) { }
             try { h264.decoder.close(); } catch (e2) { }
             setNote('这台设备的 WebCodecs 解不了 HEVC，已回到 H.264', 7000);
             setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300);
@@ -4567,6 +4569,7 @@ async function startH264() {
         if (window.__paWsHevc === 1) {
           window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
           try { markHevcFallback('ws-hevc:decode-fail'); } catch (e2) { }
+          try { wsFailReport('decode-fail:' + String((e && e.message) || '') + ' errs=' + (h264.errs | 0)); } catch (e2) { }
           setNote('HEVC 解码失败，已回到 H.264', 6000);
         }
         restartH264();
@@ -4584,6 +4587,7 @@ async function startH264() {
       if (window.__paWsHevc === 1) {
         window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
         try { markHevcFallback('ws-hevc:5s-no-init'); } catch (e2) { }
+        try { wsFailReport('5s-no-init codec=' + String(h264.codec || '') + ' wsState=' + (h264.ws ? h264.ws.readyState : '-')); } catch (e2) { }
         setNote('HEVC 通道没起来，已回到 H.264', 6000);
         restartH264();
         return;
@@ -4599,6 +4603,22 @@ async function startH264() {
   if (useWt) { startWtTransport(); return; }
   connectWs();
 }function restartH264() { if (h264Supported()) startH264(); else startMjpeg(); }
+// 2026-11-17：WS+HEVC 通道**失败原因**上报。平板不能开 devtools，没有这条的话，
+// 下次只能看到"回落了 H.264"却完全不知道为什么（服务端会打一行 [ws-fail]）。
+function wsFailReport(why) {
+  try {
+    fetch('/wc264-diag?k=' + encodeURIComponent(KEY), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        wsFail: String(why || 'unknown').slice(0, 200),
+        codec: String(h264.codec || ''),
+        hevcCap: (typeof __hevcCap !== 'undefined') ? __hevcCap : null,
+        devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null,
+        ua: navigator.userAgent
+      }), cache: 'no-store'
+    }).catch(function () { });
+  } catch (e) { }
+}
 // 2026-11-17（WS+HEVC 诊断）：WebSocket 通道的周期自报。字段与 [wc264-diag] 对齐，
 // 服务端只多一个 ws=1 和 codec=；mbps 用 wsBytes 的增量算（这是**实际收到**的码率）。
 function ws264Diag() {
@@ -11257,7 +11277,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.13';
+export const PAGE_VER = '2026-11-16.14';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

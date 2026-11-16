@@ -7752,6 +7752,21 @@ async function handler(req, res) {
         try { console.log('[rtc264-stop] 原因=' + String(m.stop).slice(0, 180)); } catch { }
         return;
       }
+      // 2026-11-17：WS+HEVC 通道的**失败原因**上报（页面在 init 配置失败 / 5 秒无 init / 连续解码错
+      // 各发一次）。平板不能开 devtools，没有这条的话下次只能看到"回落了 H.264"却不知为何。
+      if (m && typeof m.wsFail === 'string' && m.wsFail.length > 0) {
+        try {
+          const hc = (m.hevcCap && typeof m.hevcCap === 'object') ? m.hevcCap : {};
+          const dc = (m.devCap && typeof m.devCap === 'object') ? m.devCap : null;
+          const dm = (dc && dc.max) ? dc.max : null;
+          console.log('[ws-fail] 原因=' + String(m.wsFail).slice(0, 160)
+            + ' codec=' + String(m.codec || '-')
+            + ' hevc=wc' + n(hc.wc) + '/hw' + n(hc.hw) + '/rtp' + n(hc.rtp)
+            + ' devcap=' + (dm ? (dm.w + 'x' + dm.h + '@' + dm.f) : (dc ? '-' : '?'))
+            + ' ua=' + String(m.ua || '').slice(0, 80));
+        } catch { }
+        return;
+      }
       // 2026-11-13：HEVC 回落上报（hevcToH264 发的是一条小报文 {hevcFallback, hevcCap}）。
       // ⚠ 判定必须收紧：**周期性 diag 的 body 里也有 hevcFallback 字段（值为空串）**，
       // 一开始只判 `!== undefined` 把周期 diag 全劫持成 fallback 行（还打出 wc0/hw0 的假能力），
