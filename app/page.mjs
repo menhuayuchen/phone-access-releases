@@ -4560,11 +4560,33 @@ async function startH264() {
           }
           const cw = Number(m.width) || 0;
           if (cw > 1920) {
-            setNote('这台设备解不动 ' + cw + ' 宽，已自动降到 1920', 6000);
-            try { h264.decoder.close(); } catch (e2) { }
-            fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ width: 1920, fps: 60 }) })
-              .catch(function () { })
-              .then(function () { setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300); });
+            // 2026-11-17（平板实测踩到的死循环，重要）：这条降档请求**原来没带 client**，
+            // 服务端"必须带 client 才能改档"的守卫直接拒绝（日志：拒绝改档 client=- 请求 1920x60），
+            // 于是主编码器一直停在 2560、平板每次连上都解不动 → 无限"连接-失败-重启"循环。
+            // 现在：走 _qBody()（补 client + 第二路 stream），并直接降到设备能力上限
+            //（devCapEffectiveMax，平板是 1920x1200@90），fps 也跟着设备上限走。
+            try {
+              const _mx = (typeof __devCapEffectiveMax === 'function') ? __devCapEffectiveMax() : null;
+              const _tw = (_mx && _mx.w) ? Math.min(1920, _mx.w) : 1920;
+              const _tf = (_mx && _mx.f) ? Math.min(90, _mx.f) : 60;
+              setNote('这台设备解不动 ' + cw + ' 宽，已自动降到 ' + _tw + '（' + _tf + 'fps）', 6000);
+              try { h264.decoder.close(); } catch (e2) { }
+              fetch('/h264-quality', {
+                method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(_qBody({ width: _tw, fps: _tf, auto: true }))
+              }).catch(function () { }).then(function () {
+                setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300);
+              });
+            } catch (e3) {
+              setNote('这台设备解不动 ' + cw + ' 宽，已自动降到 1920', 6000);
+              try { h264.decoder.close(); } catch (e2) { }
+              fetch('/h264-quality', {
+                method: 'POST', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(_qBody({ width: 1920, fps: 60, auto: true }))
+              }).catch(function () { }).then(function () {
+                setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300);
+              });
+            }
             return;
           }
           setNote('高清解码器初始化失败，已切到低频画面', 6000);
@@ -11322,7 +11344,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.18';
+export const PAGE_VER = '2026-11-16.19';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
