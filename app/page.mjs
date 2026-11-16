@@ -1031,6 +1031,14 @@ function _qBody(obj) {
   }
   try { b.client = cid; } catch (e) { }
   try { if (typeof RTC264 !== 'undefined' && RTC264 && RTC264.stream === 2) b.stream = 2; } catch (e) { }
+  // 2026-11-16（P0-1）：把本机解码能力一起带给服务端 —— 服务端据此算这台设备的上限并记住
+  // （P0-3 阶梯降级也用同一份数据）。没探测完不带，服务端按老逻辑处理。
+  try {
+    if (typeof __devCapDev === 'function') {
+      var _dc = __devCapDev();
+      if (_dc && _dc.done) b.devCap = _dc;
+    }
+  } catch (e) { }
   return b;
 }
 function hbTick() {  var cid = '';
@@ -1422,7 +1430,11 @@ var HQMODE = {
   effFps: 0, effKbps: 0, reqFps: 0, reqKbps: 0,
   autoFrom: 0, autoTo: 0, autoAt: 0,
   capFps: 0, capKbps: 0, level: 0,
-  autoStartFps: 120, autoStartKbps: 20000,
+  // 2026-11-16（弱设备适配 P0-1）：autoStartW = 自动画质的**发送宽度**（以前只有帧率/码率，
+  // 宽度永远沿用服务端上次的值 —— 平板因此一直吃 2560）。0 表示"这个页面没定过宽度"。
+  autoStartFps: 120, autoStartKbps: 20000, autoStartW: 0,
+  // 服务端按终端能力记的档位（P0-3 阶梯降级的结果）：{w,h,fps,kbps,step} 或 null
+  srvProf: null, srvProfAppliedAt: 0,
 };
 var _hqBadgeEl = null;
 try { window.__hqm = HQMODE; } catch (e) { }   // 诊断/自动化测试用
@@ -1440,7 +1452,14 @@ function hqModeLoad() {
   } catch (e) { }
 }
 async function hqGet() {
-  try { return await (await fetch('/h264-quality?k=' + encodeURIComponent(KEY), { cache: 'no-store' })).json(); } catch (e) { return null; }
+  try {
+    // 2026-11-16（P0-3）：带上 client —— 服务端会按这台设备"上次失败的档位"回一个上限 prof，
+    // 页面据此把自动起步档压下来（平板设 2560 → 黑屏重连 → 下次直接落在低一档）。
+    var cid = '';
+    try { if (typeof paClientId === 'function') cid = paClientId() || ''; } catch (e) { }
+    var u = '/h264-quality?k=' + encodeURIComponent(KEY) + (cid ? ('&client=' + encodeURIComponent(cid)) : '');
+    return await (await fetch(u, { cache: 'no-store' })).json();
+  } catch (e) { return null; }
 }
 function hqApply(j) {
   if (!j || !j.ok) return;
@@ -1454,6 +1473,8 @@ function hqApply(j) {
   HQMODE.capFps = Number(cc.maxFps || c.fps) || 0;
   HQMODE.capKbps = Number(cc.maxKbps || c.kbps) || 0;
   HQMODE.level = Number(c.level) || 0;
+  // 2026-11-16（P0-3）：服务端按这台设备记的档位上限（没有就是 null）。
+  try { HQMODE.srvProf = (j.prof && typeof j.prof === 'object') ? j.prof : null; } catch (e) { HQMODE.srvProf = null; }
   hqBadgePaint();
   // 设置面板里的那一行也要跟着刷新（自动降档/回升时不能只更新角标）
   try { if (typeof window.__hqPaintModeRow === 'function') window.__hqPaintModeRow(); } catch (e) { }
@@ -1517,12 +1538,30 @@ async function hqSetMode(mode, fps, kbps) {
     var jc = (j && j.caps) || {}, jcc = jc.caps || {};
     var capF = Number(jcc.maxFps || jc.fps) || 120;
     var capK = Number(jcc.maxKbps || jc.kbps) || 20000;
+    var capW = Number(jcc.maxWidth) || 0;
     var f = Math.max(30, Math.min(capF, 120));          // 自动默认值：我们实测最稳的 120fps
     var k = Math.max(6000, Math.min(capK, 20000));      // 20Mbps，之后由丢包自适应
+    // 2026-11-16（P0-1/P0-3）：按这台设备的解码能力 + 服务端记住的档位压起步值（只降不升）。
+    var _dev2 = (typeof __devCapPick === 'function') ? __devCapPick(capF, capK, capW) : null;
+    var _sp2 = HQMODE.srvProf;
+    var w = 0;
+    if (_dev2) {
+      if (Number(_dev2.fps) > 0 && Number(_dev2.fps) < f) f = Math.max(30, Number(_dev2.fps));
+      if (Number(_dev2.kbps) > 0 && Number(_dev2.kbps) < k) k = Math.max(6000, Number(_dev2.kbps));
+      w = Number(_dev2.w) || 0;
+    }
+    if (_sp2 && Number(_sp2.fps) > 0 && Number(_sp2.fps) < f) f = Math.max(30, Number(_sp2.fps));
+    if (_sp2 && Number(_sp2.kbps) > 0 && Number(_sp2.kbps) < k) k = Math.max(6000, Number(_sp2.kbps));
+    if (_sp2 && Number(_sp2.w) > 0 && (!w || Number(_sp2.w) < w)) w = Number(_sp2.w);
     HQMODE.autoStartFps = f; HQMODE.autoStartKbps = k;
+    if (w > 0) HQMODE.autoStartW = Math.round(w);
     try { if (typeof AUTOQ === 'object' && AUTOQ) { AUTOQ.on = true; AUTOQ.kbps = k; } } catch (e) { }
     try { localStorage.setItem('hqAuto', '1'); } catch (e) { }
-    try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody({ fps: f, kbps: k, auto: true })) }); } catch (e) { }
+    try {
+      var _b2 = _qBody({ fps: f, kbps: k, auto: true });
+      if (w > 0) _b2.width = Math.round(w);
+      await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_b2) });
+    } catch (e) { }
     hqApply(await hqGet());
     return;
   }
@@ -1564,17 +1603,37 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   var jc = (j && j.caps) || {}, jcc = jc.caps || {};
   var capF = Number(jcc.maxFps || jc.fps) || 120;
   var capK = Number(jcc.maxKbps || jc.kbps) || 20000;
+  var capW = Number(jcc.maxWidth) || 0;
+  // 2026-11-16（P0-1）：这台设备的解码能力（宽 × 高 × 帧率）；没探测出来就是 null。
+  var _dev = (typeof __devCapPick === 'function') ? __devCapPick(capF, capK, capW) : null;
+  // 2026-11-16（P0-3）：服务端记住的档位（这台设备上次失败过 → 上限更低）。
+  var _sp = HQMODE.srvProf;
   if (HQMODE.autoFps) {
     // 2026-11-13：切到自动时不要无视当前实际档位直接拉到 120。用户从手动 60 切自动，
     // 原来立刻 60→120，手机吃不下又降回 90，白白重启编码器/卡两次。现在从“当前实际”
     // 起步（首次打开服务端实际是多少就从多少开始），之后自动只降不升（见下面恢复路径）。
     const _curF = Number(HQMODE.effFps) || Number(HQMODE.reqFps) || Number(fps) || 120;
-    HQMODE.autoStartFps = Math.max(30, Math.min(capF, 120, _curF));
+    var _f = Math.max(30, Math.min(capF, 120, _curF));
+    // 2026-11-16（P0-1）：设备能力只降不升 —— 平板探到 60fps 就不能再起步 120。
+    if (_dev && Number(_dev.fps) > 0 && Number(_dev.fps) < _f) _f = Math.max(30, Number(_dev.fps));
+    if (_sp && Number(_sp.fps) > 0 && Number(_sp.fps) < _f) _f = Math.max(30, Number(_sp.fps));
+    HQMODE.autoStartFps = _f;
+    // 发送宽度：第一版自动画质**只管帧率/码率，宽度沿用上次**（平板因此一直是 2560）。
+    // 现在跟着设备能力一起定（只在这里下发，用户手动选宽度仍然优先）。
+    if (_dev && Number(_dev.w) > 0) {
+      var _w = Number(_dev.w);
+      if (capW && _w > capW) _w = capW;
+      if (_sp && Number(_sp.w) > 0 && Number(_sp.w) < _w) _w = Number(_sp.w);
+      HQMODE.autoStartW = Math.round(_w);
+    }
   } else {
     HQMODE.lastFps = Math.max(30, Math.min(240, Math.round(Number(fps) || HQMODE.lastFps || 120)));
   }
   if (HQMODE.autoKbps) {
-    HQMODE.autoStartKbps = Math.max(6000, Math.min(capK, 20000));
+    var _k = Math.max(6000, Math.min(capK, 20000));
+    if (_dev && Number(_dev.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_dev.kbps)));
+    if (_sp && Number(_sp.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_sp.kbps)));
+    HQMODE.autoStartKbps = _k;
   } else {
     HQMODE.lastKbps = Math.max(6000, Math.min(100000, Math.round(Number(kbps) || HQMODE.lastKbps || 20000)));
   }
@@ -1590,6 +1649,11 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   // 2026-11-14：改画质请求一律带 client（默认"全自动"以前不带 → 被服务端守卫拒绝，自动画质永远设不上）；
   // 第二路时 _qBody 会自动补 stream:2，只改自己那一路。
   var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps });
+  // 2026-11-16（P0-1）：**宽度也一起下发**（原来自动画质只管帧率/码率，宽度永远沿用上一次的
+  // 2560 —— 平板设 2560 后反复黑屏重连的直接原因就在这里）。
+  try {
+    if (HQMODE.autoFps && Number(HQMODE.autoStartW) > 0) body.width = Math.round(HQMODE.autoStartW);
+  } catch (e) { }
 
   var rj = null;
   try { rj = await (await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json(); } catch (e) { }
@@ -1614,6 +1678,9 @@ function hqHudTag() {
 async function hqModeBoot() {
   try {
     hqModeLoad();
+    // 2026-11-16（P0-1）：起步档要用**终端解码能力**的结果，先等探测跑完（最多 1.2 秒）。
+    // 探测本身就 500ms（量刷新率）+ 若干次 isConfigSupported，正常会在 1 秒内完成。
+    try { if (typeof waitDevCap === 'function') await waitDevCap(1200); } catch (e) { }
     if (HQMODE.pin) {
       // 用户固定过：按固定的组合启动（可能是全自动、也可能是某几项自动）
       await hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps);
@@ -1624,7 +1691,41 @@ async function hqModeBoot() {
     }
     hqApply(await hqGet());
   } catch (e) { }
-  try { setInterval(function () { hqGet().then(hqApply); }, 8000); } catch (e) { }
+  try {
+    setInterval(function () {
+      hqGet().then(function (j) {
+        hqApply(j);
+        // 2026-11-16（P0-3）：服务端如果按"这台设备解码端没帧"把档位降了一档，
+        // 这里跟着落下来（只降不升、60 秒最多一次），否则黑屏重连会一直循环。
+        try { __hqFollowSrvProf(); } catch (e) { }
+      });
+    }, 8000);
+  } catch (e) { }
+}
+// 2026-11-16（P0-3）：跟随服务端记住的档位上限（阶梯降级的结果）。
+// 规则：① 只在"帧率自动"时动手 —— 用户手动选的档位永远不擅自改；② 只降不升；
+//       ③ 每次改动至少间隔 60 秒（改档要重启编码器，代价很高，不能变成"降档风暴"）。
+function __hqFollowSrvProf() {
+  try {
+    var p = HQMODE.srvProf;
+    if (!p || HQMODE.autoFps !== true) return;
+    var f = Number(p.fps) || 0, w = Number(p.w) || 0;
+    if (!f && !w) return;
+    var eff = Number(HQMODE.effFps) || 0;
+    var effW = Number(HQMODE.autoStartW) || 0;
+    var lowerF = (f > 0 && eff > 0 && f < eff);
+    var lowerW = (w > 0 && effW > 0 && w < effW);
+    if (!lowerF && !lowerW) return;
+    var now = Date.now();
+    if (now - (Number(HQMODE.srvProfAppliedAt) || 0) < 60000) return;
+    HQMODE.srvProfAppliedAt = now;
+    var b = { fps: lowerF ? f : (eff || f), auto: true };
+    if (lowerW) b.width = w;
+    _hqSay('这台设备解码跟不上，自动降到 ' + (lowerW ? (w + '×') : '') + (b.fps || '') + '…', '#ffb454');
+    try { console.log('devcap: 跟随服务端档位 → ' + (lowerW ? (w + 'x') : '') + b.fps + '@' + (Number(p.kbps) || '?')); } catch (e) { }
+    fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody(b)) })
+      .then(function (r) { return r.json(); }).then(function (j2) { hqApply(j2); }).catch(function () { });
+  } catch (e) { }
 }
 try { setTimeout(function () { hqModeBoot(); }, 1800); } catch (e) { }
 
@@ -2478,6 +2579,8 @@ function stopRtc264(why) {
 async function startRtc264() {
   stopRtc264('restart');
   const R = RTC264;
+  // 2026-11-16：每次新会话都可以再报一次"没画面"（服务端那边有 60 秒的去重）
+  R.devFailSent = 0;
   // 2026-11-12 HEVC P1：这次向服务端请求的 codec（服务端可能拒绝/降级，以 offer 响应为准）
   const reqCodec = (h264.codec === 'hevc') ? 'hevc' : 'h264';
   R.reqCodec = reqCodec;
@@ -2494,7 +2597,10 @@ async function startRtc264() {
           fps: wantF || 0, kbps: wantK || 0, client: paClientId(),
           // 2026-11-12：告诉服务端这台设备能用什么 codec。H.264-only 设备会被分到第二路，
           // 主路继续 HEVC，避免为了它把正在看 HEVC 的其他人切回 H.264。
-          codec: wantCodecNow
+          codec: wantCodecNow,
+          // 2026-11-16（P0-1）：这台终端能解的宽 × 帧率（服务端据此算每设备上限/第二路档位）
+          width: (function () { try { var _p = (typeof __devCapPick === 'function') ? __devCapPick(0, 0, 0) : null; return _p ? _p.w : 0; } catch (e) { return 0; } })(),
+          devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null
         })
       })).json();
       if (pk && pk.ok) {
@@ -2517,6 +2623,18 @@ async function startRtc264() {
     if (state.mode !== 'h264' || document.hidden) return;
     if (R.firstVideo) return;
     try { console.log('rtc264: ' + why + '，退回低频画面'); } catch (e) { }
+    // 2026-11-16（弱设备适配 P0-3 快速通道）：把"这次会话一帧都没出"报给服务端。
+    // 这是最强证据（客户端侧亲眼看到没画面），服务端据此把**这台设备**的记忆档位立刻降一档
+    // （比等服务端看门狗"连续两次 8 秒没帧"快 40~60 秒）。每次会话只报一次，避免刷屏。
+    try {
+      if (!R.devFailSent) {
+        R.devFailSent = 1;
+        fetch('/h264-quality', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(_qBody({ devFail: String(why || 'no-video').slice(0, 40) }))
+        }).catch(function () { });
+      }
+    } catch (e) { }
     R.noVideoTimer = 0;
     rtc264Fallback(why);
   };
@@ -2753,6 +2871,162 @@ try {
     })();
   }
 } catch (e) { __hevcCap.err++; }
+
+// ============================================================================
+// 2026-11-16（弱设备适配 P0-1）：**终端解码能力探测**
+// 根因见 docs/改进方案-弱设备适配-2026-11-16.md 的 R1/R3：服务端"设备审查"只看电脑
+// （nvenc/ffmpeg/cores/ram），起始档位写死 120fps/20000kbps、发送宽度沿用上次（2560）——
+// 平板（mt6835 / 2560x1600@90Hz）一上来就吃到自己解不动的档：首帧解不出 → 服务端"8 秒没帧"
+// 看门狗重启编码器 → 页面重新 offer/answer → 用户看到黑屏重连死循环。
+// 这里在页面加载时用 WebCodecs **带分辨率**地问平台"这个宽高 × 帧率能不能硬解"，挑出这台
+// 设备真正吃得下的最大档：
+//   · 自动画质的**起步档**改由它算（帧率跟屏幕刷新率，发送宽度第一次跟着一起下发）；
+//   · 随 /h264-quality 与 [wc264-diag] 上报，服务端据此算每台设备的上限并记住（阶梯降级 P0-3）。
+// 注意：isConfigSupported 只代表"平台声称能解"，真解不动时由服务端的阶梯降级兜底 ——
+//       所以这里**只降不升**：没有探测结果时，自动档位完全走原来的逻辑。
+var __devCap = { done: 0, at: 0, hz: 0, dpr: 0, mem: 0, sw: 0, sh: 0, inner: '', codecs: {}, max: null, n: 0, why: '', err: 0 };
+// H.264 level（avc1.6400NN，High profile）：按"每帧宏块数 + 宏块率"挑最小的够用 level。
+// 为什么必须按 level 算：拿 4.0 去问 2560x1600，平台会按"格式不支持"直接判死 → 能力被低估。
+var __devCapAvcT = [[31, 3600, 108000], [32, 5120, 216000], [40, 8192, 245760], [41, 8192, 245760],
+  [42, 8704, 522240], [50, 22080, 589824], [51, 36864, 983040], [52, 36864, 2073600]];
+function __devCapAvcLevel(w, h, fps) {
+  var mw = Math.ceil(w / 16), mh = Math.ceil(h / 16), per = mw * mh, rate = per * fps;
+  for (var i = 0; i < __devCapAvcT.length; i++) {
+    if (per <= __devCapAvcT[i][1] && rate <= __devCapAvcT[i][2]) return __devCapAvcT[i][0];
+  }
+  return 52;
+}
+// HEVC level（hvc1.1.6.LNNN.90）：L93=3.1 / L120=4.0 / L123=4.1 / L150=5.0 / L153=5.1 / L156=5.2
+var __devCapHevcT = [[93, 3670016, 55296000], [120, 2228224, 66846720], [123, 2228224, 133693440],
+  [150, 8912896, 267386880], [153, 8912896, 534773760], [156, 8912896, 1069547520], [180, 35651584, 1069547520]];
+function __devCapHevcLevel(w, h, fps) {
+  var luma = w * h, rate = luma * fps;
+  for (var i = 0; i < __devCapHevcT.length; i++) {
+    if (luma <= __devCapHevcT[i][1] && rate <= __devCapHevcT[i][2]) return __devCapHevcT[i][0];
+  }
+  return 180;
+}
+function __devCapHex2(n) { return (n < 16 ? '0' : '') + n.toString(16).toUpperCase(); }
+function __devCapAvcCodec(w, h, fps) { return 'avc1.6400' + __devCapHex2(__devCapAvcLevel(w, h, fps)); }
+function __devCapHevcCodec(w, h, fps) { return 'hvc1.1.6.L' + __devCapHevcLevel(w, h, fps) + '.90'; }
+// 上报给服务端/诊断的精简版（别把整个探测过程塞进请求体：POST 只有 4KB 上限）
+function __devCapDev() {
+  try {
+    var d = __devCap || {};
+    return {
+      done: d.done | 0, hz: d.hz | 0, dpr: d.dpr || 0, mem: d.mem || 0, sw: d.sw | 0, sh: d.sh | 0,
+      inner: d.inner || '', max: d.max || null, codecs: d.codecs || {}, n: d.n | 0, why: d.why || ''
+    };
+  } catch (e) { return null; }
+}
+// 屏幕刷新率 → 标准帧率档（87Hz 的屏要算 90：实测 WebView 的 rAF 会低报 1~3Hz）
+function __devCapStepHz(hz) {
+  var ST = [30, 60, 90, 120, 144, 165, 240];
+  var h = Number(hz) || 60, out = 60;
+  for (var i = 0; i < ST.length; i++) { if (ST[i] <= h + 3) out = ST[i]; }
+  return out;
+}
+// 这台设备的"自动画质起步档"。没有探测结果 / 老浏览器 → 返回 null（调用方走原逻辑）。
+function __devCapPick(capF, capK, capW) {
+  try {
+    var d = __devCap;
+    if (!d || !d.done || !d.max) return null;
+    var wMax = Number(capW) || 2560;
+    var w = Math.min(Number(d.max.w) || 1280, wMax);
+    // 2026-11-16（保守修正，重要）：WebCodecs 的 isConfigSupported **不是所有实现都按分辨率
+    // 查硬件能力**（本机桌面浏览器 9 个候选全部 supported）。所以探测结果最多把宽度降到 1920：
+    //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
+    //   · 1280/1600 这种更低档**只由服务端阶梯降级**决定（真失败两次才降一档，有证据才降）。
+    if (w < 1920 && wMax >= 1920) w = 1920;
+    var f = Math.min(Number(d.max.f) || 30, __devCapStepHz(d.hz), Number(capF) || 120);
+    f = Math.max(30, Math.round(f));
+    var k = Math.round(w * f * 0.12 / 1000) * 1000;      // 经验：0.12 bit/像素/帧（1920x1200@60 ≈ 14M）
+    k = Math.max(8000, Math.min(20000, k));
+    if (Number(capK) > 0) k = Math.min(k, Number(capK));
+    return { w: w, fps: f, kbps: k, hz: d.hz | 0, max: d.max };
+  } catch (e) { return null; }
+}
+try {
+  (function () {
+    var t0 = Date.now();
+    try {
+      __devCap.dpr = Math.round((window.devicePixelRatio || 1) * 100) / 100;
+      __devCap.mem = Number(navigator.deviceMemory || 0) || 0;
+      __devCap.sw = Number((window.screen && screen.width) || 0) || 0;
+      __devCap.sh = Number((window.screen && screen.height) || 0) || 0;
+      __devCap.inner = (window.innerWidth | 0) + 'x' + (window.innerHeight | 0);
+    } catch (e) { }
+    var hasVD = false;
+    try { hasVD = (typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function'); } catch (e) { hasVD = false; }
+    if (!hasVD) { __devCap.why = 'no-webcodecs'; __devCap.done = 1; __devCap.at = Date.now(); return; }
+    var finish = function (why) {
+      __devCap.why = why || '';
+      __devCap.done = 1;
+      __devCap.at = Date.now();
+      try {
+        console.log('devcap: hz=' + (__devCap.hz | 0) + ' dpr=' + __devCap.dpr + ' mem=' + __devCap.mem
+          + ' max=' + (__devCap.max ? (__devCap.max.w + 'x' + __devCap.max.h + '@' + __devCap.max.f) : '-')
+          + ' n=' + (__devCap.n | 0) + ' ' + (why || '') + ' 用时 ' + (Date.now() - t0) + 'ms');
+      } catch (e) { }
+    };
+    // ① 先量屏幕实际刷新率：WebView 里拿不到 screen.refreshRate，只能数 500ms 的 rAF。
+    var hzN = 0, hzT = performance.now();
+    var probeLadder = function () {
+      // ② 逐个问候选档（分辨率优先、帧率次之）。**顺序问**而不是并发：安卓的 MediaCodec
+      //    能力查询是串行的，并发十几个既慢又可能互相打架；每档 400ms 上限、整体 1.4 秒收工。
+      var CAND = [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
+                  [1920, 1200, 120], [1920, 1200, 90], [1920, 1200, 60],
+                  [1600, 1000, 60], [1280, 800, 60], [1280, 800, 30]];
+      var i = 0;
+      var step = function () {
+        if (i >= CAND.length) return finish(__devCap.max ? 'ok' : 'none-supported');
+        if (Date.now() - t0 > 1400) return finish('timeout');
+        var c = CAND[i++];
+        var cfg = {
+          codec: __devCapAvcCodec(c[0], c[1], c[2]), codedWidth: c[0], codedHeight: c[1],
+          hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true
+        };
+        var settled = false;
+        var next = function (ok) {
+          if (settled) return;
+          settled = true;
+          __devCap.n = (__devCap.n | 0) + 1;
+          try {
+            if (ok) {
+              __devCap.codecs.avc = 1;
+              if (!__devCap.max) __devCap.max = { w: c[0], h: c[1], f: c[2] };
+            }
+          } catch (e) { }
+          step();
+        };
+        var tm = setTimeout(function () { next(false); }, 400);
+        try {
+          VideoDecoder.isConfigSupported(cfg).then(function (r) { clearTimeout(tm); next(!!(r && r.supported)); })
+            .catch(function () { clearTimeout(tm); __devCap.err++; next(false); });
+        } catch (e) { clearTimeout(tm); __devCap.err++; next(false); }
+      };
+      step();
+    };
+    var hzTick = function () {
+      hzN++;
+      if (performance.now() - hzT < 500 && hzN < 80) { requestAnimationFrame(hzTick); return; }
+      try { __devCap.hz = Math.round(hzN * 1000 / Math.max(1, performance.now() - hzT)); } catch (e) { __devCap.hz = 60; }
+      probeLadder();
+    };
+    try { requestAnimationFrame(hzTick); } catch (e) { __devCap.hz = 60; probeLadder(); }
+  })();
+} catch (e) { __devCap.done = 1; __devCap.why = 'throw'; }
+// 等探测跑完（页面启动时的自动画质要用它的结果；最多等 ms 毫秒）
+function waitDevCap(ms) {
+  return new Promise(function (resolve) {
+    if (__devCap.done) return resolve();
+    var t0 = Date.now();
+    (function tick() {
+      if (__devCap.done || Date.now() - t0 >= ms) return resolve();
+      setTimeout(tick, 50);
+    })();
+  });
+}
 
 // 2026-11-12 HEVC P1：**页面侧 codec 决策 + 回落**。
 // 规则：
@@ -3588,6 +3862,10 @@ async function rtc264Stats() {
           err: String((_wd.lastErr || '')).slice(-160),
           // 2026-11-12：HEVC 能力（见上面的探测块）。wc/hw/main10/rtp 各 0/1，done=探测是否完成。
           hevc: __hevcCap,
+          // 2026-11-16（P0-1）：终端解码能力（宽高×帧率、屏幕刷新率、dpr、内存）。
+          // 排查"平板为什么自己降档"时先看这条：max=2560x1600@60 表示平台自称能解，
+          // 若仍然黑屏/没帧，就看服务端日志 [devprof] 的阶梯降级记录。
+          devCap: __devCapDev(),
           // 2026-11-12 HEVC P1：这次会话实际/请求的 codec，以及回落原因（手机上唯一的排障证据）
           codec: R.codec || '',
           reqCodec: R.reqCodec || '',
@@ -7035,7 +7313,9 @@ bindImg(img);
               kbps: wantK >= 2000 ? wantK : Number(j.kbps),
               client: paClientId(),
               // 2026-11-12：同 startRtc264，codec 能力随 stream-pick 一起报给服务端
-              codec: (h264.codec === 'hevc') ? 'hevc' : 'h264'
+              codec: (h264.codec === 'hevc') ? 'hevc' : 'h264',
+              // 2026-11-16（P0-1）：终端解码能力（服务端据此算每设备上限/第二路档位）
+              devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null
             };
             const pk = await (await fetch('/h264-stream-pick', {
               method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(pickBody)
@@ -10807,7 +11087,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.4';
+export const PAGE_VER = '2026-11-16.5';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

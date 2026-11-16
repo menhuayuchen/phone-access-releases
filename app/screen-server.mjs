@@ -400,6 +400,133 @@ function deviceApplyCaps() {
   }
   return changed;
 }
+
+// ---- 2026-11-16（弱设备适配 P0-3）：每台终端的档位记忆 + 阶梯降级 -----------------
+// 为什么需要（docs/改进方案-弱设备适配-2026-11-16.md 的 R3/P0-3）：设备审查只看**电脑**，
+// 页面侧的能力探测（P0-1）又只是"平台自称能解"。真解不动时表现是"有会话但 8 秒没帧" →
+// 看门狗重启编码器 → 页面重新 offer/answer（用户看到的就是黑屏重连循环）。
+// 这里按 client 记住"这台设备在哪一档失败过"，页面下次 GET /h264-quality?client= 时带回
+// 一个上限，P0-1 的自动起步档会用它（只降不升），于是下一次直接落在低一档，不再反复重连。
+// 规则（保守）：连续 2 次"有会话但 8 秒没帧"才降一档；稳定 120 秒没新失败才升回一档。
+const DEVPROF_FILE = join(HERE, 'device-profiles.json');
+const DEVPROF_FPS_STEPS = [120, 90, 60, 30];
+const DEVPROF_W_STEPS = [2560, 1920, 1600, 1280];
+let DEVPROF = {};
+function devProfSave() {
+  try { writeFileSync(DEVPROF_FILE, JSON.stringify({ v: 1, at: Date.now(), clients: DEVPROF }), 'utf8'); } catch { }
+}
+function devProfLoad() {
+  try {
+    const o = JSON.parse(readFileSync(DEVPROF_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    const src = (o && o.clients) ? o.clients : (o || {});
+    let n = 0;
+    for (const k of Object.keys(src)) {
+      if (!k || k.length > 40) continue;
+      const v = src[k];
+      if (!v || typeof v !== 'object') continue;
+      DEVPROF[k] = {
+        step: Math.max(0, Math.min(8, Number(v.step) || 0)),
+        fails: 0, okSince: 0, lastStepAt: Number(v.lastStepAt) || 0,
+        cap: (v.cap && typeof v.cap === 'object') ? v.cap : null,
+        at: Number(v.at) || 0, devAt: Number(v.devAt) || 0
+      };
+      n++;
+    }
+    if (n) console.log('[devprof] 已恢复 ' + n + ' 台终端的档位记忆（' + DEVPROF_FILE + '）');
+  } catch { }
+}
+devProfLoad();
+function devProfEntry(cid) {
+  const k = String(cid || '').slice(0, 40);
+  if (!k) return null;
+  let p = DEVPROF[k];
+  if (!p) {
+    p = DEVPROF[k] = { step: 0, fails: 0, okSince: 0, lastStepAt: 0, cap: null, at: 0, devAt: 0 };
+    // 防无界增长：超过 200 台就丢最久没来过的
+    const keys = Object.keys(DEVPROF);
+    if (keys.length > 200) {
+      keys.sort((a, b) => (DEVPROF[a].at || 0) - (DEVPROF[b].at || 0));
+      for (let i = 0; i < keys.length - 200; i++) delete DEVPROF[keys[i]];
+    }
+  }
+  return p;
+}
+// 由页面上报的 devCap 推算"这台终端能吃的最大档"（没有 devCap → null，一切照旧）
+function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
+  try {
+    if (!dc || !dc.max || !(Number(dc.max.w) > 0)) return null;
+    const maxW = Number(pcMaxW) > 0 ? Number(pcMaxW) : CAPTURE_W;
+    const maxF = Number(pcMaxF) > 0 ? Number(pcMaxF) : fpsCap;
+    let w = Math.min(Number(dc.max.w) || 1280, maxW);
+    let f = Math.min(Number(dc.max.f) || 30, maxF);
+    const hz = Number(dc.hz) || 60;
+    let hzF = 30;
+    // DEVPROF_FPS_STEPS 是**降序**的，第一个满足的就是"屏幕刷新率能给到的最大标准档"
+    // （这里必须 break：不 break 会一路赋到最小的 30fps —— 实测把平板压成了 1920@30）。
+    for (const s of DEVPROF_FPS_STEPS) { if (s <= hz + 3 && s <= maxF) { hzF = s; break; } }
+    f = Math.min(f, hzF);
+    w = evenDown(Math.max(640, Math.round(w)));
+    // 2026-11-16（保守修正）：WebCodecs 的能力探测并非所有实现都按分辨率查硬件
+    // （本机桌面浏览器 9 个候选全部 supported），所以**探测最多把宽度降到 1920**；
+    // 1280/1600 这类更低档只由阶梯降级（真失败才降）决定，避免误判把好设备压成低清。
+    if (w < 1920 && maxW >= 1920) w = 1920;
+    f = Math.max(30, Math.round(f));
+    const kbps = Math.max(8000, Math.min(20000, Math.round(w * f * 0.12)));
+    return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps: f, kbps };
+  } catch { return null; }
+}
+// 这台设备**当前该用的上限** = devCap 推算档，再按阶梯降级往下压。没有记录 → null（照旧）。
+// 降档顺序（2026-11-16 实测修正）：看门狗触发的是"**有会话但 8 秒没帧**"，也就是"这个分辨率
+// 根本解不出来"。只降帧率没用（连 30fps 也解不出），所以**第一档就先把发送宽度降一档、封 60fps**，
+// 再不行才封 30fps、继续降宽。PLAN 里每项 = [宽度降几档, 帧率上限]。
+const DEVPROF_PLAN = [[0, 0], [1, 60], [1, 30], [2, 30], [3, 30], [3, 30], [3, 30], [3, 30], [3, 30]];
+function devProfCeiling(cid) {
+  const p = DEVPROF[String(cid || '').slice(0, 40)];
+  if (!p || !p.cap) return null;
+  const cap = p.cap;
+  let w = Number(cap.w) > 0 ? Number(cap.w) : 1920;
+  let fps = Number(cap.fps) > 0 ? Number(cap.fps) : 60;
+  const step = Math.max(0, Math.min(DEVPROF_PLAN.length - 1, Number(p.step) || 0));
+  const pl = DEVPROF_PLAN[step];
+  const wi = DEVPROF_W_STEPS.indexOf(w);
+  if (wi >= 0) {
+    w = DEVPROF_W_STEPS[Math.min(DEVPROF_W_STEPS.length - 1, wi + pl[0])];
+  } else {
+    // 非标准档（例如用户手动选过 1440）：按 0.8 比例缩，别硬套标准档
+    for (let i = 0; i < pl[0]; i++) w = evenDown(Math.max(1280, Math.round(w * 0.8)));
+  }
+  if (pl[1] > 0) fps = Math.min(fps, pl[1]);
+  const kbps = Math.max(8000, Math.min(20000, Math.round(w * fps * 0.12)));
+  return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps, kbps, step };
+}
+function devProfNoteFail(cid, lastFrameMs) {
+  const p = devProfEntry(cid);
+  if (!p) return;
+  p.fails = (Number(p.fails) || 0) + 1;
+  p.at = Date.now();
+  if (p.fails < 2) { devProfSave(); return; }
+  p.fails = 0; p.okSince = 0;
+  p.step = Math.min(8, (Number(p.step) || 0) + 1);
+  devProfSave();
+  const lim = devProfCeiling(cid);
+  try {
+    console.log('[devprof] ' + String(cid).slice(0, 24) + ' 连续 2 次解码端没画面（最后一次 ' + lastFrameMs + 'ms 无帧）→ 降一档'
+      + (lim ? ('：' + lim.w + 'x' + lim.h + '@' + lim.fps + ' ' + lim.kbps + 'kbps') : '') + '（页面下次拉档位时生效）');
+  } catch { }
+}
+function devProfNoteOk(cid) {
+  const p = DEVPROF[String(cid || '').slice(0, 40)];
+  if (!p || !(Number(p.step) > 0)) return;
+  const now = Date.now();
+  if (!p.okSince) { p.okSince = now; return; }
+  if (now - p.okSince < 120000) return;
+  p.okSince = now;
+  p.step = Math.max(0, Number(p.step) - 1);
+  devProfSave();
+  const lim = devProfCeiling(cid);
+  try { console.log('[devprof] ' + String(cid).slice(0, 24) + ' 稳定 120 秒 → 升回一档' + (lim ? ('：' + lim.w + 'x' + lim.h + '@' + lim.fps) : '')); } catch { }
+}
+
 // 采集探针：只验证"能不能抓到并编出一帧"，走的是**生产同款过滤器路径**（hwdownload+scale+NvENC），
 // 低分辨率（640 宽）跑 3 帧，6 秒硬超时。
 // 踩过的坑：一开始写 `-frames:v 1 -f null -` 不带编码器，本机这版 ffmpeg 把 wrapped_avframe 编码器
@@ -1818,8 +1945,15 @@ function onHealth264() {
     if (CFG264.audioSync && (!conn264Audio || conn264Audio.destroyed) && side264) connect264Audio();
     const feedOk = !!conn264 && !conn264.destroyed && conn264.writable;
     const ranFor = h264.startedAt ? now - h264.startedAt : 0;
+    // 2026-11-16（P0-3）：画面在流动 → 给这台设备记"稳定"，稳定 120 秒升回一档（只对降过档的设备）。
+    if (rtc264Status.lastFrameMs >= 0 && rtc264Status.lastFrameMs < 1000) {
+      try { devProfNoteOk(LAST_WATCH.client); } catch { }
+    }
     if (feedOk && h264.proc && ranFor > 15000 && rtc264Status.lastFrameMs > 8000 && now - rtc264RestartAt > 30000) {
       rtc264RestartAt = now;
+      // 2026-11-16（P0-3）：这一路观众**解码端没画面**。记一次失败；连续两次就把这台设备的
+      // 记忆档位降一档（页面 8 秒内会拉到新上限并自动跟下来），不再无限"重启编码器 → 黑屏重连"。
+      try { devProfNoteFail(LAST_WATCH.client, rtc264Status.lastFrameMs); } catch { }
       console.log('rtc264: ' + rtc264Status.sessions + ' 路会话但 ' + rtc264Status.lastFrameMs + 'ms 没帧（编码器已跑 ' + Math.round(ranFor / 1000) + 's），重启编码器');
       h264Stop();
       setTimeout(() => { if (h264AnyViewer()) h264Ensure(); }, 1200);
@@ -7150,14 +7284,23 @@ async function handler(req, res) {
   }
   if (url.pathname === '/h264-quality') {
     const qreply = (obj) => { try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); } catch { } };
-    if (req.method === 'GET') return qreply({
-      ok: true, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON, maxCapture: CAP_W,
-      // 2026-11-12（透明化）：把"用户想要什么 / 实际生效什么 / 为什么不一样"一起返回，
-      // 页面据此显示常驻徽标（"自动 120fps" 或 "手动 120 → 实际 90（解码跟不上）"）。
-      req: { width: H264_REQ.width, fps: H264_REQ.fps, kbps: H264_REQ.kbps },
-      auto: H264_AUTO,
-      caps: { fps: fpsCap, kbps: kbpsCap, width: CAP_W, level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
-    });
+    if (req.method === 'GET') {
+      // 2026-11-16（P0-3）：带 client 就回这台终端的档位上限（阶梯降级的结果）；
+      // 页面用它把自动起步档压下来，避免"2560 解不动 → 黑屏重连"循环。
+      let _gc = '', _prof = null;
+      try { _gc = String(url.searchParams.get('client') || '').slice(0, 40); } catch { }
+      try { _prof = _gc ? devProfCeiling(_gc) : null; } catch { }
+      return qreply({
+        ok: true, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+        // 2026-11-16：maxCapture 改成**物理采集宽**（以前给的是当前发送宽，页面拿它当上限会把
+        // 自己锁死：一旦被压到 1920 就永远请求不回 2560）。
+        maxCapture: CAPTURE_W,
+        req: { width: H264_REQ.width, fps: H264_REQ.fps, kbps: H264_REQ.kbps },
+        auto: H264_AUTO,
+        prof: _prof,
+        caps: { fps: fpsCap, kbps: kbpsCap, width: CAP_W, level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
+      });
+    }
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
     let b = '';
     req.on('data', (c) => { b += c; if (b.length > 4096) req.destroy(); });
@@ -7172,6 +7315,59 @@ async function handler(req, res) {
       };
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-16（弱设备适配 P0-1/P0-3）：
+      // ① 记下这台终端上报的解码能力（devCap），算出它的档位上限并落盘；
+      // ② **自动档**请求按上限压一下（自动档是系统自己的选择，压它安全）；
+      //    手动档一律不动 —— 用户的选择必须有权威，页面那边会用徽标说明"设备上限多少"。
+      const _dpcid = String(m.client || '').slice(0, 40);
+      if (_dpcid && m.devCap && typeof m.devCap === 'object') {
+        try {
+          const e = devProfEntry(_dpcid);
+          const cap = devProfCapFromDevCap(m.devCap, CAPTURE_W, fpsCap);
+          if (cap && e) {
+            const before = JSON.stringify(e.cap || null);
+            e.cap = cap; e.devAt = Date.now(); e.at = Date.now();
+            devProfSave();
+            if (before !== JSON.stringify(cap)) {
+              const dm = m.devCap.max || {};
+              console.log('[devprof] ' + _dpcid.slice(0, 24) + ' 能力上限 ' + cap.w + 'x' + cap.h + '@' + cap.fps
+                + ' ' + cap.kbps + 'kbps（终端探测 max=' + (dm.w || '?') + 'x' + (dm.h || '?') + '@' + (dm.f || '?')
+                + ' hz=' + (Number(m.devCap.hz) | 0) + ' 探测次数=' + (Number(m.devCap.n) | 0) + '）');
+            }
+          }
+        } catch { }
+      }
+      if (m.auto === true && _dpcid) {
+        try {
+          const lim = devProfCeiling(_dpcid);
+          if (lim) {
+            let clamped = false;
+            if (Number.isFinite(Number(m.fps)) && Number(m.fps) > lim.fps) { m.fps = lim.fps; clamped = true; }
+            if (Number.isFinite(Number(m.width)) && Number(m.width) > lim.w) { m.width = lim.w; clamped = true; }
+            if (Number.isFinite(Number(m.kbps)) && Number(m.kbps) > lim.kbps) { m.kbps = lim.kbps; clamped = true; }
+            if (clamped) console.log('[devprof] 自动档按 ' + _dpcid.slice(0, 24) + ' 的记忆上限压到 '
+              + lim.w + 'x' + lim.h + '@' + lim.fps + ' ' + lim.kbps + 'kbps（step=' + lim.step + '）');
+          }
+        } catch { }
+      }
+      // 2026-11-16（P0-3 快速通道）：页面明确报告"这次会话一帧都没出"（devFail）。
+      // 这是最强证据（客户端亲眼看到没画面），立刻降一档；同一台设备 60 秒内只降一次。
+      // 比只靠服务端看门狗（连续两次 8 秒没帧，约 60~75 秒）快得多，用户不用看两轮黑屏。
+      if (_dpcid && typeof m.devFail === 'string' && m.devFail) {
+        try {
+          const p = devProfEntry(_dpcid);
+          const nowF = Date.now();
+          if (p && (!p.lastStepAt || nowF - Number(p.lastStepAt) > 60000)) {
+            p.lastStepAt = nowF;
+            p.fails = 0; p.okSince = 0; p.at = nowF;
+            p.step = Math.min(DEVPROF_PLAN.length - 1, (Number(p.step) || 0) + 1);
+            devProfSave();
+            const lim = devProfCeiling(_dpcid);
+            console.log('[devprof] ' + _dpcid.slice(0, 24) + ' 页面报告无画面（' + String(m.devFail).slice(0, 40) + '）→ 立即降一档'
+              + (lim ? ('：' + lim.w + 'x' + lim.h + '@' + lim.fps + ' ' + lim.kbps + 'kbps') : '') + '（页面下次拉档位时生效）');
+          }
+        } catch { }
+      }
       // C 方案：共享主路的设备（不是主路主人）不许改主路档位，否则会把别人的画面改掉。
       // 这里**不能**只看 sessions>0 —— 没有真实会话时（对方刚刷新/刚断开）也会被钻空子改掉主路档位。
       // 只要不是主人就拒绝；主人空闲 20 秒会自动释放（primaryOwnerAlive）。
@@ -7340,6 +7536,8 @@ async function handler(req, res) {
       } catch { }
       try { if (m.auto !== true) saveH264QualityState(); } catch { }
       qreply({ ok: true, changed: !__same, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+        // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
+        prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
         device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, since: DEVICE.at, notes: DEVICE.notes } });
     });
     return;
