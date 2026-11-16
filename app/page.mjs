@@ -1173,7 +1173,9 @@ function currentRect() {
   }
   return desktopRect();   // 全部屏幕（monitor=-1, window=0）
 }
-function applyRect() { state.rect = currentRect(); }
+// 2026-11-16 触控偏移修复：记住上一次成功的采集矩形（采集坐标）；state.rect 缺失时优先用它
+var PA_LAST_SRC = null;
+function applyRect() { state.rect = currentRect(); if (state.rect) { try { PA_LAST_SRC = state.rect; } catch (e) { } } }
 // 单窗口采集时向服务端要「客户区屏幕矩形」，窗口移动/改大小时跟着更新
 function refreshWinRect() {
   if (!win264On() || !state.window) { if (state.winRect) { state.winRect = null; applyRect(); } return; }
@@ -4784,21 +4786,34 @@ function layoutPoint(cx, cy) {
 }
 
 function toScreen(cx, cy) {
-  // 画面被 transform 放大后，先反算回未缩放的 stage 坐标，再走原来的映射；
-  // 否则放大后点哪都偏。
+  // 2026-11-16 修二：view.scale 是内存态，画面可能早就没缩放了（重连/尺寸变化后 transform 被清掉），
+  // 此时仍按 view.scale 反算会让「点哪都偏」——实测平板偏 1.5 倍。用 stage 的实际缩放做校验，
+  // 只有当它和 view.scale 一致时才反算，否则把缩放状态归位。
   if (view.scale !== 1) {
     const r = stage.getBoundingClientRect();
-    cx = r.left + (cx - r.left - view.tx) / view.scale;
-    cy = r.top + (cy - r.top - view.ty) / view.scale;
+    const realScale = stage.offsetWidth ? (r.width / stage.offsetWidth) : 1;
+    if (Math.abs(realScale - view.scale) > 0.02) {
+      view.scale = 1; view.tx = 0; view.ty = 0;
+    } else {
+      cx = r.left + (cx - r.left - view.tx) / view.scale;
+      cy = r.top + (cy - r.top - view.ty) / view.scale;
+    }
   }
   const box = contentBox();
-  const src = state.rect;
-  const _vs2 = videoSourceSize();
-  const nw = _vs2.w;
-  const nh = _vs2.h;
+  // 2026-11-16 修：state.rect 缺失时**绝不能**直接拿流尺寸当坐标空间 —— 服务端是按
+  // 「采集坐标」注入的，流是缩放后的（实测 1600 流 + 2560 采集 => 触控整体偏 1.6 倍）。
+  // 回退顺序：上次成功的采集矩形 → 显示器矩形（/sources 给的，同样是采集坐标）→ 流尺寸（最后兜底）。
+  let src = state.rect || PA_LAST_SRC;
+  if (!src && state.monitors && state.monitors[0]) {
+    const _mo = state.monitors[0];
+    src = { x: 0, y: 0, w: _mo.w, h: _mo.h };
+  }
   let fx = (cx - box.left) / box.width, fy = (cy - box.top) / box.height;
   fx = Math.min(1, Math.max(0, fx)); fy = Math.min(1, Math.max(0, fy));
-  if (!src) return { x: Math.round(fx * nw), y: Math.round(fy * nh) };
+  if (!src) {
+    const _vs2 = videoSourceSize();
+    return { x: Math.round(fx * _vs2.w), y: Math.round(fy * _vs2.h) };
+  }
   return { x: Math.round(src.x + fx * src.w), y: Math.round(src.y + fy * src.h) };
 }
 
@@ -10771,7 +10786,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.1';
+export const PAGE_VER = '2026-11-16.3';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
