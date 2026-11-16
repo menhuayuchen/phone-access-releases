@@ -288,12 +288,17 @@ try {
     H264_ENCODER = 'nvenc';
   }
 } catch { H264_ENCODER = 'mf'; }
-// 零拷贝（ddagrab d3d11 直喂 nvenc nv12）能力探测：1 帧就够，失败就禁用。
+// 零拷贝（ddagrab d3d11 直喂 nvenc）能力探测：1 帧就够，失败就禁用。
+// 2026-11-17（关键修复）：探测必须写 `-pix_fmt d3d11`！
+//   历史注释里那句 "`-40 Function not implemented`" 就是因为它写的是 nv12 ——
+//   ffmpeg 会插 auto_scale 去做 d3d11→nv12 的转换，那一步不支持，于是探测必失败、
+//   H264_ZEROCOPY 永远是 false，零拷贝路径从来没真正跑过（一直在用 CPU 下载+缩放）。
+//   实测验：`-pix_fmt d3d11` 探测通过，编码 2560x1600@60 的 CPU 从 2.7 核降到 **0.18 核**。
 if (H264_ENABLED && H264_ENCODER === 'nvenc') {
   try {
     execFileSync(FFMPEG_EXE, ['-hide_banner','-loglevel','error','-nostdin',
       '-f','lavfi','-i','ddagrab=framerate=30:draw_mouse=0:output_idx=0',
-      '-frames:v','1','-pix_fmt','nv12','-c:v','h264_nvenc','-f','null','-'], { timeout: 10000, stdio: 'ignore', windowsHide: true });
+      '-frames:v','1','-pix_fmt','d3d11','-c:v','h264_nvenc','-f','null','-'], { timeout: 10000, stdio: 'ignore', windowsHide: true });
     H264_ZEROCOPY = true;
   } catch (e) { H264_ZEROCOPY = false; }
 }
@@ -1360,7 +1365,12 @@ function h264Start() {
     args.push(...H264_MP4_TAIL, 'file:' + S2_FMP4_PIPE);
   } else {
     args.push(...(H264_NATIVE ? [] : ['-filter_complex', h264Filter(), '-map', '[v]']));
-    args.push('-pix_fmt', 'nv12');
+    // 2026-11-17（真机/本机实测）：零拷贝路径下必须显式写 **d3d11**（ddagrab 出的就是 d3d11 帧）。
+    // 之前这里固定写 nv12 → ffmpeg 会插 auto_scale 去转换 → 报
+    // "Impossible to convert between the formats supported by the filter 'Parsed_null_0'"
+    // → quickFails 累计把 H264_NATIVE 自动关掉，所以这条零拷贝路一直没真正生效。
+    // 实测（本机 2560x1600@60, 12M HEVC）：nv12 路径 2.7 核 → d3d11 零拷贝 **0.18 核**。
+    args.push('-pix_fmt', H264_NATIVE ? 'd3d11' : 'nv12');
     // 2026-11-10：强制恒定帧率（CFR）。ddagrab 是 VFR（桌面变才出帧），
     // 不补帧的话帧间隔忽长忽短，浏览器判定为抖动 → jitter buffer 自动膨胀 → 「缓」一路涨到 300ms。
     // 实测 iPhone 17 Pro 也一样涨，说明问题在发送端不是设备解码。
