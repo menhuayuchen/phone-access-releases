@@ -8936,6 +8936,9 @@ bindImg(img);
       + '<button id="pwApply" style="background:#2f6b3a;color:#e8eaee;border:0;border-radius:8px;padding:5px 12px;font-size:12.5px;cursor:pointer">保存并应用</button>'
       + '</div>'
       + '<div id="pwWarn" style="display:none;color:#ff6b6b;font-size:12px;font-weight:700;margin-top:8px;line-height:1.7">⚠ 你选了「关机」又填了唤醒时间：完全关机之后软件叫不醒电脑，这次唤醒不会生效。想要定时开机，请把方式改成「休眠」。</div>'
+      // 2026-11-16：时间逻辑提示区（只提醒、不拦截）。用户填的时间组合起来未必是想要的效果，
+      // 比如"只睡 2 分钟""跨天理解错""马上就到点了"，这里实时算给他看。
+      + '<div id="pwLogic" style="display:none;font-size:12px;line-height:1.8;margin-top:8px;padding:9px 11px;border-radius:8px;background:#26200f;border:1px solid #4a3d17;color:#ffc861"></div>'
       + ((st && st.wakeMissing) ? '<div style="color:#ff6b6b;font-size:12px;font-weight:700;margin-top:8px;line-height:1.7">⚠ 检测到「唤醒任务」缺失：今晚的定时休眠不会自动唤醒。请点下面的「保存并应用」重建（会弹一次管理员授权）。</div>' : '')
       + '<div style="color:#6b7078;font-size:11.5px;margin-top:6px;line-height:1.7">休眠可以被定时叫醒（醒来回到原界面）；完全关机后叫不醒。'
       + '<b style="color:#ffb454">保存带「唤醒」的规则时会弹一次管理员授权</b>：定时唤醒要用系统身份注册计划任务，普通用户身份注册的闹钟在部分机器上到点不醒（已实测）。'
@@ -9063,6 +9066,76 @@ bindImg(img);
       if (pwWakeT) pwWakeT.addEventListener('input', syncDateUi);
       if (pwOffD) pwOffD.addEventListener('change', syncDateUi);
       syncDateUi();
+
+      // 2026-11-16：实时「时间逻辑」检查 —— 只提醒，不阻止保存（硬错误仍由 readPwRule 拦）。
+      // 覆盖用户最容易填错的四种情况：
+      //   ① 睡得太短（<5 分钟 = 几乎没睡；<30 分钟 = 可疑）
+      //   ② 跨天误解（23:00 睡、07:30 醒 其实是"次日"，实际睡 8.5 小时）
+      //   ③ 睡太久（接近一整天，通常是把日期选错了）
+      //   ④ 离触发太近（马上就到点，保存后可能来不及生效）
+      const pwModeEl = wrap.querySelector('#pwMode');
+      const pwLogicEl = wrap.querySelector('#pwLogic');
+      const pwLogicCheck = () => {
+        try {
+          if (!pwLogicEl) return;
+          const off = parseTimeInput(pwOffT && pwOffT.value);
+          const wake = parseTimeInput(pwWakeT && pwWakeT.value);
+          const repeat = (pwRepeatEl && pwRepeatEl.value) || 'daily';
+          const toMin = (t) => { const p = String(t).split(':'); return (Number(p[0]) || 0) * 60 + (Number(p[1]) || 0); };
+          const hm = (m) => {
+            const h = Math.floor(m / 60), mm = m % 60;
+            return (h ? h + ' 小时' : '') + (mm ? (h ? ' ' : '') + mm + ' 分钟' : '');
+          };
+          const msgs = [];
+          if (off && wake) {
+            if (wake === off) {
+              msgs.push('❌ 唤醒和休眠填成了同一时刻（' + off + '）—— 等于没睡，保存时会被拒绝，请改一个。');
+            } else {
+              const d = toMin(wake) - toMin(off);
+              const overnight = d < 0;
+              const span = overnight ? d + 1440 : d;
+              if (span < 5) msgs.push('⚠️ 只睡 <b>' + span + ' 分钟</b>：醒来没几分钟又要睡，通常不是想要的效果。');
+              else if (span < 60) msgs.push('ℹ️ 只睡 <b>' + hm(span) + '</b>，确认要这么短吗？');
+              // 2026-11-16：跨度超过 16 小时视为"多半选错了"，此时不再重复显示"次日"信息。
+              if (span >= 960) {
+                msgs.push('⚠️ 一次睡 <b>' + hm(span) + '</b>（约 ' + Math.round(span / 60) + ' 小时），是不是休眠/唤醒的日期或时间选错了？');
+              } else if (overnight) {
+                msgs.push('ℹ️ 唤醒在<b>次日 ' + wake + '</b>：从 ' + off + ' 到明天 ' + wake + '，实际睡 <b>' + hm(span) + '</b>。');
+              }
+            }
+            // 离触发有多近
+            if (repeat === 'once') {
+              const od = String((pwOffD && pwOffD.value) || '');
+              if (od) {
+                const offAt = new Date(od + 'T' + off + ':00');
+                if (!isNaN(offAt.getTime())) {
+                  const mins = Math.round((offAt.getTime() - Date.now()) / 60000);
+                  if (mins > 0 && mins <= 2) msgs.push('⚠️ 距离休眠只剩 <b>' + mins + ' 分钟</b>，保存后可能来不及生效。');
+                  else if (mins > 0 && mins <= 15) msgs.push('ℹ️ 距离休眠还有 ' + mins + ' 分钟。');
+                }
+              }
+            } else if (off) {
+              const nowD = new Date();
+              const nowMin = nowD.getHours() * 60 + nowD.getMinutes();
+              let next = toMin(off) - nowMin;
+              if (next < 0) next += 1440;
+              if (next === 0) msgs.push('ℹ️ 现在正好是设定的休眠时刻，保存后会立即执行。');
+              else if (next <= 2) msgs.push('⚠️ 距离下次休眠只剩 <b>' + next + ' 分钟</b>，保存后会很快执行。');
+              else if (next <= 15) msgs.push('ℹ️ 距离下次休眠还有 ' + next + ' 分钟。');
+            }
+          }
+          if (!msgs.length) { pwLogicEl.style.display = 'none'; pwLogicEl.innerHTML = ''; return; }
+          pwLogicEl.style.display = '';
+          pwLogicEl.innerHTML = msgs.map((s) => '<div>' + s + '</div>').join('');
+        } catch (e) { }
+      };
+      [pwOffT, pwWakeT, pwOffD, pwWakeD, pwRepeatEl, pwModeEl].forEach((el) => {
+        if (!el) return;
+        el.addEventListener('input', pwLogicCheck);
+        el.addEventListener('change', pwLogicCheck);
+      });
+      pwLogicCheck();
+
       // 读输入框 → 规则对象；返回 { rule } 或 { error }
       const readPwRule = () => {
         const off = parseTimeInput(pwOffT && pwOffT.value);
