@@ -203,7 +203,34 @@ function New-WakeTrigger($rule) {
 
 # ---------------- 主流程 ----------------
 $doc = Read-Doc
+# 2026-11-16：唤醒后"保持系统运行"多少分钟（默认 30，最小 30）。
+# 低于 30 分钟用户多半还没连上来系统就睡回去了，反而更糟，所以下游钳到 [30, 720]。
+$script:WakeHoldMin = 30
+try {
+    $hv = 0
+    if ($null -ne $doc.wakeHoldMin) { $hv = [int]$doc.wakeHoldMin }
+    if ($hv -ge 30) { $script:WakeHoldMin = [Math]::Min($hv, 720) }
+} catch { }
 $rules = Normalize-Rules $doc.rules
+
+# 2026-11-16：生成「保持唤醒」脚本（幂等，每次应用都重写一份）。
+# 为什么不内联进任务动作：那条命令行要带 C# 类型定义，内联会变成三层引号嵌套
+# （任务XML → powershell -Command → C# 字符串），极难维护且实测很容易坏。
+$holdScript = Join-Path $PSScriptRoot 'power-hold.ps1'
+try {
+    $holdBody = @'
+param([int]$Seconds = 1800)
+# 保持"系统运行"指定秒数，但**不**要求屏幕（没有 ES_DISPLAY_REQUIRED）：
+# 电脑会被唤醒并保持在线，屏幕仍然是黑的，等人连上或物理操作才亮。
+Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class PwHold { [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f); }'
+[PwHold]::SetThreadExecutionState(0x80000001) | Out-Null
+try { Start-Sleep -Seconds $Seconds }
+finally { [PwHold]::SetThreadExecutionState(0x80000000) | Out-Null }
+'@
+    Set-Content -LiteralPath $holdScript -Value $holdBody -Encoding UTF8 -Force
+} catch { Add-Warn ('生成保持唤醒脚本失败：' + $_.Exception.Message) }
+$script:WakeHoldArg = '-NoProfile -WindowStyle Hidden -File "' + $holdScript + '" -Seconds ' + ([int]$script:WakeHoldMin * 60)
+
 $hibernateOk = Test-Hibernate
 $wakeState = Get-WakeTimerState
 $applied = @(); $removed = @(); $skipped = @()
@@ -283,7 +310,14 @@ if (-not $StatusOnly) {
                         # 建 SYSTEM 任务需要管理员；没提权时退回当前用户，并明确给出警告。
                         $regArgs = @{
                             TaskName = $wakeName
-                            Action = (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit')
+                            # 2026-11-16：原来这里是 cmd.exe /c exit —— 只把机器"叫醒"一秒就结束，
+                            # 系统立刻闲下来按空闲策略睡回去。实测表现就是"7:30 醒了又睡、醒了又睡"
+                            # （3 个兜底触发点各醒一次，每次维持 1~2 分钟）。
+                            # 现在改成保持系统运行 WakeHoldMin 分钟：
+                            #   SetThreadExecutionState(ES_SYSTEM_REQUIRED|ES_CONTINUOUS)
+                            # **不**加 ES_DISPLAY_REQUIRED —— 屏幕保持黑，等效于用户要的
+                            # "准时唤醒、屏幕不亮，等人连上或物理碰一下才亮"。
+                            Action = (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $script:WakeHoldArg)
                             Trigger = $trgW
                             Settings = $setW
                             Force = $true

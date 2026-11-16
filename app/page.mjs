@@ -8932,6 +8932,9 @@ bindImg(img);
       + '<label style="color:#868c96">唤醒日期 <input id="pwWakeDate" type="date" style="background:#14151a;border:1px solid #24262e;color:#e8eaee;border-radius:6px;padding:4px 6px"></label>'
       + '<span id="pwDateHint" style="color:#6b7078;font-size:11px">（日期只在「仅一次」时生效；跨天会自动给唤醒日期 +1 天）</span>'
       + '<select id="pwMode" style="background:#14151a;border:1px solid #24262e;color:#e8eaee;border-radius:6px;padding:4px 6px"><option value="hibernate">休眠（可定时开机）</option><option value="shutdown">关机</option></select>'
+      // 2026-11-16：唤醒后保持系统运行多久。默认 30 分钟、最小 30（低于 30 用户多半还没连上来就睡回去了）。
+      // 只保持"系统运行"，屏幕仍然是黑的 —— 等人连上或物理操作才亮。
+      + '<label style="color:#868c96" title="唤醒后电脑保持运行的时间；屏幕仍然是黑的，等人连上或碰一下才亮。最小 30 分钟。">唤醒后保持 <input id="pwHold" type="number" min="30" max="720" step="5" value="' + (function () { const v = Number(st && st.wakeHoldMin); return (Number.isFinite(v) && v >= 30) ? Math.min(Math.round(v), 720) : 30; })() + '" style="width:62px;background:#14151a;border:1px solid #24262e;color:#e8eaee;border-radius:6px;padding:4px 6px"> 分钟</label>'
       + '<button id="pwAdd" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:5px 12px;font-size:12.5px;cursor:pointer">加入</button>'
       + '<button id="pwApply" style="background:#2f6b3a;color:#e8eaee;border:0;border-radius:8px;padding:5px 12px;font-size:12.5px;cursor:pointer">保存并应用</button>'
       + '</div>'
@@ -9309,6 +9312,17 @@ bindImg(img);
       });
     };
     const post = async (doc) => {
+      // 2026-11-16：带上「唤醒后保持时长」（最小 30 分钟，最大 720）。服务端会再钳一次。
+      try {
+        const holdEl = wrap.querySelector('#pwHold');
+        let h = 30;
+        if (holdEl) {
+          const n = Number(holdEl.value);
+          if (Number.isFinite(n) && n >= 30) h = Math.min(Math.round(n), 720);
+          holdEl.value = String(h);   // 把钳过的值回写，用户能看到实际生效值
+        }
+        doc.wakeHoldMin = h;
+      } catch (e) { }
       msg('正在应用到系统（会创建/更新计划任务，约 5-15 秒）…');
       stopPoll();
       try {

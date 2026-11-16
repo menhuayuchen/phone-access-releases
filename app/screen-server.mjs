@@ -8211,6 +8211,11 @@ async function handler(req, res) {
             rules: (Array.isArray(docS.rules) ? docS.rules : []).map((r) => Object.assign({}, r, { enabled: !(r && r.enabled === false) })),
             updatedAt: docS.updatedAt || '',
             tasks: (globalThis.__paMergedTasks = mergeTasks(tasks, last && last.tasks)),
+            // 2026-11-16：唤醒后保持系统运行的分钟数（页面显示 + 编辑用）
+            wakeHoldMin: (function () {
+              const v = Number(docS && docS.wakeHoldMin);
+              return (Number.isFinite(v) && v >= 30) ? Math.min(Math.round(v), 720) : 30;
+            })(),
             busy: !!globalThis.__paPowerBusy,
             // 2026-11-07：自用版「唤醒后不要求登录」的开关状态（页面显示用）
             unlockOnWake: !!(readJson(join(HERE, 'product.config.json'), {}).security || {}).unlockOnWake,
@@ -8248,7 +8253,11 @@ async function handler(req, res) {
         const stale = !last || !last.at || (Date.now() - new Date(String(last.at).replace(' ', 'T')).getTime() > 15 * 60 * 1000);
         if (stale && !globalThis.__paPowerDiag) {
           globalThis.__paPowerDiag = true;
-          const dd = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', toolPs, '-JsonPath', pjson, '-StatusOnly', '-OutPath', plast], { windowsHide: true, stdio: 'ignore' });
+          // 2026-11-16：StatusOnly 原来写的是 power-last.json —— 它会把真正的"应用结果"
+          // （含 applied/errors）覆盖成一份 statusOnly:true 的查询结果，导致页面丢失
+          // "上次应用成功/失败"、并让 wakeMissing 误报。现在改成写独立的 power-status.json。
+          const statusJson = join(HERE, 'power-status.json');
+          const dd = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', toolPs, '-JsonPath', pjson, '-StatusOnly', '-OutPath', statusJson], { windowsHide: true, stdio: 'ignore' });
           dd.on('error', () => { globalThis.__paPowerDiag = false; });
           dd.on('close', () => { globalThis.__paPowerDiag = false; });
           const clear = setTimeout(() => { globalThis.__paPowerDiag = false; }, 20000);
@@ -8299,6 +8308,15 @@ async function handler(req, res) {
       if (bad.length) { sendJson(400, { ok: false, error: bad[0], errors: bad }); return; }
       if (globalThis.__paPowerBusy) { sendJson(429, { ok: false, busy: true, error: '上一次应用还没完成，请等几秒再试' }); return; }
       const doc = { enabled: m.enabled !== false, rules, updatedAt: new Date().toISOString() };
+      // 2026-11-16：唤醒后保持系统运行的分钟数（默认 30，最小 30，上限 720=12h）。
+      // 为什么要这个：唤醒任务原来是 `cmd.exe /c exit`，叫醒一秒就结束，系统立刻睡回去，
+      // 实测表现是"7:30 醒了又睡、醒了又睡"。现在唤醒后保持 N 分钟（屏幕仍黑，等人连上）。
+      let holdMin = 30;
+      try {
+        const hv = Number(m.wakeHoldMin);
+        if (Number.isFinite(hv) && hv >= 30) holdMin = Math.min(Math.round(hv), 720);
+      } catch { }
+      doc.wakeHoldMin = holdMin;
       try { writeFileSync(pjson, JSON.stringify(doc, null, 2), 'utf8'); }
       catch (e) { sendJson(500, { ok: false, error: '写配置失败：' + String((e && e.message) || e) }); return; }
       // 2026-11-07：可选携带 unlockOnWake（自用版「唤醒后不要求登录」开关）。
