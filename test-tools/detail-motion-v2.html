@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>detail-motion v2 — 细节存活与运动可见性（抗缩放版）</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/*
+  detail-motion v2 —— v1 的 1px 条纹在 1920 宽的流里会被缩放成灰面（源 2560 → 编码 1920 → 终端再放大），
+  所以 v2 改成抗缩放的设计：
+    ① 4px 周期竖条（2px 白 / 2px 黑），整体平移 30px/s —— 1920 宽下仍有 ~3px/周期，肉眼和像素都能看到运动
+    ② 4px 棋盘（静止）—— 细节保留度
+    ③ 活性块：每 **2 秒** 在红/绿之间切换（比截图间隔慢，便于判断"画面是否在更新"）
+    ④ 一行 20px 小字（可读性）
+
+  取样判定（两帧间隔约 1 秒）：
+    · ③ 两帧颜色不同 => 流是活的
+    · ① 横向梯度高 且 两帧变化明显 => 细节 + 运动都保留
+    · ① 梯度高但两帧变化≈0 => 细节有、但帧没更新（卡住）
+    · ① 梯度≈0 => 细节被抹平（缩放或强降噪）
+  画布四边 8px 白框用于定位内容区。
+*/
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+let W = 2560, H = 1600;
+function resize() {
+  W = cv.width = Math.round(window.innerWidth * (window.devicePixelRatio || 1));
+  H = cv.height = Math.round(window.innerHeight * (window.devicePixelRatio || 1));
+}
+resize();
+window.addEventListener('resize', resize);
+
+const BORDER = 8;
+const t0 = performance.now();
+const SPEED = 30;      // px/s
+const PERIOD = 4;      // 4px 周期
+
+function draw(t) {
+  const el = (t - t0) / 1000;
+  const offset = Math.floor(el * SPEED) % PERIOD;
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = BORDER;
+  ctx.strokeRect(BORDER / 2, BORDER / 2, W - BORDER, H - BORDER);
+
+  // ① 4px 周期竖条 + 平移
+  const b1y = Math.round(H * 0.10), b1h = Math.round(H * 0.25);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, b1y, W, b1h);
+  ctx.fillStyle = '#fff';
+  for (let x = 0; x < W; x++) {
+    if (((x + offset) % PERIOD) < PERIOD / 2) ctx.fillRect(x, b1y, 1, b1h);
+  }
+
+  // ② 4px 棋盘（静止）
+  const b2y = Math.round(H * 0.40), b2h = Math.round(H * 0.25), cell = 4;
+  for (let y = 0; y < b2h; y += cell) {
+    for (let x = 0; x < W; x += cell) {
+      const on = (((x / cell) | 0) + ((y / cell) | 0)) % 2 === 0;
+      ctx.fillStyle = on ? '#ffffff' : '#000000';
+      ctx.fillRect(x, b2y + y, cell, cell);
+    }
+  }
+
+  // ③ 活性块：每 2 秒切换
+  const b3y = Math.round(H * 0.70), b3h = Math.round(H * 0.15);
+  ctx.fillStyle = (Math.floor(el / 2) % 2 === 0) ? '#ff0000' : '#00ff00';
+  ctx.fillRect(BORDER, b3y, W - 2 * BORDER, b3h);
+
+  // ④ 小字
+  ctx.fillStyle = '#fff';
+  ctx.font = '20px Consolas, "Microsoft YaHei", monospace';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillText('DETAIL-MOTION v2  ' + el.toFixed(2) + 's  offset=' + offset + '  4px stripe moving 30px/s', BORDER + 20, b3y + b3h + 16);
+
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
