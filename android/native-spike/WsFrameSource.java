@@ -1,7 +1,5 @@
 package com.lightscreen.spike;
 
-import android.util.Base64;
-
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -10,6 +8,8 @@ import java.net.Socket;
 import java.net.URI;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 最小 WebSocket 帧源：连服务端现成的 {@code /ws-h264}，把 fMP4 帧喂给解码内核。
@@ -25,7 +25,7 @@ import java.security.SecureRandom;
  *
  * 状态：**编译通过**，运行时未验证（本机当前没有 adb 设备）。
  */
-public final class WsFrameSource implements NativeDecodeSpike.FrameSource {
+public final class WsFrameSource implements FrameSource {
 
     private final String host;
     private final int port;
@@ -125,7 +125,7 @@ public final class WsFrameSource implements NativeDecodeSpike.FrameSource {
     private void handshake(OutputStream out, InputStream in) throws Exception {
         byte[] nonce = new byte[16];
         new SecureRandom().nextBytes(nonce);
-        String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
+        String key = b64Encode(nonce);
         String req = "GET " + pathAndQuery + " HTTP/1.1\r\n"
                 + "Host: " + host + ":" + port + "\r\n"
                 + "Upgrade: websocket\r\n"
@@ -156,7 +156,7 @@ public final class WsFrameSource implements NativeDecodeSpike.FrameSource {
     private static String expectAccept(String key) throws Exception {
         MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
         byte[] d = sha1.digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes("US-ASCII"));
-        return Base64.encodeToString(d, Base64.NO_WRAP);
+        return b64Encode(d);
     }
 
     private void sendFrame(OutputStream out, int opcode, byte[] payload) {
@@ -192,7 +192,7 @@ public final class WsFrameSource implements NativeDecodeSpike.FrameSource {
             int h = jsonInt(json, "height");
             byte[] desc = null;
             if (descB64 != null && !descB64.isEmpty()) {
-                try { desc = Base64.decode(descB64, Base64.DEFAULT); } catch (Throwable ignored) { desc = null; }
+                try { desc = b64Decode(descB64); } catch (Throwable ignored) { desc = null; }
             }
             s.onInit(codec, desc, w, h);
         } catch (Throwable ignored) { }
@@ -246,5 +246,52 @@ public final class WsFrameSource implements NativeDecodeSpike.FrameSource {
         int st = j;
         while (j < json.length() && (json.charAt(j) == '-' || (json.charAt(j) >= '0' && json.charAt(j) <= '9'))) j++;
         try { return Integer.parseInt(json.substring(st, j)); } catch (Throwable t) { return 0; }
+    }
+    // ---------------- 纯 Java Base64（不依赖 android.util，方便在电脑上直接跑协议测试） ----------------
+    private static final char[] B64C = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+
+    static String b64Encode(byte[] src) {
+        if (src == null) return "";
+        StringBuilder sb = new StringBuilder((src.length + 2) / 3 * 4);
+        int i = 0;
+        while (i + 3 <= src.length) {
+            int n = ((src[i] & 0xff) << 16) | ((src[i + 1] & 0xff) << 8) | (src[i + 2] & 0xff);
+            sb.append(B64C[(n >>> 18) & 63]).append(B64C[(n >>> 12) & 63]).append(B64C[(n >>> 6) & 63]).append(B64C[n & 63]);
+            i += 3;
+        }
+        int rem = src.length - i;
+        if (rem == 1) {
+            int n = (src[i] & 0xff) << 16;
+            sb.append(B64C[(n >>> 18) & 63]).append(B64C[(n >>> 12) & 63]).append("==");
+        } else if (rem == 2) {
+            int n = ((src[i] & 0xff) << 16) | ((src[i + 1] & 0xff) << 8);
+            sb.append(B64C[(n >>> 18) & 63]).append(B64C[(n >>> 12) & 63]).append(B64C[(n >>> 6) & 63]).append('=');
+        }
+        return sb.toString();
+    }
+
+    static byte[] b64Decode(String s) {
+        if (s == null) return null;
+        StringBuilder clean = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '=' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/') clean.append(c);
+        }
+        int n = clean.length();
+        ByteArrayOutputStream out = new ByteArrayOutputStream(n * 3 / 4 + 3);
+        int buf = 0, bits = 0;
+        for (int i = 0; i < n; i++) {
+            char c = clean.charAt(i);
+            if (c == '=') break;
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+') v = 62;
+            else v = 63;
+            buf = (buf << 6) | v; bits += 6;
+            if (bits >= 8) { bits -= 8; out.write((buf >>> bits) & 0xff); }
+        }
+        return out.toByteArray();
     }
 }

@@ -9,11 +9,21 @@
 
 | 文件 | 内容 |
 |---|---|
-| `NativeDecodeSpike.java` | 三个东西：①`probeHevc()` 打印本机 **MediaCodec** 的真实 HEVC 能力；②`Decoder` 最小解码内核（hvcC → MediaCodec → Surface，零拷贝上屏）；③`FrameSource` 传输层接口 |
+| `FrameSource.java` | 传输层接口（**不 import android** —— 这样能在电脑上直接跑协议测试） |
+| `NativeDecodeSpike.java` | 两个东西：①`probeHevc()` 打印本机 **MediaCodec** 的真实 HEVC 能力；②`Decoder` 最小解码内核（hvcC → MediaCodec → Surface，零拷贝上屏） |
 | `WsFrameSource.java` | 最小 **WebSocket 客户端**（RFC6455 握手 + 帧解析），直连服务端现成的 `/ws-h264`；已对齐 `[ts int32BE][key u8][len uint32BE][data]` 与 `h264-init` JSON |
+| `jvm-test/WsTest.java` + `run-test.ps1` | **纯 JVM 协议自测**（不需要设备）：连真实服务端，验证握手/init/hvcC/帧头/关键帧 |
 
-**已经验证到的程度**：两个类 `javac` 对着 `android-34/android.jar` **编译通过**（Java 8 目标，6 个 class）。
-**还没验证**：运行时（当前没有 adb 设备连接）—— 见下面的"真机验证步骤"。
+**已经验证到的程度**：
+1. 全部类 `javac` 对 `android-34/android.jar` **编译通过**（Java 8）；
+2. **协议层已用真机服务端验证通过**（2026-11-17 01:0x，纯 JVM，无设备）：
+   ```
+   [init] codec=hvc1.1.6.H150.90 1920x1200 desc=132B
+   frames=493  fps=54.3  mbps=6.18  wall=9082ms      ← 服务端 60fps 档位，首帧 key=1
+   PASS（收到视频帧）
+   ```
+   即：握手、init JSON、hvcC base64 解码、帧头解析、关键帧标记**全部与产品服务端对齐**。
+**还没验证**：MediaCodec 实际上屏（需要 adb 设备）—— 见下面"真机验证步骤"。
 
 ## 为什么单独放这里、不塞进主 App
 
