@@ -150,6 +150,10 @@ class NvEncSpike
     static FnUnlockBs fUnlockBs; static FnDestroy fDestroy; static FnLastError fLastError;
 
     // ---------- DXGI + VideoProcessor ----------
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)] static extern IntPtr CreateEvent(IntPtr sec, bool manual, bool init, string name);
+    [DllImport("kernel32.dll")] static extern bool SetEvent(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool ResetEvent(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     static readonly IntPtr DPI_PER_MONITOR_V2 = new IntPtr(-4);
 
@@ -180,6 +184,7 @@ class NvEncSpike
         bool cbr = args.Length > 7 && args[7].ToLowerInvariant() == "cbr";
 
         s_args = args;
+        try { Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }); } catch { }
         try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
 
         if (!InitDxgi()) { Console.WriteLine("FAIL: dxgi"); return; }
@@ -200,9 +205,11 @@ class NvEncSpike
             while (sw.Elapsed.TotalSeconds < seconds)
             {
                 long t0 = sw.ElapsedMilliseconds;
+                if (frames < 3) Console.WriteLine("  loop#" + frames + " t=" + sw.ElapsedMilliseconds + "ms");
                 bool got;
                 if (s_args != null && s_args.Length > 8 && s_args[8].StartsWith("tun")) { try { dev.ImmediateContext.Flush(); } catch { } got = true; }   // 隔离测试：不经过 VideoProcessor，直接编一块空纹理
                 else { try { got = GrabAndScale(); } catch (Exception ex) { Console.WriteLine("grab err: " + ex.Message); got = false; } }
+                if (frames < 3) Console.WriteLine("  grab=" + got);
                 if (got)
                 {
                     bool forceIdr = (frames % gop) == 0;
@@ -498,7 +505,7 @@ class NvEncSpike
                     darHeight = (uint)srcH,
                     frameRateNum = (uint)fps,
                     frameRateDen = 1,
-                    enableEncodeAsync = 0,
+                    enableEncodeAsync = 1,   // 异步：EncodePicture 立即返回，用完成事件轮询（同步模式在 DX 互操作下会卡住）
                     enablePTD = 1,
                     encodeConfig = configBuf,
                     maxEncodeWidth = (uint)outW,
@@ -527,6 +534,9 @@ class NvEncSpike
             finally { Marshal.FreeHGlobal(cb); }
             Console.WriteLine("bitstream buffer ok");
             if (!RegisterAndMapTexture()) return false;
+            hEncEvent = CreateEvent(IntPtr.Zero, false, false, null);
+            if (hEncEvent == IntPtr.Zero) { Console.WriteLine("FAIL: CreateEvent"); return false; }
+            Console.WriteLine("completion event ok");
             return true;
         }
         finally
@@ -540,6 +550,7 @@ class NvEncSpike
     // 2026-11-17（关键，照 ffmpeg nvenc.c 的做法）：D3D11 纹理不能直接当 inputBuffer，
     // 必须先 nvEncRegisterResource 注册、再 nvEncMapInputResource 映射，
     // 然后把 mappedResource 当 inputBuffer、mappedBufferFmt 当 bufferFmt。
+    static IntPtr hEncEvent = IntPtr.Zero;
     static IntPtr mappedResource = IntPtr.Zero;
     static int mappedFmt = NV_ENC_BUFFER_FORMAT_NV12;
 
@@ -572,7 +583,7 @@ class NvEncSpike
                     if (hi) sv |= (1u << 31);
                     Marshal.WriteInt32(reg, 0, unchecked((int)sv));
                     rc = fRegisterRes(session, reg);
-                    Console.WriteLine("  register ver=" + v + " hi=" + (hi ? 1 : 0) + " -> rc=" + rc);
+                    if (rc != NV_ENC_SUCCESS) Console.WriteLine("  register ver=" + v + " hi=" + (hi ? 1 : 0) + " -> rc=" + rc);
                     if (rc == NV_ENC_SUCCESS) break;
                 }
             }
@@ -664,24 +675,23 @@ class NvEncSpike
         Marshal.WriteInt64(picBuf, 32, 0);       // duration: 0（试：某些版本对非 0 duration 校验严格）
         Marshal.WriteIntPtr(picBuf, 40, mappedResource);             // 映射后的资源句柄（不是纹理指针）
         Marshal.WriteIntPtr(picBuf, 48, bsBuf);
-        Marshal.WriteIntPtr(picBuf, 56, IntPtr.Zero);
+        Marshal.WriteIntPtr(picBuf, 56, hEncEvent);
         Marshal.WriteInt32(picBuf, 64, mappedFmt);
         Marshal.WriteInt32(picBuf, 68, 1);   // pictureStruct: NV_ENC_PIC_STRUCT_FRAME = 1（0 不是合法值）
         Marshal.WriteInt32(picBuf, 72, 0xFF); // pictureType: NV_ENC_PIC_TYPE_UNKNOWN = 0xFF
 
-        if (!printedHex)
-        {
-            printedHex = true;
-            byte[] hx = new byte[96]; Marshal.Copy(picBuf, hx, 0, 96);
-            Console.WriteLine("pic head: " + BitConverter.ToString(hx, 0, 96));
-        }
+        if (frameIdx < 3) Console.WriteLine("  -> EncodePicture 调用前");
         int rc = fEncode(session, picBuf);
+        if (frameIdx < 3) Console.WriteLine("  -> EncodePicture 返回 rc=" + rc);
         if (rc != NV_ENC_SUCCESS && rc != NV_ENC_ERR_NEED_MORE_INPUT)
         {
             string le = LastErr(); Console.WriteLine("EncodePicture rc=" + rc + (le == "" ? "（无错误文本）" : (" err=" + le)));
             return 0;
         }
 
+        // 2026-11-17：异步模式 —— 等完成事件（2 秒超时，够 4K 一帧）
+        uint wr = WaitForSingleObject(hEncEvent, 2000);
+        if (wr != 0 && wr != 0x80) { Console.WriteLine("EncodePicture 等事件超时 wr=" + wr); }
         int total = 0;
         for (int guard = 0; guard < 8; guard++)
         {
@@ -692,12 +702,17 @@ class NvEncSpike
             if (lrc == NV_ENC_ERR_NEED_MORE_INPUT) return total;
             if (lrc != NV_ENC_SUCCESS) { Console.WriteLine("LockBitstream rc=" + lrc + " " + LastErr()); return total; }
             int size = Marshal.ReadInt32(lockBuf, 36);
-            IntPtr data = Marshal.ReadIntPtr(lockBuf, 40);
+            if (frameIdx < 3) Console.WriteLine("  -> locked size=" + size);
+            // NV_ENC_LOCK_BITSTREAM 真实布局：bitstreamSizeInBytes@36、outputTimeStamp@40(8B)、outputDuration@48(8B)、
+            // **bitstreamBufferPtr@56**（之前写成 40，取到的是时间戳 → 空指针）
+            IntPtr data = Marshal.ReadIntPtr(lockBuf, 56);
+            if (frameIdx < 3) Console.WriteLine("  -> data=0x" + data.ToString("X") + " size=" + size);
+            if (size > 0 && data == IntPtr.Zero) Console.WriteLine("  !! 码流指针为空（size=" + size + "）");
             if (size > 0 && data != IntPtr.Zero)
             {
                 byte[] buf = new byte[size];
                 Marshal.Copy(data, buf, 0, size);
-                fs.Write(buf, 0, size);
+                fs.Write(buf, 0, size); fs.Flush();
                 total += size;
             }
             fUnlockBs(session, bsBuf);
