@@ -13,6 +13,7 @@
 | `NativeDecodeSpike.java` | 两个东西：①`probeHevc()` 打印本机 **MediaCodec** 的真实 HEVC 能力；②`Decoder` 最小解码内核（hvcC → MediaCodec → Surface，零拷贝上屏） |
 | `WsFrameSource.java` | 最小 **WebSocket 客户端**（RFC6455 握手 + 帧解析），直连服务端现成的 `/ws-h264`；已对齐 `[ts int32BE][key u8][len uint32BE][data]` 与 `h264-init` JSON |
 | `jvm-test/WsTest.java` + `run-test.ps1` | **纯 JVM 协议自测**（不需要设备）：连真实服务端，验证握手/init/hvcC/帧头/关键帧 |
+| `standalone/` | **可安装的验证 APK**（独立 App，debug 签名，20.4 KB）：启动即跑探针；填 `ws://` 地址点"开始"就能把 HEVC 解到 SurfaceView 看帧率 |
 
 **已经验证到的程度**：
 1. 全部类 `javac` 对 `android-34/android.jar` **编译通过**（Java 8）；
@@ -23,7 +24,24 @@
    PASS（收到视频帧）
    ```
    即：握手、init JSON、hvcC base64 解码、帧头解析、关键帧标记**全部与产品服务端对齐**。
+3. **可安装的验证 APK 已构建**：`standalone/dist/lightscreen-native-spike.apk`（20,883 B，debug 签名，
+   `aapt2 dump badging` 校验：`com.lightscreen.spike` / minSdk 24 / targetSdk 34 / 启动 Activity 正确；
+   包里含 `AndroidManifest.xml` + `classes.dex`）。该目录被 `.gitignore` 的 `dist/` 规则排除 —— **APK 只在本机**。
 **还没验证**：MediaCodec 实际上屏（需要 adb 设备）—— 见下面"真机验证步骤"。
+
+## 最快的一条验证路（不用等发布版 APK）
+
+```powershell
+$adb = 'D:\android-toolchain\sdk\platform-tools\adb.exe'
+& $adb install -r 'D:\download\办共\phone-access-product\android\native-spike\standalone\dist\lightscreen-native-spike.apk'
+& $adb shell am start -n com.lightscreen.spike/.SpikeActivity
+```
+启动后界面左上角会自动打出 **`[MediaCodec HEVC 能力]`** —— 重点看 `2560x1600=1` 还是 `0`：
+- `1` → 原生路可行（UU 同级 2560 有戏）；
+- `0` → 这块 SoC 真不支持，维持 1920×1200@90。
+
+然后在 App 里填 `ws://<电脑IP>:8660/ws-h264?k=<密钥>&s=spike` 点「开始」，就能看到
+`[init] hvc1…`、每 3 秒的 `frames/fps` 和 SurfaceView 上的画面（这一步验证 MediaCodec 上屏）。
 
 ## 为什么单独放这里、不塞进主 App
 
