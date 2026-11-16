@@ -228,6 +228,7 @@ Start-Process chrome -ArgumentList @('--kiosk','--new-window','--no-first-run',
 | **PowerShell 重定向损坏二进制** | 截图/录屏文件打不开 | 用 `adb pull`，或 `cmd /c "... > file"` |
 | **线程/进程匹配误伤** | `--proc=GameViewer` 匹配到 msedgewebview2 | 逐进程打印核对名称与路径 |
 | **手机端 top 只取主进程** | 低估竞品 CPU（它有多进程） | 累加 `pkg` 和 `pkg:*` 全部进程 |
+| **手机系统锁 60Hz**（2026-11-16 新增） | 没进性能模式时，非游戏应用被系统锁 60Hz → 竞品呈现只有 60fps、手机 CPU 也偏低，看上去「它更差/更省」，其实是模式不同 | **两边都先开「游戏助手 → GT 性能模式」再用 `dumpsys display` 的 `mActiveModeId` 确认是 120Hz（modeId 6）才开始测**；否则帧率与手机负担的对比全部作废 |
 
 ---
 
