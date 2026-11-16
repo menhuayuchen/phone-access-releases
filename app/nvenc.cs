@@ -204,6 +204,7 @@ class NvEncSpike
         long frames = 0, bytes = 0, keyBytes = 0;
         long lastEncAt = 0;
         int _statTick = 0;
+        bool statsOn = (Environment.GetEnvironmentVariable("NVENC_STATS") == "1");
         int gop = Math.Max(1, fps / 2);
         var sw = Stopwatch.StartNew();
         var proc = Process.GetCurrentProcess();
@@ -240,7 +241,7 @@ class NvEncSpike
                         frames++;
                     }
                 }
-                if (++_statTick % Math.Max(1, fps) == 0 && nMeas > 0)
+                if (statsOn && ++_statTick % Math.Max(1, fps) == 0 && nMeas > 0)
                 {
                     double tf = (double)System.Diagnostics.Stopwatch.Frequency;
                     Console.Error.WriteLine("STATS 平均 每帧: encode=" + (tEncode * 1000.0 / tf / nMeas).ToString("F2") + "ms wait=" + (tWait * 1000.0 / tf / nMeas).ToString("F2") + "ms lock=" + (tLock * 1000.0 / tf / nMeas).ToString("F2") + "ms  n=" + nMeas);

@@ -1359,7 +1359,8 @@ function h264AttachEncoder(proc) {
   proc.stderr.on('data', (d) => {
     if (!isCurrent()) return;
     const s = String(d).trim();
-    if (s) { h264.lastError = s.split('\n').slice(-1)[0]; }
+    // 2026-11-17：过滤掉调试统计行，别让 STATS 污染 lastError（/h264-status 会显示它）
+    if (s && s.indexOf('STATS') !== 0) { h264.lastError = s.split('\n').slice(-1)[0]; }
   });
   proc.on('exit', (code) => {
     const wasCurrent = isCurrent();
