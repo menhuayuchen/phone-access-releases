@@ -7704,6 +7704,13 @@ bindImg(img);
         })).json();
         if (j && j.ok) {
           try { fpsSel.value = String(j.fps); wSel.value = String(j.width); kSel.value = String(j.kbps); } catch (e) { }
+          // 2026-11-17（平板实测）：第二路是 H.264，超出设备硬解上限会被服务端压回来
+          //（以前不压 → 点 2560 就解不动 → 重连循环）。这里明确告诉用户为什么没变。
+          try {
+            if (j.capped === true) {
+              setMsg('这台设备最高只能 ' + j.width + ' 宽 ' + j.fps + 'fps（硬件解码上限），已自动压回', '#ffb454');
+            }
+          } catch (e) { }
           try {
             localStorage.setItem('hqKbps', String(j.kbps));
             if (fpsChanged) localStorage.setItem('hqFps', String(j.fps));
@@ -11398,7 +11405,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.23';
+export const PAGE_VER = '2026-11-16.24';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

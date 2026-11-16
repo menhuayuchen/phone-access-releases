@@ -7509,8 +7509,30 @@ async function handler(req, res) {
       }
       // C 方案：带 stream:2 的请求只改第二路，绝不动主路（否则又把第一台设备打断）
       if (Number(m.stream) === 2) {
-        const p = s2ApplyProfile(Number(m.width), Number(m.fps), Number(m.kbps));
-        qreply({ ok: true, stream: 2, changed: true, width: p.w, height: p.h, fps: p.fps, kbps: p.kbps });
+        // 2026-11-17（平板实测："一点 2560 就反复重连"）：
+        // 第二路永远是 **H.264**，而这条请求原来**照单全收**（手动改档不经过设备上限）——
+        // 用户点 2560 → 第二路被设成 2560 的 H.264 → 平板解不动（H.264 上限 1920x1200）
+        // → 解码报错 → 页面重连 → 又 2560 → 无限循环。
+        // 这里按"这台设备的能力上限"（devProfCeiling，来自探测 + 阶梯记忆）压一次，**手动也压**：
+        // 硬件吃不下就是吃不下，宁可显示 1920 也不能让它进重连循环。
+        let _w2 = Number(m.width), _f2 = Number(m.fps), _k2 = Number(m.kbps);
+        let _capped = false;
+        try {
+          const lim = devProfCeiling(_dpcid);
+          if (lim) {
+            if (Number.isFinite(_w2) && _w2 > lim.w) { _w2 = lim.w; _capped = true; }
+            if (Number.isFinite(_f2) && _f2 > lim.fps) { _f2 = lim.fps; _capped = true; }
+            if (Number.isFinite(_k2) && _k2 > lim.kbps) { _k2 = lim.kbps; _capped = true; }
+          } else if (Number.isFinite(_w2) && _w2 > 1920) {
+            // 没有能力记录时保守一点：第二路不给超过 1920（绝大多数 Android H.264 硬解上限）
+            _w2 = 1920; _capped = true;
+          }
+        } catch { }
+        const p = s2ApplyProfile(_w2, _f2, _k2);
+        if (_capped) {
+          try { console.log('[第二路] 请求超出设备上限，已压到 ' + p.w + 'x' + p.h + '@' + p.fps + '（client=' + String(_dpcid || '-').slice(0, 24) + '）'); } catch { }
+        }
+        qreply({ ok: true, stream: 2, changed: true, width: p.w, height: p.h, fps: p.fps, kbps: p.kbps, capped: _capped });
         return;
       }
       const f = Number(m.fps), k = Number(m.kbps), w = Number(m.width), mon = Number(m.mon);
