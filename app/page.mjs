@@ -416,6 +416,10 @@ body.ha-right #paHandle {
   bottom: calc(10px + var(--sa-b) + 62px);
   padding: 9px 12px 13px; border-radius: 24px;
   background: rgba(14,16,21,.97); border: 1px solid rgba(255,255,255,.09);
+  /* 2026-11-16 修：横屏/短视口下抽屉内容会超出屏幕（顶排按钮被挤出），
+     这里给最大高度 + 滚动，并在短视口用紧凑排版，保证所有按钮都在屏内。 */
+  max-height: calc(100dvh - 10px - var(--sa-b) - 62px - 12px);
+  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   
   box-shadow: 0 -10px 48px rgba(0,0,0,.62), inset 0 1px 0 rgba(255,255,255,.06);
 }
@@ -464,6 +468,14 @@ body.ha-right #paHandle {
    那会和 #paSheet.on 的 transform 抢同一个属性，导致展开动画和位置算错。 */
 @media (min-width: 600px) {
   #paSheet { left: 0; right: 0; margin: 0 auto; width: min(520px, calc(100vw - 24px)); }
+/* 2026-11-16：短视口（横屏手机 / 小窗）把抽屉压紧，避免按钮出屏 */
+@media (max-height: 460px) {
+  #paSheet { padding: 7px 10px 10px; }
+  .paGrab { margin-bottom: 7px; }
+  .paGrid button, #paBtns > button { height: 38px; font-size: 12px; }
+  .paSheetFoot { margin-top: 7px; padding-top: 7px; }
+  .paSheetFoot button { height: 34px; }
+}
 }
 
 /* --- 全屏模式已下线，下面这段原来控制 body.fs 的显隐，已删除 --- */
@@ -10786,7 +10798,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.3';
+export const PAGE_VER = '2026-11-16.4';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
