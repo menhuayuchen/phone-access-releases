@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>input-latency — 点击翻转色块（测输入延迟）</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;cursor:none;background:#000}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/*
+  input-latency.html —— 测「手机点击 → 电脑画面响应」的输入延迟。
+  · 全屏画布，只画一种纯色；收到 pointerdown / mousedown / touchstart 就翻转黑白
+  · 电脑侧用 CopyFromScreen 轮询屏幕中心 1 个像素，颜色一变就记录时间
+  · 因为整屏都是同一颜色，翻转时视觉上非常明显，轮询也不会误判
+*/
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+let dark = true;
+const DARK = '#000000', LIGHT = '#ffffff';
+function paint() {
+  ctx.fillStyle = dark ? DARK : LIGHT;
+  ctx.fillRect(0, 0, cv.width, cv.height);
+}
+function resize() {
+  cv.width = Math.round(window.innerWidth * (window.devicePixelRatio || 1));
+  cv.height = Math.round(window.innerHeight * (window.devicePixelRatio || 1));
+  paint();
+}
+function flip(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  dark = !dark;
+  paint();
+  // 再画一次，确保合成器立刻提交
+  requestAnimationFrame(paint);
+}
+resize();
+window.addEventListener('resize', resize);
+window.addEventListener('pointerdown', flip, { passive: false });
+window.addEventListener('mousedown', flip);
+window.addEventListener('touchstart', flip, { passive: false });
+paint();
+</script>
+</body>
+</html>
