@@ -776,7 +776,7 @@ function updateZoomCtl() {
   if (!el) {
     el = document.createElement('div');
     el.id = 'zoomCtl';
-    el.style.cssText = 'position:fixed;right:6px;bottom:210px;z-index:9997;display:none;flex-direction:column;gap:3px;background:rgba(20,22,26,.22);border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:3px;opacity:.5;transition:opacity .15s';
+    el.style.cssText = 'position:fixed;right:6px;bottom:clamp(96px,210px,calc(100dvh - 150px));z-index:9997;display:none;flex-direction:column;gap:3px;background:rgba(20,22,26,.22);border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:3px;opacity:.5;transition:opacity .15s';
     el.addEventListener('pointerdown', function () { el.style.opacity = '.95'; });
     el.addEventListener('pointerleave', function () { el.style.opacity = '.5'; });
     // × ：关掉浮条并自动切回「系统缩放」
@@ -11090,7 +11090,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.6';
+export const PAGE_VER = '2026-11-16.7';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
