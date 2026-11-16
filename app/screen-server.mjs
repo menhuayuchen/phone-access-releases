@@ -7535,7 +7535,26 @@ async function handler(req, res) {
         qreply({ ok: true, stream: 2, changed: true, width: p.w, height: p.h, fps: p.fps, kbps: p.kbps, capped: _capped });
         return;
       }
-      const f = Number(m.fps), k = Number(m.kbps), w = Number(m.width), mon = Number(m.mon);
+      // 2026-11-17（真机结论）：**主路的手动改档也要受设备能力约束**。
+      // 平板点 2560 时：主路手调不受限 → 编码器切 2560 → 平板 HEVC 解不动（worker: dec: Decoding error）
+      // → 60 秒内两次回落 → 重连循环。硬件吃不下就是吃不下，宁可压回去并告诉用户。
+      // 例外：带 forceW（?forcew= 实验开关）时放行。
+      let f = Number(m.fps), k = Number(m.kbps), w = Number(m.width);
+      const mon = Number(m.mon);
+      let _capPrimary = false;
+      try {
+        if (Number(m.forceW) < 640) {
+          const lim = devProfCeiling(_dpcid);
+          if (lim) {
+            if (Number.isFinite(w) && w > lim.w) { w = lim.w; _capPrimary = true; }
+            if (Number.isFinite(f) && f > lim.fps) { f = lim.fps; _capPrimary = true; }
+            if (Number.isFinite(k) && k > lim.kbps) { k = lim.kbps; _capPrimary = true; }
+            if (_capPrimary) {
+              try { console.log('[device-cap] 主路请求超出设备上限，已压到 ' + lim.w + 'x' + lim.h + '@' + lim.fps + '（client=' + String(_dpcid || '-').slice(0, 24) + '）'); } catch { }
+            }
+          }
+        }
+      } catch { }
       // 显示器切换：ddagrab output_idx 要跟着换（裁剪矩形由页面换算成"相对该显示器"的坐标）
       if (Number.isFinite(mon) && mon >= 0 && mon <= 7 && Math.round(mon) !== H264_MON) {
         H264_MON = Math.round(mon);
@@ -7685,7 +7704,7 @@ async function handler(req, res) {
         }
       } catch { }
       try { if (m.auto !== true) saveH264QualityState(); } catch { }
-      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps), width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps), capped: _capPrimary, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
         // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
         prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
         device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, since: DEVICE.at, notes: DEVICE.notes } });
