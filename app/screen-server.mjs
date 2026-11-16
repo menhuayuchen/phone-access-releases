@@ -7790,6 +7790,19 @@ async function handler(req, res) {
         } catch { }
         return;
       }
+      // 2026-11-17（更可靠的取证）：页面**打开就上报**的能力矩阵，不需要有画面会话。
+      // 之前平板的能力只在周期 [wc264-diag] 里带出来，必须真的连上看画面才看得到；
+      // 现在只要页面被打开过，这里就有一行 [devcap]，排障不用再等设备配合。
+      if (m && m.devCapOnly === 1 && m.devCap && typeof m.devCap === 'object') {
+        try {
+          const d = m.devCap || {};
+          const fmt = (x) => x ? (x.w + 'x' + x.h + '@' + x.f) : '-';
+          console.log('[devcap] maxAvc=' + fmt(d.maxAvc) + ' maxHevc=' + fmt(d.maxHevc) + ' 有效=' + fmt(d.max)
+            + ' hz=' + n(d.hz) + ' mem=' + n(d.mem) + ' n=' + n(d.n) + (d.why ? (' why=' + String(d.why)) : '')
+            + ' ua=' + String(m.ua || '').slice(0, 80));
+        } catch { }
+        return;
+      }
       // 2026-11-13：HEVC 回落上报（hevcToH264 发的是一条小报文 {hevcFallback, hevcCap}）。
       // ⚠ 判定必须收紧：**周期性 diag 的 body 里也有 hevcFallback 字段（值为空串）**，
       // 一开始只判 `!== undefined` 把周期 diag 全劫持成 fallback 行（还打出 wc0/hw0 的假能力），

@@ -3000,6 +3000,15 @@ try {
           + ' maxHevc=' + (__devCap.maxHevc ? (__devCap.maxHevc.w + 'x' + __devCap.maxHevc.h + '@' + __devCap.maxHevc.f) : '-')
           + ' n=' + (__devCap.n | 0) + ' ' + (why || '') + ' 用时 ' + (Date.now() - t0) + 'ms');
       } catch (e) { }
+      // 2026-11-17（更可靠的取证）：探测结果**立刻单独上报一次**，不依赖"有没有画面会话"。
+      // 之前平板的能力只在 [wc264-diag] 里带出来，必须真的连上看画面才看得到；
+      // 现在只要页面被打开过，服务端就会有一行 [devcap]，排障不用再等设备配合。
+      try {
+        fetch('/wc264-diag?k=' + encodeURIComponent(KEY), {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ devCapOnly: 1, devCap: __devCapDev(), ua: navigator.userAgent }), cache: 'no-store'
+        }).catch(function () { });
+      } catch (e) { }
     };
     // ① 先量屏幕实际刷新率：WebView 里拿不到 screen.refreshRate，只能数 500ms 的 rAF。
     var hzN = 0, hzT = performance.now();
@@ -11313,7 +11322,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.17';
+export const PAGE_VER = '2026-11-16.18';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
