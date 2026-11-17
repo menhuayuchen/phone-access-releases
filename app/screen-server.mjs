@@ -2862,6 +2862,23 @@ function s2StopEncoder() {
 
 function s2StartEncoder() {
   if (!S2.profile) return;
+  // 2026-11-17（老代码冲突）：原生编码器已经占了 DXGI 桌面复制（单消费者），
+  // 这里再起一只 ddagrab 的 ffmpeg 会两边都抓不到画面（静默黑屏）。
+  // 原生模式下第二路由**编码器内部**的第二条流提供（h264NativeDualProfile），不需要 S2 进程。
+  try {
+    // 2026-11-17（老代码冲突）：DXGI 桌面复制是**单消费者** —— 主路已经在整屏抓屏时，
+    // 这里再起一只 ddagrab 的 ffmpeg 会两家都抓不到（静默黑屏）。第二路正确做法是
+    // 主编码器 fan-out（h264DualOn）或原生两路（编码器内第二会话），不是再开一个进程。
+    const __mainCapturing = (H264_WIN === 0) && (h264.proc || h264.killPending);
+    if (h264NativeWanted() || __mainCapturing) {
+      if (!S2.__nativeSkipLogged) {
+        S2.__nativeSkipLogged = 1;
+        console.log('rtc264: [第二路] 主路正在整屏抓屏（' + (h264NativeWanted() ? '原生编码器' : 'ffmpeg') +
+          '）→ 跳过 S2 独立编码器（第二路应由 fan-out 或原生两路提供）');
+      }
+      return;
+    }
+  } catch { }
 
   // 2026-11-11（B2）：首选「一次采集两路编码」——主 ffmpeg 顺带出第二路，不再自己抓屏。
   // 走到这里说明第二台设备要独立档位；让主编码器加上第二路输出即可。
