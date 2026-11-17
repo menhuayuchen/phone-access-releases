@@ -4413,7 +4413,7 @@ function updateWsHud() {
     const fps = Number(h264.fps) || 0;
     // 2026-11-17：标签跟着**实际 codec** 走（以前写死 H.264，WS+HEVC 时误导排障）
     const _codecTag = (String(h264.codec || '').toLowerCase() === 'hevc') ? 'HEVC' : 'H.264';
-    hud.textContent = _codecTag + (window.__paNativeEncoder ? ' 零拷贝 · ' : ' 直连 · ') + (w && h ? (w + 'x' + h) : '连接中') + ' · '
+    hud.textContent = _codecTag + (window.__paNativeEncoder ? ' 零拷贝 · ' : ' 直连 · ') + ((h264.stream === 2) ? '流2 · ' : '') + (w && h ? (w + 'x' + h) : '连接中') + ' · '
       + (fps > 0.05 ? fps.toFixed(1) + ' fps' : '…') + (mbps > 0 ? ' · ' + mbps.toFixed(1) + ' Mbps' : '');
   } catch (e) { }
 }
@@ -4428,6 +4428,28 @@ async function startH264() {
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
   // 那所有客户端都要走 WS —— 因为原生编码器一条流服务所有人，不能和 ffmpeg/RTC 并存。
   try { if (st && st.nativeEncoder === true) window.__paNativeEncoder = true; } catch (e) { }
+  // 2026-11-17（两路）：服务端原生编码器一进程编两路（主路 + 更小更轻的第二路）。
+  // 这里问一次"我该走哪一路"：吃得下主路 → 1；吃不下 → 2。连不上就算了（默认主路）。
+  try {
+    if (st && st.dual) {
+      h264.pickDual = true;
+      const _dc = (typeof __devCapPick === 'function') ? __devCapPick(120, 20000, 0) : null;
+      const _pk = await (await fetch('/h264-stream-pick', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          client: (typeof paClientId === 'function' ? paClientId() : ''), width: _dc ? _dc.w : 0, fps: _dc ? _dc.fps : 0, kbps: 0,
+          codec: (String(h264.codec || '').toLowerCase() === 'hevc') ? 'hevc' : 'h264',
+          pv: PA_PAGE_VER,
+          devCap: _dc ? { max: { w: _dc.w, h: _dc.h, f: _dc.fps }, hz: (window.screen && screen.height) ? 0 : 0, n: 1 } : null
+        })
+      }, { cache: 'no-store' })).json().catch(function () { return null; });
+      h264.stream = (_pk && Number(_pk.stream) === 2) ? 2 : 1;
+      try { window.__paStream = h264.stream; } catch (e) { }
+      if (h264.stream === 2 && _pk && _pk.profile) {
+        try { setNote('这台设备走第二路：' + _pk.profile.w + '×' + _pk.profile.h + '@' + _pk.profile.fps + '（更省解码）', 5000); } catch (e) { }
+      }
+    }
+  } catch (e) { }
   // 2026-11-12 HEVC P1：能力门禁 + 配置/URL 共同决定这次走哪个 codec。
   // 探不到硬件 HEVC（老安卓/无硬解）就直接用 H.264，不黑屏、不重试。
   try { h264.codec = await resolveSessionCodec(st); } catch (e) { h264.codec = 'h264'; }
@@ -4607,7 +4629,9 @@ async function startH264() {
   // 平板上的 HEVC 到底解成什么样就完全看不见。每 30 秒上报一条精简诊断（服务端照样打
   // [wc264-diag] 行，多 ws=1 标记），用它确认"平板走的是 WS+HEVC、解码多少 fps、多少 Mbps"。
   try { if (!window.__wsDiagTimer) window.__wsDiagTimer = setInterval(ws264Diag, 30000); } catch (e) { }
-  const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID);
+  // 2026-11-17（两路）：带上自己那一路，服务端据此发对应的 init、只喂对应的帧
+  const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID
+    + '&stream=' + (h264.stream === 2 ? 2 : 1));
   h264.ws = sock;
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
@@ -11592,7 +11616,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.33';
+export const PAGE_VER = '2026-11-16.34';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

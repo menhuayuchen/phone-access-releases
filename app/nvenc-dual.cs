@@ -1,0 +1,1090 @@
+// nvenc.cs —— 原生编码器（DXGI 抓帧 → GPU 缩放 NV12 → NVENC 直接编码 → 服务端 WS 协议）
+//
+// 2026-11-17（阶段 3 / 两路）：重构为**一次采集、两路编码**。
+//   - 为什么必须在一个进程里：DXGI Desktop Duplication 是**单消费者**，第二个进程再抓同一块桌面会
+//     直接 E_ACCESSDENIED / ACCESS_LOST（之前的 nvenc.exe 与 ffmpeg ddagrab 也互相冲突）。
+//   - 所以：一次 AcquireNextFrame → 两个 VideoProcessor（各自分辨率）→ 两个 NVENC 会话 → 同一 stdout。
+//   - 单路模式行为与旧版**完全一致**（同样的 init 行、同样的帧格式），便于随时回退。
+//
+// 编译（x64 + /unsafe，引用 SharpDX 四件套）：
+//   csc /nologo /target:exe /platform:x64 /unsafe /optimize+ /out:nvenc.exe ^
+//       /r:SharpDX.dll /r:SharpDX.DXGI.dll /r:SharpDX.Direct3D11.dll /r:SharpDX.Mathematics.dll nvenc.cs
+//
+// 用法：
+//   单路：nvenc.exe ws <W> <H> <seconds> <fps> <kbps> <hevc|h264> <vbr|cbr> ws
+//   两路：nvenc.exe ws <W1> <H1> <seconds> <fps1> <kbps1> <hevc|h264> <vbr|cbr> ws dual <W2> <H2> <fps2> <kbps2>
+//
+// stdout 协议（服务端 screen-server.mjs 解析）：
+//   单路：首行 init JSON，之后 [ts u32BE][key u8][len u32BE][data]
+//   两路：首行 init JSON（带 "dual":true 与 streams[]），之后 [stream u8][ts u32BE][key u8][len u32BE][data]
+//
+// stdin 控制（换档不重启）：
+//   {"kbps":N,"fps":M}             → 流 1
+//   {"kbps":N,"fps":M,"s2":true}   → 流 2
+//   {"key":1}                      → 所有流立刻出 IDR   {"key":2} → 只流 2
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+
+class NvEncSpike
+{
+    // ---------- 常量（来自 ffnvcodec/nvEncodeAPI.h，NVENCAPI 13.0） ----------
+    const uint NVENCAPI_VERSION = 11;                       // 本机 nvEncodeAPI64.dll 是 API 11.0（文件描述里写着），不是头文件的 13
+    static uint SV(uint ver) { return NVENCAPI_VERSION | (ver << 16) | (0x7u << 28); }
+
+    const int NV_ENC_SUCCESS = 0;
+    const int NV_ENC_ERR_NEED_MORE_INPUT = 8;
+
+    const int NV_ENC_DEVICE_TYPE_DIRECTX = 0;
+    const int NV_ENC_BUFFER_FORMAT_NV12 = 1;
+    const int NV_ENC_PARAMS_RC_VBR = 1;
+    const int NV_ENC_PARAMS_RC_CBR = 2;
+    const int NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY = 3;
+    const uint NV_ENC_PIC_FLAG_FORCEIDR = 0x2;
+    const uint NV_ENC_PIC_FLAG_OUTPUT_SPSPPS = 0x10;
+
+    static Guid GUID_CODEC_HEVC = new Guid("790cdc88-4522-4d7b-9425-bda9975f7603");
+    static Guid GUID_PROFILE_HEVC_MAIN = new Guid("b514c39a-b55b-40fa-878f-f1253b4dfdec");
+    static Guid GUID_PRESET_P1 = new Guid("fc0a8d3e-45f8-4cf8-80c7-298871590ebf");
+
+    // ---------- 版本号（结构体 version 字段） ----------
+    static uint VER_OPEN_EX = SV(1);
+    static uint VER_PRESET_CFG = SV(5) | (1u << 31);
+    static uint VER_CONFIG = SV(9) | (1u << 31);
+    static uint VER_RC = SV(1);
+    static uint VER_INIT = SV(7) | (1u << 31);
+    static uint VER_CREATE_BS = SV(1);
+    static uint VER_LOCK_BS = SV(2) | (1u << 31);
+    static uint VER_PIC = SV(7) | (1u << 31);
+
+    // ---------- 结构体（只定义要用到的前缀；缓冲区一律多分配，避免越界写） ----------
+    [StructLayout(LayoutKind.Sequential)]
+    struct NV_ENC_QP { public uint qpInterP, qpInterB, qpIntra; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RcParamsHead
+    {
+        public uint version;
+        public int rateControlMode;
+        public NV_ENC_QP constQP;
+        public uint averageBitRate, maxBitRate, vbvBufferSize, vbvInitialDelay;
+        public uint bitFields;
+        public NV_ENC_QP minQP, maxQP, initialRCQP;
+        public uint temporallayerIdxMask;
+        // 2026-11-17：按头文件补全尾部字段 —— 只为让 Marshal.SizeOf 算出真实大小（128），
+        // 因为 NV_ENC_CONFIG::encodeCodecConfig(union) 的偏移 = rcParams 偏移 + sizeof(rcParams)。
+        public byte tqp0, tqp1, tqp2, tqp3, tqp4, tqp5, tqp6, tqp7;
+        public byte targetQuality, targetQualityLSB;
+        public sbyte yDcQPIndexOffset, uDcQPIndexOffset, vDcQPIndexOffset;
+        public int qpMapMode;
+        public int multiPass;
+        public uint alphaLayerBitrateRatio;
+        public sbyte cbQPIndexOffset, crQPIndexOffset;
+        public ushort reserved2;
+        public int lookaheadLevel;
+        public byte vbr0, vbr1, vbr2, vbr3, vbr4, vbr5, vbr6;
+        public byte reserved3;
+        public uint reserved1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ConfigHead
+    {
+        public uint version;
+        public Guid profileGUID;
+        public uint gopLength;
+        public int frameIntervalP;
+        public uint monoChromeEncoding;
+        public int frameFieldMode;
+        public int mvPrecision;
+        public RcParamsHead rcParams;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct InitHead
+    {
+        public uint version;
+        public Guid encodeGUID;
+        public Guid presetGUID;
+        public uint encodeWidth, encodeHeight, darWidth, darHeight, frameRateNum, frameRateDen;
+        public uint enableEncodeAsync, enablePTD;
+        public uint bitFields;
+        public uint privDataSize, reserved;
+        public IntPtr privData;
+        public IntPtr encodeConfig;
+        public uint maxEncodeWidth, maxEncodeHeight;
+        public uint mh0, mh1, mh2, mh3;      // meHintCountsPerBlock[0]
+        public uint mh4, mh5, mh6, mh7;      // meHintCountsPerBlock[1]
+        public int tuningInfo;
+        public int bufferFormat;
+        public uint numStateBuffers;
+        public int outputStatsLevel;
+    }
+
+    // ---------- P/Invoke ----------
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
+    static extern IntPtr LoadLibrary(string name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
+    static extern IntPtr GetProcAddress(IntPtr h, string name);
+    [DllImport("kernel32.dll")]
+    static extern bool FreeLibrary(IntPtr h);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnOpenEx(IntPtr prm, out IntPtr session);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnInit(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPresetEx(IntPtr session, ref Guid codec, ref Guid preset, int tuning, IntPtr presetCfg);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPreset(IntPtr session, ref Guid codec, ref Guid preset, IntPtr presetCfg);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPresetEx2(IntPtr session, long g1a, long g1b, long g2a, long g2b, int tuning, IntPtr presetCfg);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnCreateBs(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnEncode(IntPtr session, IntPtr pic);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnLockBs(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnUnlockBs(IntPtr session, IntPtr bs);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPresetCount(IntPtr session, ref Guid codec, out uint n);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPresetGuids(IntPtr session, ref Guid codec, byte[] guids, uint cap, out uint n);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnRegisterRes(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnMapRes(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnReconfig(IntPtr session, IntPtr prm);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnUnmapRes(IntPtr session, IntPtr res);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnDestroy(IntPtr session);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr FnLastError(IntPtr session);
+
+    static IntPtr hLib, listPtr;
+    static FnOpenEx fOpenEx; static FnInit fInit; static FnPresetEx fPresetEx; static FnPreset fPreset; static FnPresetCount fPresetCount; static FnPresetGuids fPresetGuids;
+    static FnRegisterRes fRegisterRes; static FnMapRes fMapRes; static FnUnmapRes fUnmapRes; static FnReconfig fReconfig;
+    static FnCreateBs fCreateBs; static FnEncode fEncode; static FnLockBs fLockBs;
+    static FnUnlockBs fUnlockBs; static FnDestroy fDestroy; static FnLastError fLastError;
+
+    // ---------- DXGI + VideoProcessor（共享，一次采集） ----------
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Ansi)] static extern IntPtr CreateEvent(IntPtr sec, bool manual, bool init, string name);
+    [DllImport("kernel32.dll")] static extern bool SetEvent(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool ResetEvent(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    static readonly IntPtr DPI_PER_MONITOR_V2 = new IntPtr(-4);
+
+    static SharpDX.Direct3D11.Device dev;
+    static SharpDX.DXGI.OutputDuplication dup;
+    static SharpDX.Direct3D11.VideoDevice vdev;
+    static SharpDX.Direct3D11.VideoContext vctx;
+    static SharpDX.Direct3D11.VideoProcessorEnumerator venum;
+    static int srcW, srcH;
+
+    static string[] s_args;
+    static string codecName = "hevc";
+    static bool wsMode = false;
+    static bool dualMode = false;
+    static IntPtr picBufShared = IntPtr.Zero, lockBufShared = IntPtr.Zero;
+
+    // =====================================================================
+    //  单条流（一个 VideoProcessor + 一个 NVENC 会话）
+    // =====================================================================
+    class Enc
+    {
+        public int idx;                 // 1 或 2
+        public int outW, outH, fps, kbps;
+        public bool cbr;
+        public SharpDX.Direct3D11.VideoProcessor vproc;
+        public SharpDX.Direct3D11.VideoProcessorEnumerator venum;
+        public SharpDX.Direct3D11.Texture2D nv12Tex;
+        public IntPtr session = IntPtr.Zero, bsBuf = IntPtr.Zero;
+        public IntPtr configBufKeep = IntPtr.Zero, hEncEvent = IntPtr.Zero;
+        public IntPtr mappedResource = IntPtr.Zero;
+        public int mappedFmt = NV_ENC_BUFFER_FORMAT_NV12;
+        public byte[] vps, sps, pps;
+        public bool initSent;
+        public long frames, bytes, keys;
+        public volatile bool forceKeyNext;
+        public int curFps, curKbps;
+        public long lastEncodeAt = 0;
+        public bool paused = false;   // 没人看这一路时暂停编码（会话保留，恢复即用）
+        public bool logVerbose;
+
+        public bool Scale(SharpDX.Direct3D11.Texture2D tex)
+        {
+            var inDesc = new SharpDX.Direct3D11.VideoProcessorInputViewDescription
+            {
+                FourCC = 0,
+                Dimension = SharpDX.Direct3D11.VpivDimension.Texture2D,
+                Texture2D = new SharpDX.Direct3D11.Texture2DVpiv { MipSlice = 0, ArraySlice = 0 }
+            };
+            SharpDX.Direct3D11.VideoProcessorInputView inView;
+            vdev.CreateVideoProcessorInputView(tex, venum, inDesc, out inView);
+            try
+            {
+                var outDesc = new SharpDX.Direct3D11.VideoProcessorOutputViewDescription
+                {
+                    Dimension = SharpDX.Direct3D11.VpovDimension.Texture2D,
+                    Texture2D = new SharpDX.Direct3D11.Texture2DVpov { MipSlice = 0 }
+                };
+                SharpDX.Direct3D11.VideoProcessorOutputView outView;
+                vdev.CreateVideoProcessorOutputView(nv12Tex, venum, outDesc, out outView);
+                try
+                {
+                    var stream = new SharpDX.Direct3D11.VideoProcessorStream
+                    {
+                        Enable = true, OutputIndex = 0, InputFrameOrField = 0,
+                        PastFrames = 0, FutureFrames = 0, PInputSurface = inView
+                    };
+                    vctx.VideoProcessorBlt(vproc, outView, 0, 1, new[] { stream });
+                    return true;
+                }
+                finally { outView.Dispose(); }
+            }
+            finally { inView.Dispose(); }
+        }
+
+        public bool Init()
+        {
+            if (!CreateVp()) return false;
+            if (!OpenSession()) return false;
+            if (!InitEncoder()) return false;
+            hEncEvent = CreateEvent(IntPtr.Zero, false, false, null);
+            if (hEncEvent == IntPtr.Zero) { Console.WriteLine("FAIL: CreateEvent"); return false; }
+            return true;
+        }
+
+        bool CreateVp()
+        {
+            try
+            {
+                var cd = new SharpDX.Direct3D11.VideoProcessorContentDescription
+                {
+                    InputFrameFormat = SharpDX.Direct3D11.VideoFrameFormat.Progressive,
+                    InputWidth = srcW,
+                    InputHeight = srcH,
+                    OutputWidth = outW,
+                    OutputHeight = outH,
+                    Usage = SharpDX.Direct3D11.VideoUsage.PlaybackNormal
+                };
+                vdev.CreateVideoProcessorEnumerator(ref cd, out venum);   // 每流一个（输出尺寸不同）
+                vdev.CreateVideoProcessor(venum, 0, out vproc);
+                nv12Tex = new SharpDX.Direct3D11.Texture2D(dev, new SharpDX.Direct3D11.Texture2DDescription
+                {
+                    Width = outW, Height = outH, MipLevels = 1, ArraySize = 1,
+                    Format = SharpDX.DXGI.Format.NV12,
+                    SampleDescription = new SharpDX.DXGI.SampleDescription(1, 0),
+                    Usage = SharpDX.Direct3D11.ResourceUsage.Default,
+                    BindFlags = SharpDX.Direct3D11.BindFlags.RenderTarget,
+                    CpuAccessFlags = SharpDX.Direct3D11.CpuAccessFlags.None,
+                    OptionFlags = SharpDX.Direct3D11.ResourceOptionFlags.None
+                });
+                Console.WriteLine("[s" + idx + "] videoproc ok " + srcW + "x" + srcH + " -> " + outW + "x" + outH + " NV12");
+                return true;
+            }
+            catch (Exception ex) { Console.WriteLine("[s" + idx + "] videoproc init failed: " + ex.Message); return false; }
+        }
+
+        bool OpenSession()
+        {
+            // 2026-11-17：版本组合要探（struct version 与 apiVersion 不一定是宏算出来的值）。
+            // 布局：version@0、deviceType@4、device@8、apiVersion@24。
+            var p = Marshal.AllocHGlobal(2048);
+            try
+            {
+                int[] apiVers = { 13, 12, 11, 10, 9 };
+                foreach (int av in apiVers)
+                {
+                    foreach (bool hi in new[] { false, true })
+                    {
+                        Zero(p, 2048);
+                        uint sv = (uint)av | (1u << 16) | (0x7u << 28);
+                        if (hi) sv |= (1u << 31);
+                        Marshal.WriteInt32(p, 0, unchecked((int)sv));
+                        Marshal.WriteInt32(p, 4, NV_ENC_DEVICE_TYPE_DIRECTX);
+                        Marshal.WriteIntPtr(p, 8, dev.NativePointer);
+                        Marshal.WriteInt32(p, 24, av);
+                        IntPtr s;
+                        int rc = fOpenEx(p, out s);
+                        if (rc == NV_ENC_SUCCESS)
+                        {
+                            session = s;
+                            Console.WriteLine("[s" + idx + "] nvenc session ok (sv=0x" + sv.ToString("X8") + " api=" + av + ")");
+                            return true;
+                        }
+                        if (logVerbose) Console.WriteLine("  [s" + idx + "] try sv=0x" + sv.ToString("X8") + " api=" + av + " -> rc=" + rc);
+                    }
+                }
+                Console.WriteLine("[s" + idx + "] FAIL: OpenEncodeSessionEx 所有版本组合都失败");
+                return false;
+            }
+            finally { Marshal.FreeHGlobal(p); }
+        }
+
+        bool InitEncoder()
+        {
+            IntPtr presetBuf = Marshal.AllocHGlobal(8192);
+            IntPtr configBuf = Marshal.AllocHGlobal(8192);
+            try
+            {
+                Zero(presetBuf, 8192);
+                Marshal.WriteInt32(presetBuf, 0, unchecked((int)VER_PRESET_CFG));
+                var codecGuid = codecName == "h264" ? new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf") : GUID_CODEC_HEVC;
+
+                // 取 preset 配置（失败就自建配置；日志只让流 1 打）
+                int rc = -1;
+                uint okVer = 0;
+                var presetGuid = GUID_PRESET_P1;
+                if (logVerbose)
+                {
+                    try
+                    {
+                        uint cnt = 0;
+                        int crc = fPresetCount(session, ref codecGuid, out cnt);
+                        Console.WriteLine("preset count rc=" + crc + " n=" + cnt);
+                    }
+                    catch { }
+                }
+                for (int ver = 5; ver >= 1 && rc != 0; ver--)
+                {
+                    foreach (bool hi in new[] { true, false })
+                    {
+                        Zero(presetBuf, 8192);
+                        uint sv = NVENCAPI_VERSION | ((uint)ver << 16) | (0x7u << 28);
+                        if (hi) sv |= (1u << 31);
+                        Marshal.WriteInt32(presetBuf, 0, unchecked((int)sv));
+                        rc = fPreset(session, ref codecGuid, ref presetGuid, presetBuf);
+                        if (rc == NV_ENC_SUCCESS) { okVer = sv; break; }
+                    }
+                }
+
+                IntPtr srcCfg = IntPtr.Add(presetBuf, 8);
+                if (rc == 0)
+                {
+                    Copy(srcCfg, configBuf, 4096);
+                }
+                else
+                {
+                    // 自建最小可用 NV_ENC_CONFIG（HEVC）
+                    Zero(configBuf, 8192);
+                    int _offRc0 = (int)Marshal.OffsetOf(typeof(ConfigHead), "rcParams");
+                    int _offProf0 = (int)Marshal.OffsetOf(typeof(ConfigHead), "profileGUID");
+                    int _offRcVer = (int)Marshal.OffsetOf(typeof(RcParamsHead), "version");
+                    int _rcSize = Marshal.SizeOf(typeof(RcParamsHead));
+                    int _offCodec = _offRc0 + _rcSize;
+                    Marshal.WriteInt32(configBuf, 0, unchecked((int)(NVENCAPI_VERSION | (9u << 16) | (0x7u << 28) | (1u << 31))));
+                    Marshal.Copy(GUID_PROFILE_HEVC_MAIN.ToByteArray(), 0, IntPtr.Add(configBuf, _offProf0), 16);
+                    Marshal.WriteInt32(configBuf, _offRc0 + _offRcVer, unchecked((int)(NVENCAPI_VERSION | (1u << 16) | (0x7u << 28))));
+                    int _hv = _offCodec;
+                    Marshal.WriteInt32(configBuf, _hv + 0, 153);   // level 5.1
+                    Marshal.WriteInt32(configBuf, _hv + 4, 0);     // tier main
+                    Marshal.WriteInt32(configBuf, _hv + 8, 0);
+                    Marshal.WriteInt32(configBuf, _hv + 12, 0);
+                    Marshal.WriteInt32(configBuf, _hv + 16, (1 << 9) | (1 << 7));   // chromaFormatIDC=1 | repeatSPSPPS
+                    if (logVerbose) Console.WriteLine("自建 NV_ENC_CONFIG：rcOffset=" + _offRc0 + " rcSize=" + _rcSize + " codecOffset=" + _offCodec);
+                }
+
+                int offRc = (int)Marshal.OffsetOf(typeof(ConfigHead), "rcParams");
+                int offRcm = (int)Marshal.OffsetOf(typeof(RcParamsHead), "rateControlMode");
+                int offAvg = (int)Marshal.OffsetOf(typeof(RcParamsHead), "averageBitRate");
+                int offMax = (int)Marshal.OffsetOf(typeof(RcParamsHead), "maxBitRate");
+                int offVbv = (int)Marshal.OffsetOf(typeof(RcParamsHead), "vbvBufferSize");
+                int offGop = (int)Marshal.OffsetOf(typeof(ConfigHead), "gopLength");
+                int offFip = (int)Marshal.OffsetOf(typeof(ConfigHead), "frameIntervalP");
+
+                Marshal.WriteInt32(configBuf, offGop, Math.Max(1, fps / 2));
+                Marshal.WriteInt32(configBuf, offFip, 1);
+                Marshal.WriteInt32(configBuf, offRc + offRcm, cbr ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR);
+                Marshal.WriteInt32(configBuf, offRc + offAvg, kbps * 1000);
+                Marshal.WriteInt32(configBuf, offRc + offMax, (int)(kbps * 1000L * 3 / 2));
+                Marshal.WriteInt32(configBuf, offRc + offVbv, (int)(kbps * 1000L * 2));
+
+                IntPtr initBuf = Marshal.AllocHGlobal(4096);
+                try
+                {
+                    Zero(initBuf, 4096);
+                    var ih = new InitHead
+                    {
+                        version = VER_INIT,
+                        encodeGUID = codecGuid,
+                        presetGUID = presetGuid,
+                        encodeWidth = (uint)outW,
+                        encodeHeight = (uint)outH,
+                        darWidth = (uint)srcW,
+                        darHeight = (uint)srcH,
+                        frameRateNum = (uint)fps,
+                        frameRateDen = 1,
+                        enableEncodeAsync = 1,
+                        enablePTD = 1,
+                        encodeConfig = configBuf,
+                        // 2026-11-17：第二路不留 2560x1600 的余量 —— 实测主路 2560 时两路同时
+                        // 预留大余量会导致第二路 MapInputResource rc=8（显存）。
+                        maxEncodeWidth = (uint)(idx == 2 ? outW : Math.Max(outW, 2560)),
+                        maxEncodeHeight = (uint)(idx == 2 ? outH : Math.Max(outH, 1600)),
+                        tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                        bufferFormat = NV_ENC_BUFFER_FORMAT_NV12
+                    };
+                    Marshal.StructureToPtr(ih, initBuf, false);
+                    int rc2 = fInit(session, initBuf);
+                    if (rc2 != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] FAIL: InitializeEncoder rc=" + rc2 + " " + LastErr()); return false; }
+                    configBufKeep = configBuf;
+                    curFps = fps; curKbps = kbps;
+                    Console.WriteLine("[s" + idx + "] nvenc init ok " + outW + "x" + outH + "@" + fps + " " + kbps + "kbps " + codecName + (cbr ? " cbr" : " vbr"));
+                }
+                finally { Marshal.FreeHGlobal(initBuf); }
+
+                IntPtr cb = Marshal.AllocHGlobal(1024);
+                try
+                {
+                    Zero(cb, 1024);
+                    Marshal.WriteInt32(cb, 0, unchecked((int)VER_CREATE_BS));
+                    Marshal.WriteInt32(cb, 4, Math.Max(2 * 1024 * 1024, outW * outH * 2));
+                    int rc3 = fCreateBs(session, cb);
+                    if (rc3 != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] FAIL: CreateBitstreamBuffer rc=" + rc3 + " " + LastErr()); return false; }
+                    bsBuf = Marshal.ReadIntPtr(cb, 16);
+                }
+                finally { Marshal.FreeHGlobal(cb); }
+
+                if (!RegisterAndMapTexture()) return false;
+                return true;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(presetBuf);
+                if (configBufKeep == IntPtr.Zero) Marshal.FreeHGlobal(configBuf);
+            }
+        }
+
+        bool RegisterAndMapTexture()
+        {
+            IntPtr reg = Marshal.AllocHGlobal(512);
+            IntPtr map = Marshal.AllocHGlobal(512);
+            try
+            {
+                Zero(reg, 512); Zero(map, 512);
+                uint regVer = (uint)(NVENCAPI_VERSION | (1u << 16) | (0x7u << 28) | (1u << 31));
+                Marshal.WriteInt32(reg, 0, unchecked((int)regVer));
+                Marshal.WriteInt32(reg, 4, 0);
+                Marshal.WriteInt32(reg, 8, outW);
+                Marshal.WriteInt32(reg, 12, outH);
+                Marshal.WriteInt32(reg, 16, 0);
+                Marshal.WriteInt32(reg, 20, 0);
+                Marshal.WriteIntPtr(reg, 24, nv12Tex.NativePointer);
+                Marshal.WriteInt32(reg, 40, NV_ENC_BUFFER_FORMAT_NV12);
+                Marshal.WriteInt32(reg, 44, 0);
+                int rc = fRegisterRes(session, reg);
+                for (int v = 1; v <= 3 && rc != NV_ENC_SUCCESS; v++)
+                {
+                    foreach (bool hi in new[] { true, false })
+                    {
+                        uint sv = (uint)(NVENCAPI_VERSION | ((uint)v << 16) | (0x7u << 28));
+                        if (hi) sv |= (1u << 31);
+                        Marshal.WriteInt32(reg, 0, unchecked((int)sv));
+                        rc = fRegisterRes(session, reg);
+                        if (rc == NV_ENC_SUCCESS) break;
+                    }
+                }
+                if (rc != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] FAIL: RegisterResource rc=" + rc + " " + LastErr()); return false; }
+                IntPtr regPtr = Marshal.ReadIntPtr(reg, 32);
+
+                Marshal.WriteInt32(map, 0, unchecked((int)(NVENCAPI_VERSION | (1u << 16) | (0x7u << 28))));
+                Marshal.WriteInt32(map, 4, 0);
+                Marshal.WriteIntPtr(map, 8, nv12Tex.NativePointer);
+                Marshal.WriteIntPtr(map, 16, regPtr);
+                int rc2 = fMapRes(session, map);
+                // 2026-11-17：实测偶发 rc=8（OUT_OF_MEMORY）—— 上个编码器被杀后显存还没回收。
+                // 重试 4 次、每次 250ms，基本都能过；真不行再报错让服务端重建进程。
+                for (int attempt = 1; rc2 != NV_ENC_SUCCESS && attempt <= 4; attempt++)
+                {
+                    Console.WriteLine("[s" + idx + "] MapInputResource rc=" + rc2 + " → 第 " + attempt + " 次重试");
+                    System.Threading.Thread.Sleep(250);
+                    rc2 = fMapRes(session, map);
+                }
+                if (rc2 != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] FAIL: MapInputResource rc=" + rc2 + " " + LastErr()); return false; }
+                mappedResource = Marshal.ReadIntPtr(map, 24);
+                mappedFmt = Marshal.ReadInt32(map, 32);
+                Console.WriteLine("[s" + idx + "] resource mapped ok fmt=" + mappedFmt);
+                return true;
+            }
+            finally { Marshal.FreeHGlobal(reg); Marshal.FreeHGlobal(map); }
+        }
+
+        public byte[] Encode(bool forceIdr, long ts)
+        {
+            if (picBufShared == IntPtr.Zero) { picBufShared = Marshal.AllocHGlobal(4096); Zero(picBufShared, 4096); }
+            if (lockBufShared == IntPtr.Zero) { lockBufShared = Marshal.AllocHGlobal(1024); Zero(lockBufShared, 1024); }
+            IntPtr picBuf = picBufShared, lockBuf = lockBufShared;
+
+            Zero(picBuf, 256);
+            Marshal.WriteInt32(picBuf, 0, unchecked((int)VER_PIC));
+            Marshal.WriteInt32(picBuf, 4, outW);
+            Marshal.WriteInt32(picBuf, 8, outH);
+            Marshal.WriteInt32(picBuf, 12, 0);
+            Marshal.WriteInt32(picBuf, 16, unchecked((int)(forceIdr ? NV_ENC_PIC_FLAG_FORCEIDR : 0)));
+            Marshal.WriteInt32(picBuf, 20, unchecked((int)(frames & 0x7FFFFFFF)));
+            Marshal.WriteInt64(picBuf, 24, ts);
+            Marshal.WriteInt64(picBuf, 32, 0);
+            Marshal.WriteIntPtr(picBuf, 40, mappedResource);
+            Marshal.WriteIntPtr(picBuf, 48, bsBuf);
+            Marshal.WriteIntPtr(picBuf, 56, hEncEvent);
+            Marshal.WriteInt32(picBuf, 64, mappedFmt);
+            Marshal.WriteInt32(picBuf, 68, 1);
+            Marshal.WriteInt32(picBuf, 72, 0xFF);
+
+            int rc = fEncode(session, picBuf);
+            if (rc != NV_ENC_SUCCESS && rc != NV_ENC_ERR_NEED_MORE_INPUT)
+            {
+                string le = LastErr();
+                Console.WriteLine("[s" + idx + "] EncodePicture rc=" + rc + (le == "" ? "" : (" err=" + le)));
+                return null;
+            }
+
+            uint wr = WaitForSingleObject(hEncEvent, 2000);
+            if (wr != 0 && wr != 0x80) Console.WriteLine("[s" + idx + "] 等事件超时 wr=" + wr);
+
+            for (int guard = 0; guard < 8; guard++)
+            {
+                Zero(lockBuf, 256);
+                Marshal.WriteInt32(lockBuf, 0, unchecked((int)VER_LOCK_BS));
+                Marshal.WriteIntPtr(lockBuf, 8, bsBuf);
+                int lrc = fLockBs(session, lockBuf);
+                if (lrc == NV_ENC_ERR_NEED_MORE_INPUT) return null;
+                if (lrc != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] LockBitstream rc=" + lrc + " " + LastErr()); return null; }
+                int size = Marshal.ReadInt32(lockBuf, 36);
+                IntPtr data = Marshal.ReadIntPtr(lockBuf, 56);   // 关键偏移（40 是时间戳）
+                byte[] buf = null;
+                if (size > 0 && data != IntPtr.Zero)
+                {
+                    buf = new byte[size];
+                    Marshal.Copy(data, buf, 0, size);
+                }
+                fUnlockBs(session, bsBuf);
+                if (buf != null) return buf;
+            }
+            return null;
+        }
+
+        public void Reconfigure(int kbpsNew, int fpsNew)
+        {
+            if (configBufKeep == IntPtr.Zero || hEncEvent == IntPtr.Zero) { Console.Error.WriteLine("[s" + idx + "] reconfigure: 未初始化"); return; }
+            try
+            {
+                int offRc = (int)Marshal.OffsetOf(typeof(ConfigHead), "rcParams");
+                int offAvg = (int)Marshal.OffsetOf(typeof(RcParamsHead), "averageBitRate");
+                int offMax = (int)Marshal.OffsetOf(typeof(RcParamsHead), "maxBitRate");
+                int offVbv = (int)Marshal.OffsetOf(typeof(RcParamsHead), "vbvBufferSize");
+                Marshal.WriteInt32(configBufKeep, offRc + offAvg, kbpsNew * 1000);
+                Marshal.WriteInt32(configBufKeep, offRc + offMax, (int)(kbpsNew * 1000L * 3 / 2));
+                Marshal.WriteInt32(configBufKeep, offRc + offVbv, (int)(kbpsNew * 1000L * 2));
+
+                IntPtr rc = Marshal.AllocHGlobal(2048);
+                try
+                {
+                    Zero(rc, 2048);
+                    uint ver = (uint)(NVENCAPI_VERSION | (2u << 16) | (0x7u << 28) | (1u << 31));
+                    Marshal.WriteInt32(rc, 0, unchecked((int)ver));
+                    var ih = new InitHead
+                    {
+                        version = VER_INIT,
+                        encodeGUID = codecName == "h264" ? new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf") : GUID_CODEC_HEVC,
+                        presetGUID = GUID_PRESET_P1,
+                        encodeWidth = (uint)outW,
+                        encodeHeight = (uint)outH,
+                        darWidth = (uint)srcW,
+                        darHeight = (uint)srcH,
+                        frameRateNum = (uint)fpsNew,
+                        frameRateDen = 1,
+                        enableEncodeAsync = 1,
+                        enablePTD = 1,
+                        encodeConfig = configBufKeep,
+                        maxEncodeWidth = (uint)Math.Max(outW, 2560),
+                        maxEncodeHeight = (uint)Math.Max(outH, 1600),
+                        tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                        bufferFormat = NV_ENC_BUFFER_FORMAT_NV12
+                    };
+                    Marshal.StructureToPtr(ih, IntPtr.Add(rc, 8), false);
+                    Marshal.WriteInt32(rc, 8 + 1800, 0x3);      // resetEncoder | forceIDR
+                    int ret = fReconfig(session, rc);
+                    if (ret == NV_ENC_SUCCESS)
+                    {
+                        curFps = fpsNew; curKbps = kbpsNew;
+                        Console.Error.WriteLine("[s" + idx + "] reconfigure ok kbps=" + kbpsNew + " fps=" + fpsNew + "（未重启）");
+                    }
+                    else Console.Error.WriteLine("[s" + idx + "] reconfigure rc=" + ret + " " + LastErr());
+                }
+                finally { Marshal.FreeHGlobal(rc); }
+            }
+            catch (Exception e) { Console.Error.WriteLine("[s" + idx + "] reconfigure 异常: " + e.Message); }
+        }
+
+        string LastErr()
+        {
+            try
+            {
+                if (fLastError == null || session == IntPtr.Zero) return "";
+                IntPtr p = fLastError(session);
+                return p == IntPtr.Zero ? "" : Marshal.PtrToStringAnsi(p);
+            }
+            catch { return ""; }
+        }
+    }
+
+    // =====================================================================
+    //  Annex-B → AVCC
+    // =====================================================================
+    static void WriteArray(MemoryStream ms, int nalType, byte[] nal)
+    {
+        ms.WriteByte((byte)(0x80 | nalType));
+        ms.WriteByte(0x00); ms.WriteByte(0x01);
+        ms.WriteByte((byte)(nal.Length >> 8)); ms.WriteByte((byte)(nal.Length & 0xFF));
+        ms.Write(nal, 0, nal.Length);
+    }
+
+    static byte[] AnnexBToAvcc(byte[] data, Enc e, out bool isKey)
+    {
+        isKey = false;
+        var list = new List<byte[]>();
+        int i = 0;
+        while (i < data.Length - 3)
+        {
+            int start = -1, hdr = 0;
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) { start = i; hdr = 3; }
+            else if (i + 3 < data.Length && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) { start = i; hdr = 4; }
+            if (start < 0) { i++; continue; }
+            int nalStart = start + hdr;
+            if (nalStart >= data.Length) break;
+            int type = (data[nalStart] >> 1) & 0x3F;
+            int next = data.Length;
+            for (int j = nalStart + 1; j < data.Length - 2; j++)
+            {
+                if (data[j] == 0 && data[j + 1] == 0 && (data[j + 2] == 1 || (data[j + 2] == 0 && j + 3 < data.Length && data[j + 3] == 1))) { next = j; break; }
+            }
+            int len = next - nalStart;
+            if (len > 0)
+            {
+                byte[] nal = new byte[len];
+                Array.Copy(data, nalStart, nal, 0, len);
+                if (type == 32) e.vps = nal;
+                else if (type == 33) e.sps = nal;
+                else if (type == 34) e.pps = nal;
+                else
+                {
+                    if (type == 19 || type == 20) isKey = true;
+                    list.Add(nal);
+                }
+            }
+            i = next;
+        }
+        int total = 0;
+        foreach (var n in list) total += 4 + n.Length;
+        byte[] avcc = new byte[total];
+        int o = 0;
+        foreach (var n in list)
+        {
+            avcc[o] = (byte)(n.Length >> 24); avcc[o + 1] = (byte)(n.Length >> 16);
+            avcc[o + 2] = (byte)(n.Length >> 8); avcc[o + 3] = (byte)n.Length;
+            o += 4;
+            Array.Copy(n, 0, avcc, o, n.Length);
+            o += n.Length;
+        }
+        return avcc;
+    }
+
+    static byte[] BuildHvcC(Enc e)
+    {
+        // HEVCDecoderConfigurationRecord：从 SPS 里取 profile/tier/level，再附 VPS/SPS/PPS 三个数组
+        byte[] s = e.sps;   // 含 2 字节 NAL 头
+        int p = 2;
+        byte profByte = s[p + 1];
+        int profileSpace = (profByte >> 6) & 3;
+        int tierFlag = (profByte >> 5) & 1;
+        int profileIdc = profByte & 0x1F;
+        byte[] compat = new byte[4]; Array.Copy(s, p + 2, compat, 0, 4);
+        byte[] constraint = new byte[6]; Array.Copy(s, p + 6, constraint, 0, 6);
+        byte levelIdc = s[p + 12];
+
+        var ms = new MemoryStream();
+        ms.WriteByte(1);
+        ms.WriteByte((byte)((profileSpace << 6) | (tierFlag << 5) | profileIdc));
+        ms.Write(compat, 0, 4);
+        ms.Write(constraint, 0, 6);
+        ms.WriteByte(levelIdc);
+        ms.WriteByte(0xF0); ms.WriteByte(0x00);        // min_spatial_segmentation_idc = 0
+        ms.WriteByte(0xFC);                             // parallelismType = 0
+        ms.WriteByte(0xFD);                             // chromaFormat = 1 (420)
+        ms.WriteByte(0xF8);                             // bitDepthLuma = 8
+        ms.WriteByte(0xF8);                             // bitDepthChroma = 8
+        ms.WriteByte(0x00); ms.WriteByte(0x00);         // avgFrameRate
+        ms.WriteByte(0x0F);                             // numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
+        ms.WriteByte(3);                                // numOfArrays
+        WriteArray(ms, 32, e.vps);
+        WriteArray(ms, 33, e.sps);
+        WriteArray(ms, 34, e.pps);
+        return ms.ToArray();
+    }
+
+    // =====================================================================
+    //  stdout 输出（单路 / 双路）
+    // =====================================================================
+    static Stream stdout_ = null;
+    static bool initAllSent = false;
+
+    static Stream Out()
+    {
+        if (stdout_ == null) stdout_ = Console.OpenStandardOutput();
+        return stdout_;
+    }
+
+    static void EmitFrame(Enc e, byte[] annexb, long ts)
+    {
+        bool key;
+        byte[] avcc = AnnexBToAvcc(annexb, e, out key);
+        if (avcc.Length == 0) return;
+        if (key) e.keys++;
+
+        if (!dualMode)
+        {
+            // 单路：与服务端老格式完全一致
+            if (!e.initSent)
+            {
+                if (e.vps == null || e.sps == null || e.pps == null) return;
+                byte[] hvcC = BuildHvcC(e);
+                string json = "{\"type\":\"h264-init\",\"codec\":\"hvc1.1.6.L153.90\",\"kind\":\"hevc\",\"description\":\""
+                    + Convert.ToBase64String(hvcC) + "\",\"timescale\":90000,\"width\":" + e.outW + ",\"height\":" + e.outH + "}\n";
+                byte[] jb = System.Text.Encoding.UTF8.GetBytes(json);
+                Out().Write(jb, 0, jb.Length);
+                Out().Flush();
+                e.initSent = true;
+            }
+            if (!e.initSent) return;
+            byte[] head = new byte[9];
+            head[0] = (byte)(ts >> 24); head[1] = (byte)(ts >> 16); head[2] = (byte)(ts >> 8); head[3] = (byte)ts;
+            head[4] = (byte)(key ? 1 : 0);
+            head[5] = (byte)(avcc.Length >> 24); head[6] = (byte)(avcc.Length >> 16);
+            head[7] = (byte)(avcc.Length >> 8); head[8] = (byte)avcc.Length;
+            Out().Write(head, 0, 9);
+            Out().Write(avcc, 0, avcc.Length);
+            Out().Flush();
+        }
+        else
+        {
+            // 双路：等两条流都拿到参数集再发 init（一帧都不丢，客户端连上就有画面）
+            e.initSent = true;
+            if (!initAllSent) return;
+            byte[] head = new byte[10];
+            head[0] = (byte)e.idx;
+            head[1] = (byte)(ts >> 24); head[2] = (byte)(ts >> 16); head[3] = (byte)(ts >> 8); head[4] = (byte)ts;
+            head[5] = (byte)(key ? 1 : 0);
+            head[6] = (byte)(avcc.Length >> 24); head[7] = (byte)(avcc.Length >> 16);
+            head[8] = (byte)(avcc.Length >> 8); head[9] = (byte)avcc.Length;
+            Out().Write(head, 0, 10);
+            Out().Write(avcc, 0, avcc.Length);
+            Out().Flush();
+        }
+        e.frames++;
+        e.bytes += avcc.Length;
+    }
+
+    static void EmitDualInit(List<Enc> encs)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append("{\"type\":\"h264-init\",\"dual\":true,\"streams\":[");
+        for (int i = 0; i < encs.Count; i++)
+        {
+            var e = encs[i];
+            byte[] hvcC = BuildHvcC(e);
+            if (i > 0) sb.Append(",");
+            sb.Append("{\"stream\":").Append(e.idx)
+              .Append(",\"codec\":\"hvc1.1.6.L153.90\",\"kind\":\"hevc\",\"description\":\"")
+              .Append(Convert.ToBase64String(hvcC))
+              .Append("\",\"timescale\":90000,\"width\":").Append(e.outW)
+              .Append(",\"height\":").Append(e.outH).Append("}");
+        }
+        sb.Append("]}\n");
+        byte[] jb = System.Text.Encoding.UTF8.GetBytes(sb.ToString());
+        Out().Write(jb, 0, jb.Length);
+        Out().Flush();
+    }
+
+    // =====================================================================
+    //  stdin 控制
+    // =====================================================================
+    static void StartControlReader(List<Enc> encs)
+    {
+        var th = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                string line;
+                var sr = new StreamReader(Console.OpenStandardInput());
+                while ((line = sr.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+                    int kbps = -1, fps = -1, w = -1, h = -1, key = -1;
+                    bool s2 = line.IndexOf("\"s2\":true") >= 0 || line.IndexOf("\"s2\":1") >= 0;
+                    // 2026-11-17：没人看第二路就暂停编码（省 GPU/带宽），有人看立刻恢复
+                    if (line.IndexOf("\"s2on\":1") >= 0 || line.IndexOf("\"s2on\":true") >= 0) { foreach (var e in encs) if (e.idx == 2) { e.paused = false; e.forceKeyNext = true; } Console.Error.WriteLine("流2 恢复编码"); continue; }
+                    if (line.IndexOf("\"s2on\":0") >= 0 || line.IndexOf("\"s2on\":false") >= 0) { foreach (var e in encs) if (e.idx == 2) e.paused = true; Console.Error.WriteLine("流2 暂停编码"); continue; }
+                    try
+                    {
+                        kbps = JsonInt(line, "kbps"); fps = JsonInt(line, "fps");
+                        w = JsonInt(line, "w"); h = JsonInt(line, "h"); key = JsonInt(line, "key");
+                    }
+                    catch { }
+
+                    if (key == 1) { foreach (var e in encs) e.forceKeyNext = true; Console.Error.WriteLine("收到 IDR 请求（全部流）"); continue; }
+                    if (key == 2) { foreach (var e in encs) if (e.idx == 2) e.forceKeyNext = true; Console.Error.WriteLine("收到 IDR 请求（流 2）"); continue; }
+
+                    var target = encs.Find(x => x.idx == (s2 ? 2 : 1)) ?? encs[0];
+                    if (w > 0 && h > 0 && (w != target.outW || h != target.outH))
+                    {
+                        Console.Error.WriteLine("reconfigure: 分辨率变化需要重启（流" + target.idx + " " + w + "x" + h + " vs " + target.outW + "x" + target.outH + "）");
+                        try { Environment.Exit(3); } catch { }
+                        return;
+                    }
+                    if (kbps > 0 && fps > 0) target.Reconfigure(kbps, fps);
+                    else if (kbps > 0) target.Reconfigure(kbps, target.curFps);
+                    else if (fps > 0) target.Reconfigure(target.curKbps, fps);
+                }
+            }
+            catch (Exception e) { Console.Error.WriteLine("control reader: " + e.Message); }
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    static int JsonInt(string s, string key)
+    {
+        int i = s.IndexOf("\"" + key + "\"");
+        if (i < 0) return -1;
+        int c = s.IndexOf(':', i);
+        if (c < 0) return -1;
+        int j = c + 1;
+        while (j < s.Length && (s[j] == ' ' || s[j] == '\t')) j++;
+        int st = j;
+        while (j < s.Length && char.IsDigit(s[j])) j++;
+        if (j <= st) return -1;
+        return int.Parse(s.Substring(st, j - st));
+    }
+
+    // =====================================================================
+    //  共享初始化
+    // =====================================================================
+    static bool InitDxgi()
+    {
+        try
+        {
+            dev = new SharpDX.Direct3D11.Device(SharpDX.Direct3D.DriverType.Hardware, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
+            using (var d = dev.QueryInterface<SharpDX.DXGI.Device>())
+            using (var a = d.Adapter)
+            using (var o = a.GetOutput(0))
+            using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
+            {
+                dup = o1.DuplicateOutput(dev);
+                var desc = o.Description;
+                srcW = desc.DesktopBounds.Right - desc.DesktopBounds.Left;
+                srcH = desc.DesktopBounds.Bottom - desc.DesktopBounds.Top;
+            }
+            Console.WriteLine("dxgi ok " + srcW + "x" + srcH);
+            return true;
+        }
+        catch (Exception ex) { Console.WriteLine("dxgi init failed: " + ex.Message); return false; }
+    }
+
+    static bool InitShared()
+    {
+        try
+        {
+            vdev = dev.QueryInterface<SharpDX.Direct3D11.VideoDevice>();
+            vctx = dev.ImmediateContext.QueryInterface<SharpDX.Direct3D11.VideoContext>();
+            return true;
+        }
+        catch (Exception ex) { Console.WriteLine("videoproc init failed: " + ex.Message); return false; }
+    }
+
+    static bool LoadNvenc()
+    {
+        hLib = LoadLibrary("nvEncodeAPI64.dll");
+        if (hLib == IntPtr.Zero) { Console.WriteLine("FAIL: 加载 nvEncodeAPI64.dll"); return false; }
+        IntPtr create = GetProcAddress(hLib, "NvEncodeAPICreateInstance");
+        if (create == IntPtr.Zero) { Console.WriteLine("FAIL: 找不到 NvEncodeAPICreateInstance"); return false; }
+        FnTableBase = (s_args != null && s_args.Length > 8 && s_args[8] == "t4") ? 4 : 8; listPtr = Marshal.AllocHGlobal(4096);
+        Zero(listPtr, 4096);
+        Marshal.WriteInt32(listPtr, 0, unchecked((int)SV(2)));
+        var fnCreate = (FnCreateInstance)Marshal.GetDelegateForFunctionPointer(create, typeof(FnCreateInstance));
+        int rc = fnCreate(listPtr);
+        if (rc != NV_ENC_SUCCESS) { Console.WriteLine("FAIL: NvEncodeAPICreateInstance rc=" + rc); return false; }
+        fOpenEx = (FnOpenEx)GetFn(29, typeof(FnOpenEx));
+        fInit = (FnInit)GetFn(11, typeof(FnInit));
+        fPreset = (FnPreset)GetFn(10, typeof(FnPreset));
+        try { fPresetEx = (FnPresetEx)GetFn(39, typeof(FnPresetEx)); } catch { fPresetEx = null; }
+        fCreateBs = (FnCreateBs)GetFn(14, typeof(FnCreateBs));
+        fEncode = (FnEncode)GetFn(16, typeof(FnEncode));
+        fLockBs = (FnLockBs)GetFn(17, typeof(FnLockBs));
+        fUnlockBs = (FnUnlockBs)GetFn(18, typeof(FnUnlockBs));
+        fRegisterRes = (FnRegisterRes)GetFn(30, typeof(FnRegisterRes));
+        fReconfig = (FnReconfig)GetFn(32, typeof(FnReconfig));
+        fMapRes = (FnMapRes)GetFn(25, typeof(FnMapRes));
+        fUnmapRes = (FnUnmapRes)GetFn(26, typeof(FnUnmapRes));
+        fPresetCount = (FnPresetCount)GetFn(8, typeof(FnPresetCount));
+        fPresetGuids = (FnPresetGuids)GetFn(9, typeof(FnPresetGuids));
+        fDestroy = (FnDestroy)GetFn(27, typeof(FnDestroy));
+        fLastError = (FnLastError)GetFn(37, typeof(FnLastError));
+        Console.WriteLine("nvenc api ok (fn list wired, base=" + FnTableBase + ")");
+        return true;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnCreateInstance(IntPtr fnList);
+    static int FnTableBase = 8;
+    static Delegate GetFn(int index, Type t)
+    {
+        IntPtr p = Marshal.ReadIntPtr(listPtr, FnTableBase + 8 * index);
+        if (p == IntPtr.Zero) throw new Exception("NVENC 函数表第 " + index + " 项为空");
+        return Marshal.GetDelegateForFunctionPointer(p, t);
+    }
+
+    // =====================================================================
+    //  Main
+    // =====================================================================
+    static void Main(string[] args)
+    {
+        s_args = args;
+        // 参数：0=out(ws) 1=w1 2=h1 3=seconds 4=fps1 5=kbps1 6=codec 7=rc 8=ws  [9=dual 10=w2 11=h2 12=fps2 13=kbps2]
+        int w1 = args.Length > 1 ? int.Parse(args[1]) : 1920;
+        int h1 = args.Length > 2 ? int.Parse(args[2]) : 1200;
+        double seconds = args.Length > 3 ? double.Parse(args[3]) : 5;
+        int fps1 = args.Length > 4 ? int.Parse(args[4]) : 60;
+        int kbps1 = args.Length > 5 ? int.Parse(args[5]) : 20000;
+        codecName = args.Length > 6 ? args[6].ToLowerInvariant() : "hevc";
+        bool cbr = args.Length > 7 && args[7].ToLowerInvariant() == "cbr";
+        wsMode = args.Length > 8 && args[8] == "ws";
+        dualMode = args.Length > 9 && args[9] == "dual";
+
+        try { timeBeginPeriod(1); } catch { }
+        try { Console.SetOut(Console.Error); } catch { }   // stdout 只放二进制协议，日志走 stderr
+        try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
+
+        if (!InitDxgi()) { Console.Error.WriteLine("FAIL: dxgi"); return; }
+        if (!InitShared()) { Console.Error.WriteLine("FAIL: videoproc"); return; }
+        if (!LoadNvenc()) return;
+
+        var encs = new List<Enc>();
+        var e1 = new Enc { idx = 1, outW = w1, outH = h1, fps = fps1, kbps = kbps1, cbr = cbr, logVerbose = true };
+        encs.Add(e1);
+        if (dualMode)
+        {
+            int w2 = args.Length > 10 ? int.Parse(args[10]) : 1280;
+            int h2 = args.Length > 11 ? int.Parse(args[11]) : 720;
+            int fps2 = args.Length > 12 ? int.Parse(args[12]) : 30;
+            int kbps2 = args.Length > 13 ? int.Parse(args[13]) : 8000;
+            encs.Add(new Enc { idx = 2, outW = w2, outH = h2, fps = fps2, kbps = kbps2, cbr = cbr, logVerbose = false });
+        }
+
+        foreach (var e in encs)
+        {
+            if (!e.Init()) { Console.Error.WriteLine("FAIL: init stream " + e.idx); return; }
+        }
+        StartControlReader(encs);
+        Console.Error.WriteLine("encoder ready: " + (dualMode ? "dual " + encs[0].outW + "x" + encs[0].outH + "@" + encs[0].fps + " + " + encs[1].outW + "x" + encs[1].outH + "@" + encs[1].fps : "single " + encs[0].outW + "x" + encs[0].outH + "@" + encs[0].fps));
+
+        var sw = Stopwatch.StartNew();
+        var proc = Process.GetCurrentProcess();
+        var cpu0 = proc.TotalProcessorTime;
+        bool haveScaled = false;
+        long lastTick = 0, tickCount = 0;
+        int baseInterval = Math.Max(1, 1000 / Math.Max(1, encs[0].fps));
+        var statsOn = Environment.GetEnvironmentVariable("NVENC_STATS") == "1";
+
+        while (sw.Elapsed.TotalSeconds < seconds)
+        {
+            long loopStart = sw.ElapsedMilliseconds;
+
+            // 1) 采集（一次）
+            SharpDX.DXGI.Resource res = null;
+            SharpDX.Direct3D11.Texture2D tex = null;
+            bool got = false;
+            try
+            {
+                SharpDX.DXGI.OutputDuplicateFrameInformation fi;
+                var hr = dup.TryAcquireNextFrame(0, out fi, out res);
+                if (!hr.Failure && hr.Code != SharpDX.DXGI.ResultCode.WaitTimeout.Code)
+                {
+                    tex = res.QueryInterface<SharpDX.Direct3D11.Texture2D>();
+                    got = true;
+                }
+            }
+            catch (Exception ex) { Console.Error.WriteLine("grab err: " + ex.Message); }
+
+            try
+            {
+                // 2) 缩放（每路一次）
+                if (got)
+                {
+                    foreach (var e in encs) e.Scale(tex);
+                    try { dev.ImmediateContext.Flush(); } catch { }   // 让 GPU 把 VP 结果写完，NVENC 才拿得到
+                    haveScaled = true;
+                }
+
+                // 3) 编码（CFR：没新帧就把上一帧纹理再编一次）
+                if (haveScaled)
+                {
+                    long nowMs = sw.ElapsedMilliseconds;
+                    foreach (var e in encs)
+                    {
+                        // 每路按自己的 fps 出帧（流 2 常常是 30fps，不能跟着流 1 的 60fps 编）
+                        if (e.paused) continue;
+                        int intervalE = Math.Max(1, 1000 / Math.Max(1, e.fps));
+                        // 只按自己的节奏出帧：有变化也等间隔（否则 30fps 的第二路会跟着 60fps 的采集节奏狂编）
+                        bool dueE = (nowMs - e.lastEncodeAt) >= (intervalE - 2);
+                        if (!dueE) continue;
+                        e.lastEncodeAt = nowMs;
+                        long ts = e.frames * 1000L * 1000L / Math.Max(1, e.fps);
+                        bool forceIdr = e.forceKeyNext || (e.frames % Math.Max(1, e.fps / 2) == 0);
+                        if (e.forceKeyNext) e.forceKeyNext = false;
+                        byte[] annexb = e.Encode(forceIdr, ts);
+                        if (annexb != null) EmitFrame(e, annexb, ts);
+                    }
+                    // 双路：两条流都拿到参数集后，发一次合并 init
+                    if (dualMode && !initAllSent && encs.TrueForAll(x => x.vps != null && x.sps != null && x.pps != null))
+                    {
+                        EmitDualInit(encs);
+                        initAllSent = true;
+                        Console.Error.WriteLine("dual init 已发送（" + encs[0].outW + "x" + encs[0].outH + " + " + encs[1].outW + "x" + encs[1].outH + "）");
+                    }
+                    
+                }
+            }
+            finally
+            {
+                if (tex != null) { try { tex.Dispose(); } catch { } }
+                if (res != null) { try { res.Dispose(); } catch { } }
+                try { dup.ReleaseFrame(); } catch { }
+            }
+
+            // 4) 节拍：按主流的 fps 对齐（Sleep 粒度已由 timeBeginPeriod(1) 压到 1ms）
+            long spent = sw.ElapsedMilliseconds - loopStart;
+            int sleep = (int)(baseInterval - spent);
+            if (sleep > 0) System.Threading.Thread.Sleep(sleep);
+
+            if (statsOn && sw.ElapsedMilliseconds % 2000 < baseInterval)
+            {
+                var cpu = Process.GetCurrentProcess().TotalProcessorTime - cpu0;
+                Console.Error.WriteLine("STATS t=" + (sw.ElapsedMilliseconds / 1000) + "s cpu=" + cpu.TotalSeconds.ToString("F2")
+                    + "s " + string.Join(" | ", encs.ConvertAll(x => ("s" + x.idx + " " + x.outW + "x" + x.outH + " frames=" + x.frames + " keys=" + x.keys + " MB=" + (x.bytes / 1048576.0).ToString("F1"))).ToArray()));
+            }
+        }
+
+        foreach (var e in encs)
+        {
+            Console.Error.WriteLine("[s" + e.idx + "] " + e.outW + "x" + e.outH + " frames=" + e.frames + " bytes=" + e.bytes);
+            try { if (e.session != IntPtr.Zero && fDestroy != null) fDestroy(e.session); } catch { }
+        }
+        Console.Error.WriteLine("PASS: 编码结束");
+    }
+
+    static void Zero(IntPtr p, int n)
+    {
+        byte[] z = new byte[n];
+        Marshal.Copy(z, 0, p, n);
+    }
+
+    static void Copy(IntPtr src, IntPtr dst, int n)
+    {
+        byte[] t = new byte[n];
+        Marshal.Copy(src, t, 0, n);
+        Marshal.Copy(t, 0, dst, n);
+    }
+}

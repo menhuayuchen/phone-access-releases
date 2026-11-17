@@ -770,10 +770,27 @@ const h264 = {
   startQueued: false
 };
 
-function h264SendInit(ws) {
-  if (!h264.initInfo || !ws) return;
+// 2026-11-17（两路）：只有真的有人在看第二路，才让编码器编第二路（省 GPU/带宽）。
+// 有人连上/断开时调用 —— 状态变化才发命令，避免刷屏。
+function h264SyncDualDemand() {
   try {
-    const ii = h264.initInfo;
+    if (!h264.proc || !h264.proc.__native || !h264.proc.stdin) return;
+    if (!h264.dualMode) return;
+    let want2 = false;
+    for (const ws of h264.clients) { if (ws.__stream === 2) { want2 = true; break; } }
+    if (h264.s2Demand === want2) return;
+    h264.s2Demand = want2;
+    h264.proc.stdin.write(want2 ? '{"s2on":1}\n' : '{"s2on":0}\n');
+    console.log('h264: [native] 第二路需求 ' + (want2 ? '有（恢复编码）' : '无（暂停编码）'));
+  } catch { }
+}
+
+function h264SendInit(ws) {
+  // 2026-11-17（两路）：每台设备只该收到自己那一路的 init（hvcC/分辨率都不同）
+  const __want = (ws && ws.__stream === 2) ? 2 : 1;
+  const ii = (h264.dualInit && h264.dualInit[__want]) || h264.initInfo;
+  if (!ii || !ws) return;
+  try {
     const desc = ii.hvcC || ii.avcC;
     ws.send(JSON.stringify({
       type: 'h264-init',
@@ -1270,6 +1287,46 @@ function h264NativeWanted() {
   try { return !!(cfgH264 && cfgH264.nativeEncoder === true); } catch { return false; }
 }
 
+// 2026-11-17（阶段 3·两路）：原生编码器一次采集、两路编码。
+// 为什么必须一个进程：DXGI 桌面复制是单消费者，第二个进程再抓会失败。
+// 第二路目标：喂"解不动主路"的设备 —— 宽度压到 1920 以内、帧率压到 60。
+function h264NativeDualOn() {
+  try {
+    if (!h264NativeWanted()) return false;
+    if (!(cfgH264 ? cfgH264.nativeDual !== false : false)) return false;
+    const p2 = h264NativeDualProfile();
+    // 主路本来就不重（宽 ≤ 目标宽且 fps ≤ 目标 fps）→ 开两路纯属浪费，保持单路
+    return (p2.w < (H264_W || 0)) || (p2.fps < (H264_FPS || 0));
+  } catch { return false; }
+}
+function h264NativeDualProfile() {
+  // 第二路 = "家里最弱那台设备"能吃的安全档：宽度取最近 24 小时登记过的设备里最小的那个，
+  // 再 snap 到标准档位（2560/1920/1600/1280），并保证严格小于主路（否则不值得开第二路）。
+  // 没有弱设备记录时按 1920 以内给一个安全档。
+  const TIERS = [2560, 1920, 1600, 1280];
+  const curW = H264_W || 1920;
+  let want = 0;
+  try {
+    const now = Date.now();
+    for (const k of Object.keys(DEVPROF)) {
+      const e = DEVPROF[k];
+      if (!e || !e.cap) continue;
+      if (now - (e.devAt || e.at || 0) > 24 * 3600 * 1000) continue;
+      const w = Number(e.cap.w) || 0;
+      if (w > 0 && w < curW && (want === 0 || w < want)) want = w;
+    }
+  } catch { }
+  if (!want) want = Math.min(1920, curW);
+  let w2 = 1280;
+  for (const tw of TIERS) { if (tw <= want) w2 = tw; }
+  if (w2 >= curW) w2 = 1280;
+  const ratio = (H264_W && H264_H) ? (H264_H / H264_W) : 0.625;
+  const h2 = evenDown(Math.max(360, Math.round(w2 * ratio)));
+  const fps2 = Math.max(30, Math.min(60, H264_FPS || 60));
+  const kbps2 = Math.max(4000, Math.min(16000, Math.round(w2 * fps2 * 0.1)));
+  return { w: w2, h: h2, fps: fps2, kbps: kbps2 };
+}
+
 function h264AttachNative(proc) {
   const isCurrent = () => h264.proc === proc;
   let buf = Buffer.alloc(0);
@@ -1290,6 +1347,38 @@ function h264AttachNative(proc) {
         try { proc.kill(); } catch { }
         return;
       }
+      // 2026-11-17（两路）：双路 init 形如 {dual:true, streams:[{stream,W,H,description}]}
+      if (j.dual === true && Array.isArray(j.streams) && j.streams.length >= 1) {
+        const mk = (s) => {
+          const h = s.description ? Buffer.from(String(s.description), 'base64') : null;
+          return {
+            avcC: null, hvcC: h, kind: 'hevc', sampleEntry: 'hvc1',
+            timescale: Number(s.timescale) || 90000,
+            width: Number(s.width) || H264_W, height: Number(s.height) || H264_H,
+            codec: String(s.codec || 'hvc1.1.6.L153.90'), sprop: null
+          };
+        };
+        h264.dualInit = {};
+        for (const s of j.streams) {
+          const info = mk(s);
+          const sid = Number(s.stream) === 2 ? 2 : 1;
+          h264.dualInit[sid] = info;
+          try {
+            const hi = info.hvcC ? hevcHvcCInfo(info.hvcC) : null;
+            if (hi && hi.vps.length && hi.sps.length && hi.pps.length) {
+              info.sprop = { vps: hi.vps[0].toString('base64'), sps: hi.sps[0].toString('base64'), pps: hi.pps[0].toString('base64'), profile: String(hi.profile), level: String(hi.level), tier: String(hi.tier) };
+            }
+          } catch { }
+        }
+        h264.initInfo = h264.dualInit[1] || null;
+        h264.dualMode = true;
+        inited = true;
+        console.log('h264: [native] 双路 init ' + j.streams.map((s) => s.stream + ':' + s.width + 'x' + s.height).join(' + '));
+        for (const ws of h264.clients) { try { h264SendInit(ws); } catch { } }
+        return;
+      }
+      h264.dualMode = false;
+      h264.dualInit = null;
       const hvcC = j.description ? Buffer.from(String(j.description), 'base64') : null;
       h264.initInfo = {
         avcC: null,
@@ -1318,30 +1407,38 @@ function h264AttachNative(proc) {
         + ' hvcC=' + (hvcC ? hvcC.length : 0) + 'B');
       for (const ws of h264.clients) { try { h264SendInit(ws); } catch { } }
     }
-    // 逐帧：[ts][key][len][data]
+    // 逐帧：单路 [ts][key][len][data]（9 字节头）；双路 [stream][ts][key][len][data]（10 字节头）
     let off = 0;
-    while (buf.length - off >= 9) {
-      const ts = buf.readInt32BE(off);
-      const key = buf[off + 4] === 1;
-      const len = buf.readUInt32BE(off + 5);
+    const hdr = h264.dualMode ? 10 : 9;
+    while (buf.length - off >= hdr) {
+      const sid = h264.dualMode ? buf[off] : 0;
+      const base = h264.dualMode ? off + 1 : off;
+      const ts = buf.readInt32BE(base);
+      const key = buf[base + 4] === 1;
+      const len = buf.readUInt32BE(base + 5);
       if (len <= 0 || len > 32 * 1024 * 1024) { buf = Buffer.alloc(0); break; }
-      if (buf.length - off < 9 + len) break;
-      const data = buf.subarray(off + 9, off + 9 + len);
-      off += 9 + len;
+      if (buf.length - off < hdr + len) break;
+      const data = buf.subarray(base + 9, base + 9 + len);
+      off += hdr + len;
       h264.frames++;
+      if (h264.dualMode) { if (sid === 2) h264.frames2 = (h264.frames2 | 0) + 1; else h264.frames1 = (h264.frames1 | 0) + 1; }
       h264.tsUs = ts;
       h264.lastFrameAt = Date.now();
-      for (const ws of h264.clients) { try { h264SendFrame(ws, ts, key, data); } catch { } }
+      for (const ws of h264.clients) {
+        if (h264.dualMode && (ws.__stream === 2 ? 2 : 1) !== sid) continue;
+        try { h264SendFrame(ws, ts, key, data); } catch { }
+      }
     }
     if (off > 0) buf = buf.subarray(off);
   });
   proc.stderr.on('data', (d) => {
     if (!isCurrent()) return;
     const s = String(d).trim();
-    if (s) {
-      h264.lastError = s.split('\n').slice(-1)[0];
-      console.log('h264: [native] ' + h264.lastError.slice(0, 200));
-    }
+    if (!s) return;
+    const lines = s.split('\n');
+    h264.lastError = lines.slice(-1)[0];
+    // 2026-11-17：**每一行都要记** —— 之前只记最后一行，init 失败时的具体 rc 全被吞掉，只能靠猜
+    for (const ln of lines) { if (ln.trim()) console.log('h264: [native] ' + ln.trim().slice(0, 200)); }
   });
   proc.on('exit', (code) => {
     if (h264.proc === proc) { h264.proc = null; h264.killPending = false; }
@@ -1465,7 +1562,13 @@ function h264Start() {
       h264ResetCounters();
       const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
+      // 2026-11-17（两路）：同一进程再开一路编码（不同分辨率/帧率），帧在同一条 stdout 上打 stream 标签
+      const __dualNat = h264NativeDualOn();
+      const __p2 = __dualNat ? h264NativeDualProfile() : null;
+      if (__p2) nargs.push('dual', String(__p2.w), String(__p2.h), String(__p2.fps), String(__p2.kbps));
+      h264.dualProfile = __p2 || null;
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
+      console.log('h264: [native] args=' + nargs.join(' '));
       const np = spawn(NATIVE_ENC_EXE, nargs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       // 2026-11-17（N3）：stdin 留一条控制通道 —— 码率/帧率变化时热更新，不重启（换档中断 0ms）
       np.__native = true;
@@ -1664,6 +1767,19 @@ function h264Stop() {
 // 编码器已经在跑且 codec 不同时，只有在没有其他观众的情况下才重启切换。
 function h264Ensure(wantCodec, force) {
   if (!H264_ENABLED) return;
+  // 2026-11-17（两路必修）：原生编码器模式锁定 HEVC —— **一台设备回落 H.264 不能把全家拖下水**。
+  // 现场：平板一次 WS 失败 → 走 RTC 并请求 h264 → 全局编码器被切成 H.264 → 其他设备全跟着降级，
+  // 而且编码器一变成 h264，原生/两路全部失效（自锁）。这类设备应当走 MJPEG/低频兜底。
+  try {
+    const __locked = (H264_CODEC_CFG === 'hevc') && !!(cfgH264 && cfgH264.nativeEncoder === true) && fileExists(NATIVE_ENC_EXE);
+    if (__locked && wantCodec === 'h264') {
+      if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
+        h264.__lockWarnedAt = Date.now();
+        console.log('h264: 原生编码器模式锁定 HEVC，忽略客户端的 H.264 请求（该设备走兜底通道）');
+      }
+      wantCodec = 'hevc';
+    }
+  } catch { }
   if (wantCodec === 'hevc') {
     if (HEVC_AVAIL) H264_WANT_CODEC = 'hevc';
   } else if (wantCodec === 'h264') {
@@ -1743,6 +1859,16 @@ async function offerSessionCodec(desired) {
   try {
     const side = await http264('/health', 'GET', null, 800);
     if (side && typeof side.sessions === 'number') liveSessions = side.sessions;
+  } catch { }
+  // 2026-11-17：原生模式下主路只有 HEVC —— 要 h264 的客户端在 RTC 这条路上没东西可谈，
+  // 直接告诉页面去走兜底，避免反复 offer → 失败 → 重连（实测会把全局编码器拖成 h264）。
+  try {
+    const __locked2 = (H264_CODEC_CFG === 'hevc') && !!(cfgH264 && cfgH264.nativeEncoder === true) && fileExists(NATIVE_ENC_EXE);
+    if (__locked2 && String(desired) === 'h264') {
+      console.log('[rtc264-offer] native-hevc-only：客户端要 h264，但原生模式只有 HEVC → 让页面走兜底');
+      try { res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, reason: 'native-hevc-only' })); } catch { }
+      return;
+    }
   } catch { }
   const noOtherViewer = liveSessions === 0 && (!h264.clients || h264.clients.size === 0);
   const needSwitch = !h264.proc || (H264_CODEC !== desired);
@@ -3171,15 +3297,25 @@ function attachH264Ws(server, key) {
   });
   if (__h264WsConnBound) return;
   __h264WsConnBound = true;
-  h264Wss.on('connection', (ws) => {
+  h264Wss.on('connection', (ws, req) => {
+    // 2026-11-17（两路）：客户端用 ?stream=2 声明要第二路（默认主路）
+    try {
+      const u = new URL(req && req.url ? req.url : '/', 'http://x');
+      const s = Number(u.searchParams.get('stream'));
+      ws.__stream = (s === 2) ? 2 : 1;
+    } catch { ws.__stream = 1; }
     h264.clients.add(ws);
-    console.log('h264: viewer connected (' + h264.clients.size + ')');
+    console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0));
+    setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
     h264Start();
     h264SendInit(ws);
     // 2026-11-17（N2/N3）：原生编码器 → 新观众连入时**立刻要一个 IDR**，
     // 不用等 0.5 秒的周期关键帧（否则新设备连上要黑半秒）。
     try {
-      if (h264.proc && h264.proc.__native && h264.proc.stdin) h264.proc.stdin.write('{"key":1}\n');
+      // 2026-11-17（两路）：只要自己那一路的 IDR，别让另一路也跟着吐关键帧（省码率）
+      if (h264.proc && h264.proc.__native && h264.proc.stdin) {
+        h264.proc.stdin.write('{"key":' + (h264.dualMode && ws.__stream === 2 ? 2 : 1) + '}\n');
+      }
     } catch { }
     // 2026-11-17（输入延迟阶段 0）：**把输入放进这条已经建立的 WebSocket**。
     // 为什么不走 HTTP：现在每个输入批次都是一次 /input POST —— 手机上每次要付
@@ -3203,6 +3339,8 @@ function attachH264Ws(server, key) {
     ws.on('close', () => {
       h264.clients.delete(ws);
       console.log('h264: viewer closed (' + h264.clients.size + ')');
+      // 2026-11-17（两路）：走的人可能是第二路唯一的观众 → 让它暂停编码
+      setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
       if (h264.clients.size === 0) {
         h264.stopTimer = setTimeout(() => { if (!h264AnyViewer()) h264Stop(); }, 15000);
       }
@@ -7546,6 +7684,39 @@ async function handler(req, res) {
       // 2026-11-16（P0-1/P0-3）：分流请求里也带 devCap（页面 stream-pick 发的），
       // 先把它记下来 —— 第二路档位要靠"设备能力上限"来算（s2PlanFor → devProfCeiling）。
       try { devProfNoteCap(String(m.client || ''), m.devCap); } catch { }
+      // 2026-11-17（两路·原生）：服务端已在一个进程里编两路，直接按"这台设备吃得下主路吗"分路。
+      if (h264NativeDualOn()) {
+        const p2 = h264NativeDualProfile();
+        const ceil = devProfCeiling(String(m.client || '')) || null;
+        const capW = ceil && Number(ceil.w) > 0 ? Number(ceil.w) : 0;
+        const capF = ceil && Number(ceil.fps) > 0 ? Number(ceil.fps) : 0;
+        const needLow = (capW > 0 && capW < H264_W) || (capF > 0 && capF < Math.min(60, H264_FPS));
+        const stream = needLow ? 2 : 1;
+        // 2026-11-17：家里来了更弱的设备 → 第二路该更小 → 编码器要按新档位重启一次（防抖 6 秒，最多 12 秒一次）
+        try {
+          const cur = h264.dualProfile;
+          const changed = !cur || cur.w !== p2.w || cur.fps !== p2.fps || cur.kbps !== p2.kbps;
+          if (changed && h264.proc && h264.proc.__native) {
+            const now = Date.now();
+            if (!h264.dualRestartAt || now - h264.dualRestartAt > 12000) {
+              h264.dualRestartAt = now;
+              clearTimeout(h264.dualRestartTimer);
+              h264.dualRestartTimer = setTimeout(() => {
+                console.log('h264: [native] 第二路档位变化 ' + (cur ? (cur.w + 'x' + cur.h + '@' + cur.fps) : '无') + ' → ' + p2.w + 'x' + p2.h + '@' + p2.fps + '，重启编码器换档');
+                try { h264ForceRestart('dual-profile'); } catch { }
+              }, 6000);
+              if (h264.dualRestartTimer.unref) h264.dualRestartTimer.unref();
+            }
+          }
+        } catch { }
+        jr(200, {
+          ok: true, stream: stream, dual: true,
+          why: needLow ? 'native-dual-low' : 'native-dual-main',
+          profile: needLow ? p2 : { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS },
+          main: { w: H264_W, h: H264_H, fps: H264_FPS }
+        });
+        return;
+      }
       try {
         // 2026-11-12：先问主路有没有 HEVC 观众（/health 的 hevcSessions 是实时的）。
         // 有 → H.264-only 设备分到第二路（主路 HEVC 不动）；没有 → 走主路，让主编码器直接切 H.264。
@@ -8244,6 +8415,9 @@ async function handler(req, res) {
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
       nativeEncoder: h264NativeWanted(),
       inRecent: INPUT_RECENT.slice(-24),
+      // 2026-11-17（两路）：开关 + 第二路档位 + 各路帧数（排障用）
+      dual: h264NativeDualOn() ? Object.assign({ on: true }, h264NativeDualProfile()) : null,
+      dualFrames: { s1: (h264.frames1 | 0), s2: (h264.frames2 | 0) },
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
       // 单窗口采集（实验）：非 0 表示正在抓这个窗口
