@@ -1518,9 +1518,12 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   HQMODE.mode = (HQMODE.autoFps && HQMODE.autoKbps) ? 'auto' : ((HQMODE.autoFps || HQMODE.autoKbps) ? 'mixed' : 'manual');
   var j = await hqGet();
   var jc = (j && j.caps) || {}, jcc = jc.caps || {};
-  var capF = Number(jcc.maxFps || jc.fps) || 120;
-  var capK = Number(jcc.maxKbps || jc.kbps) || 20000;
-  var capW = Number(jcc.maxWidth) || 0;
+  // 2026-11-18（用户反馈：自动档太小）：自动档的**目标**以配置文件为准（j.target），
+  // 设备审计上限只作为物理硬约束（取两者较小值），不再用探测猜测值。
+  var _tg = (j && j.target) || null;
+  var capF = Math.min(Number(jcc.maxFps || jc.fps) || 120, (Number(_tg && _tg.fps) > 0 ? Number(_tg.fps) : 120)) || 120;
+  var capK = Math.min(Number(jcc.maxKbps || jc.kbps) || 20000, (Number(_tg && _tg.kbps) > 0 ? Number(_tg.kbps) : 100000)) || 20000;
+  var capW = (Number(_tg && _tg.width) > 0) ? Math.min(Number(jcc.maxWidth) || 99999, Number(_tg.width)) : (Number(jcc.maxWidth) || 0);
   // 2026-11-16（P0-1）：这台设备的解码能力（宽 × 高 × 帧率）；没探测出来就是 null。
   var _dev = (typeof __devCapPick === 'function') ? __devCapPick(capF, capK, capW) : null;
   // 2026-11-16（P0-3）：服务端记住的档位（这台设备上次失败过 → 上限更低）。
@@ -1581,7 +1584,8 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
     // 等于自动档永远只能到 20Mbps —— 配置里 screen.h264.kbps=50000、服务端 caps.maxKbps=100000 全白配。
     // 现在自动档上限 = 服务端上报的 caps.maxKbps（也就是产品配置的上限），只保留物理下限 6000。
     var _k = Math.max(6000, Math.min(capK || 100000, 100000));
-    if (_dev && Number(_dev.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_dev.kbps)));
+    // 2026-11-18：自动档码率不再按 devCap 猜测值压到 20M（用户说的"自动太小"），
+    // 只受配置上限与证据降档(step>0)约束。
     if (_sp && Number(_sp.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_sp.kbps)));
     HQMODE.autoStartKbps = _k;
   } else {
@@ -8065,8 +8069,8 @@ bindImg(img);
         autoBtn.textContent = anyAuto ? '自动·开' : '自动';
         autoBtn.title = anyAuto ? '当前至少有一项是自动（帧率/码率）；点一下变全手动' : '全手动：帧率和码率都用你选的档位';
       }
-      if (kSel) kSel.disabled = !!HQMODE.autoKbps;
-      if (fpsSel) fpsSel.disabled = !!HQMODE.autoFps;
+      if (kSel) kSel.disabled = false;   // 2026-11-18：不再禁用（改档即转手动）
+      if (fpsSel) fpsSel.disabled = false;   // 2026-11-18：不再禁用（改档即转手动）
       paintModeRow();
     };
     const modeRow = box.querySelector('#hqMode');
@@ -8099,8 +8103,8 @@ bindImg(img);
         }
         if (pinCb) pinCb.checked = !!HQMODE.pin;
         // 下拉框：哪一项是自动的就禁用（用户改不了）
-        if (fpsSel) fpsSel.disabled = !!HQMODE.autoFps;
-        if (kSel) kSel.disabled = !!HQMODE.autoKbps;
+        if (fpsSel) fpsSel.disabled = false;   // 2026-11-18：不再禁用，改档即转手动
+        if (kSel) kSel.disabled = false;   // 2026-11-18：不再禁用（改档即转手动）
       } catch (e) { }
     }
     try { window.__hqPaintModeRow = paintModeRow; } catch (e) { }   // 让 8 秒轮询也能刷新这一行
@@ -8189,7 +8193,9 @@ bindImg(img);
             })).json();
             if (pk && pk.ok) {
               RTC264.stream = (Number(pk.stream) === 2) ? 2 : 1;
-              RTC264.ownsPrimary = pk.owner === true;
+              // 2026-11-18（手动模式没反应）：服务端没给 owner 时不能当成 false，
+              // 否则单设备场景下 ownsPrimary=false，apply() 会把所有手动改档拦掉。
+              RTC264.ownsPrimary = (typeof pk.owner === 'boolean') ? pk.owner : true;
               RTC264.pickedCodec = pickBody.codec;
               try { window.__paStream = RTC264.stream; } catch (e) { }
               if (RTC264.stream === 2) {
@@ -8244,9 +8250,11 @@ bindImg(img);
     const apply = async () => {
       // 2026-11-11（C 方案）：共享主路（不是主人）时改档位不会生效，直接说清楚，
       // 免得用户以为"设置坏了/选不了"。
+      // 2026-11-18（用户反馈：手动模式没反应）：这里原来**直接 return** —— 单设备场景下
+      // ownsPrimary 被误判成 false 时，所有手动改档都被静默吞掉（请求根本没发出）。
+      // 现在只提示、继续发请求；真正的权限/冲突由服务端回包（ok:false / shared）说明。
       if (RTC264.stream !== 2 && RTC264.ownsPrimary === false) {
-        setMsg('当前和另一台设备共享主路画质：档位由它决定，改这里不会生效。等它断开后会自动归你。', '#ffb454');
-        return;
+        setMsg('提示：当前可能是共享主路；若改档无效会显示服务端原因。', '#ffb454');
       }
       setMsg('正在应用…');
       // 2026-11-10（独立审查建议）：只有用户**真的改了帧率**才把新值写成"我的选择"。
@@ -8299,9 +8307,24 @@ bindImg(img);
         } else setMsg('应用失败', '#ff6b6b');
       } catch (e) { setMsg('应用失败：网络断了', '#ff6b6b'); }
     };
-    wSel.addEventListener('change', apply);
-    fpsSel.addEventListener('change', apply);
-    kSel.addEventListener('change', apply);
+    // 2026-11-18（UU 式）：在某个下拉框里选值 = 这一项转手动（其余保持），并把选择固定。
+    const applyManual = (dim) => async () => {
+      try {
+        if (dim === 'fps') HQMODE.autoFps = false;
+        if (dim === 'kbps') HQMODE.autoKbps = false;
+        HQMODE.pin = true;
+        try {
+          localStorage.setItem('hqPin', '1');
+          localStorage.setItem('hqAutoFps', HQMODE.autoFps ? '1' : '0');
+          localStorage.setItem('hqAutoKbps', HQMODE.autoKbps ? '1' : '0');
+        } catch (e) { }
+      } catch (e) { }
+      try { paintAuto(); } catch (e) { }
+      await apply();
+    };
+    wSel.addEventListener('change', applyManual('w'));
+    fpsSel.addEventListener('change', applyManual('fps'));
+    kSel.addEventListener('change', applyManual('kbps'));
   }
   function fileBind(box) {
     const pick = box.querySelector('#filePick');
@@ -11962,7 +11985,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.71';
+export const PAGE_VER = '2026-11-18.73';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

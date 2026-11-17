@@ -8327,6 +8327,13 @@ async function handler(req, res) {
         // 自己锁死：一旦被压到 1920 就永远请求不回 2560）。
         maxCapture: CAPTURE_W,
         req: { width: H264_REQ.width, fps: H264_REQ.fps, kbps: H264_REQ.kbps },
+        // 2026-11-18：给页面一个明确的"配置目标" —— 自动档按这个跑，
+        // 而不是按设备审计上限（2560/240/100000）瞎猜，也不是按探测的猜测值（会太小）。
+        target: {
+          width: (Number(cfgH264.width) > 0 ? Number(cfgH264.width) : H264_W),
+          fps: (Number(cfgH264.fps) > 0 ? Number(cfgH264.fps) : H264_FPS),
+          kbps: (Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : H264_KBPS)
+        },
         auto: H264_AUTO,
         prof: _prof,
         // 2026-11-17：渲染路径开关（0=canvas 自绘 / 1=track→video），页面读到变化会自己重启视频通道
