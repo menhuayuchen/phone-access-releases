@@ -1092,6 +1092,57 @@ function h264SendFrame(ws, tsUs, key, data) {
   } catch { }
 }
 
+// ---- 2026-11-17（弱网自适应 ABR）：链路扛不住时**降码率**，而不是只丢帧 ----
+// 为什么：如果链路只能扛 10Mbps 却请求了 20Mbps，现在的行为是"丢帧 + 每次丢帧要一个 IDR"，
+// 而 IDR 一次 200KB+ —— **越弱越糟**（正反馈）。正解是把编码器码率降下来；原生编码器支持
+// 热改码率（`reconfigure ok ...（未重启）`），所以整个过程**不重启、画面不中断**。
+//
+// 信号选择：用 **gap 事件数**（`wsGaps`）而不是丢帧数（`wsDrops`）。
+// 原因：进入"等关键帧"状态后，每一帧 delta 都会被计一次 drop，一次 gap 能累计几百 —— 用它做信号
+// 会在一次抖动后直接把码率砸到地板。
+//
+// 策略（不对称，防抖）：
+//   · 5 秒窗口内 gap ≥ 2 次 → 码率 ×0.7；
+//   · 5 秒窗口内 gap == 1 次 → 码率 ×0.85（温和）；
+//   · 连续 6 个窗口（30 秒）零 gap 且低于目标 → 码率 ×1.12（不超过目标）；
+//   · 用户手动改画质（目标变化）→ 从新目标重新开始。
+// 下限 max(3000, 目标×0.35)，避免把画面压成马赛克。
+const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0 };
+function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0; }
+function h264AbrTick() {
+  try {
+    if (!h264.proc || !h264.proc.__native) return;
+    if (!h264AnyViewer()) { h264AbrReset(); return; }
+    const now = Date.now();
+    const target = Math.max(3000, Number(H264_KBPS) || 0);
+    if (!ABR.at) { ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = target; ABR.kbps = target; return; }
+    if (now - ABR.at < 5000) return;
+    const dGap = h264WsGapCount - ABR.gaps0;
+    ABR.at = now; ABR.gaps0 = h264WsGapCount;
+    // 用户改了画质目标 → 从新目标重来（不与用户的选择打架）
+    if (ABR.target !== target) { ABR.target = target; ABR.kbps = target; ABR.calm = 0; return; }
+    const floor = Math.max(3000, Math.round(target * 0.35));
+    const apply = (next, why) => {
+      const v = Math.max(floor, Math.min(target, Math.round(next)));
+      if (v === ABR.kbps) return;
+      ABR.kbps = v;
+      try { h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: H264_FPS }) + '\n'); } catch { }
+      console.log('h264: [abr] ' + why + ' → 码率 ' + v + 'kbps（目标 ' + target + '，不重启）');
+    };
+    if (dGap >= 2) {
+      ABR.calm = 0;
+      apply(ABR.kbps * 0.7, '5 秒内 ' + dGap + ' 次跟不上');
+    } else if (dGap === 1) {
+      ABR.calm = 0;
+      apply(ABR.kbps * 0.85, '5 秒内 1 次跟不上');
+    } else {
+      ABR.calm++;
+      if (ABR.calm >= 6 && ABR.kbps < target) { apply(ABR.kbps * 1.12, '30 秒无卡顿'); ABR.calm = 0; }
+    }
+  } catch { }
+}
+setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
+
 // ---- 2026-11-17（真机现场抓到）：编码器**进程活着但不再出帧** ----
 // 现场证据：nvenc 进程 CPU 完全归零、`dualFrames.s1` 三秒不长、平板画面定格，
 // 而服务端因为 `h264.proc` 还在，**完全不知道**（`h264.lastFrameAt` 以前只写不读）。
@@ -2041,6 +2092,7 @@ function h264Stop() {
   }
   h264.initInfo = null;
   h264.pending = Buffer.alloc(0);
+  try { if (typeof h264AbrReset === 'function') h264AbrReset(); } catch { }   // 重启后 ABR 从新目标重新开始
   console.log('h264: stopped' + (proc ? '（等进程退出）' : ''));
 }
 
@@ -8820,6 +8872,8 @@ async function handler(req, res) {
       dual: h264NativeDualOn() ? Object.assign({ on: true }, (h264.dualProfile || h264EffectiveDualProfile() || {})) : null,
       // 2026-11-17（活跃设备优先）：把'谁在操作'也暴露出来，方便验证与排障
       active: { cid: String(h264.activeCid || ''), ageMs: h264.activeAt ? (Date.now() - h264.activeAt) : -1 },
+      // 2026-11-17（弱网自适应）：当前 ABR 实际在用的码率 / 目标码率
+      abr: { kbps: ABR.kbps | 0, target: ABR.target | 0, calm: ABR.calm | 0 },
       dualFrames: { s1: (h264.frames1 | 0), s2: (h264.frames2 | 0) },
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
