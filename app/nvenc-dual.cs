@@ -56,6 +56,8 @@ class NvEncSpike
     static Guid GUID_CODEC_HEVC = new Guid("790cdc88-4522-4d7b-9425-bda9975f7603");
     static Guid GUID_CODEC_H264 = new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf");
     static Guid GUID_PROFILE_HEVC_MAIN = new Guid("b514c39a-b55b-40fa-878f-f1253b4dfdec");
+    // 2026-11-17（第二路 H.264）：H.264 High profile —— 手搓配置时 profileGUID 必须和 codec 匹配
+    static Guid GUID_PROFILE_H264_HIGH = new Guid("e7cbc309-4f7a-4b89-af62-5370fb13d831");
     static Guid GUID_PRESET_P1 = new Guid("fc0a8d3e-45f8-4cf8-80c7-298871590ebf");
 
     // ---------- 版本号（结构体 version 字段） ----------
@@ -397,14 +399,12 @@ class NvEncSpike
                 }
                 else
                 {
-                    // 自建最小可用 NV_ENC_CONFIG 只对 HEVC 成立（按 HEVC 的 codec 段布局写的）。
-                    // H.264 走到这里说明两条 preset API 都失败了 —— 宁可**不启动第二路**，
-                    // 也不要把 HEVC 布局硬塞给 H.264（实测会 rc=8 Unsupported color format，
-                    // 更糟的是它会让整个编码器进程退出、主路跟着黑）。
+                    // 自建最小可用 NV_ENC_CONFIG。注意 **profileGUID 必须和 codec 匹配**：
+                    // 以前这里写死 HEVC main，H.264 拿它去 InitializeEncoder 就会报
+                    // rc8 Unsupported color format（实测第二路正是死在这）。
                     if (codec == "h264")
                     {
-                        Console.WriteLine("[s" + idx + "] FAIL: H.264 preset 不可用（rc=" + rc + "），不启动第二路");
-                        return false;
+                        Console.WriteLine("[s" + idx + "] preset 不可用（rc=" + rc + "），改用手搓 H.264 配置（profile=HIGH）");
                     }
                     Zero(configBuf, 8192);
                     int _offRc0 = (int)Marshal.OffsetOf(typeof(ConfigHead), "rcParams");
@@ -413,7 +413,8 @@ class NvEncSpike
                     int _rcSize = Marshal.SizeOf(typeof(RcParamsHead));
                     int _offCodec = _offRc0 + _rcSize;
                     Marshal.WriteInt32(configBuf, 0, unchecked((int)(NVENCAPI_VERSION | (9u << 16) | (0x7u << 28) | (1u << 31))));
-                    Marshal.Copy(GUID_PROFILE_HEVC_MAIN.ToByteArray(), 0, IntPtr.Add(configBuf, _offProf0), 16);
+                    // 2026-11-17：profileGUID 按本路 codec 选（H.264 用 HIGH，HEVC 用 MAIN）
+                    Marshal.Copy((codec == "h264" ? GUID_PROFILE_H264_HIGH : GUID_PROFILE_HEVC_MAIN).ToByteArray(), 0, IntPtr.Add(configBuf, _offProf0), 16);
                     Marshal.WriteInt32(configBuf, _offRc0 + _offRcVer, unchecked((int)(NVENCAPI_VERSION | (1u << 16) | (0x7u << 28))));
                     int _hv = _offCodec;
                     Marshal.WriteInt32(configBuf, _hv + 0, 153);   // level 5.1
