@@ -143,5 +143,14 @@ setTimeout(() => {
     console.log('  ' + String(s).padStart(2) + 's  帧=' + String(e.n).padStart(4) + '  ' + String(Math.round(e.b / 1024)).padStart(5) + 'KB/s'
       + '  =' + String(f1(e.b * 8 / 1e6)).padStart(6) + 'Mbps  关键帧=' + e.k + '  最大帧=' + Math.round(e.maxLen / 1024) + 'KB  最大缺口=' + f1(e.maxGap) + 'ms');
   }
+  // 2026-11-17（长 GOP 配套检查）：关键帧间隔改成 8 秒后，"新观众连上多久能拿到第一个关键帧"
+  // 必须靠服务端"新观众连入立刻要 IDR"兜住，否则会黑等 8 秒。这条就是它的验收指标。
+  {
+    const t0 = frames.length ? frames[0].t : 0;
+    const kf = frames.find((f) => f.key);
+    console.log('\n=== 首帧可用性 ===');
+    console.log('连上后首帧: ' + (frames.length ? ((frames[0].key ? '关键帧' : 'delta') + ' @' + f1(frames[0].t - t0) + 'ms') : '没收到'));
+    console.log('首个关键帧: ' + (kf ? (f1(kf.t - t0) + 'ms') : '**没等到**') + '  ← 长 GOP 时必须靠"新观众即给 IDR"兜住');
+  }
   process.exit(0);
 }, secs * 1000);
