@@ -65,7 +65,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private SurfaceView surfaceView;
     private TextView hud;
-    private Decoder decoder;
+    private volatile Decoder decoder;
     private WsClient videoWs;
     private InputClient inputWs;
 
@@ -167,6 +167,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         inputWs = new InputClient(inUrl);
         inputWs.start();
 
+        ui.removeCallbacks(statsTick);
         ui.postDelayed(statsTick, 1000);
     }
 
@@ -177,6 +178,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         inputWs = null;
         try { if (decoder != null) decoder.release(); } catch (Throwable ignored) { }
         decoder = null;
+        try { ui.removeCallbacks(statsTick); } catch (Throwable ignored) { }
     }
 
     @Override protected void onDestroy() {
@@ -429,6 +431,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 if (scheme.equals("wss")) {
                     SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                             .createSocket(raw, host, port, true);
+                    // 2026-11-18：必须做主机名校验（否则任意受信 CA 签的证书都能冒充服务器）
+                    try {
+                        javax.net.ssl.SSLParameters sp = ssl.getSSLParameters();
+                        sp.setEndpointIdentificationAlgorithm("HTTPS");
+                        ssl.setSSLParameters(sp);
+                    } catch (Throwable ignored) { }
                     ssl.startHandshake();
                     s = ssl;
                 } else {
