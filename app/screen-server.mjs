@@ -8806,6 +8806,8 @@ async function handler(req, res) {
       // 2026-11-17（第二路换档）：报**实际在跑的**档位（h264.dualProfile），
       // 以前报的是"24 小时最弱设备"启发式算出来的值 —— 换档之后这两个数会不一样，容易看错。
       dual: h264NativeDualOn() ? Object.assign({ on: true }, (h264.dualProfile || h264EffectiveDualProfile() || {})) : null,
+      // 2026-11-17（活跃设备优先）：把'谁在操作'也暴露出来，方便验证与排障
+      active: { cid: String(h264.activeCid || ''), ageMs: h264.activeAt ? (Date.now() - h264.activeAt) : -1 },
       dualFrames: { s1: (h264.frames1 | 0), s2: (h264.frames2 | 0) },
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
