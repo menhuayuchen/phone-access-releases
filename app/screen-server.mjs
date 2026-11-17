@@ -3560,6 +3560,24 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
   // 主路 HEVC 一动不动。第二路真跑不起来（单窗口采集 / 编码器不可用 / 刚熔断）才退回共享主路，
   // 并且把原因写清楚。
   if (wantCodec === 'h264' && H264_CODEC === 'hevc') {
+    // 2026-11-18（用户反馈：手机一直被塞进第二路 1280x800）：
+    // 这套"只收 h264 就走第二路"的规则本来是为了**不打断正在看 HEVC 的别人**；
+    // 但**全场只有这一台设备**时根本不存在冲突 —— 直接给主路，
+    // 它只能解 h264 就把主路切成 h264（反正没人看 HEVC），比塞进 1280x800 好得多。
+    // 判断用服务端真实连接表，不依赖页面自报（页面自报已经错过一次）。
+    let __others = 0;
+    try {
+      for (const __ws of h264.clients) {
+        try { if (__ws && __ws.__cid && __ws.__cid !== cid) __others++; } catch { }
+      }
+    } catch { }
+    if (__others === 0) {
+      try {
+        console.log('rtc264: [单设备] 这台只收 h264 且没有别的观众 -> 主路切 H.264（不走第二路，client=' + (cid || '-') + '）');
+        h264Ensure('h264', true);
+      } catch { }
+      return { stream: 1, reason: 'single-device-h264', owner: true, profile: null };
+    }
     if (s2CanRun()) {
       S2.codecFallback = true;
       // 2026-11-16（bug 修："平板一直锁在 1280"）：第二路是"只收 H.264 的设备"专用的共享通道，
@@ -8244,6 +8262,35 @@ async function handler(req, res) {
         const wantH264 = String(m.codec || '').toLowerCase() === 'h264';
         const s2IsH264 = (h264DualS2Codec() === 'h264');
         const needLowFinal = needLow || (wantH264 && s2IsH264);
+        // 2026-11-18（用户反馈：单设备也被塞进第二路 1280x800）：
+        // needLow 是拿「这台设备的探测上限」和「主路当前档位」比 —— 上限低于主路就判它进第二路。
+        // 但全场只有这一台设备时，正确做法是**把主路降到它吃得下的档位**，
+        // 而不是把它赶到 1280x800 的第二路（第二路的意义是「不和别人冲突」，单设备没有冲突）。
+        let __others = 0;
+        try {
+          for (const __ws of h264.clients) {
+            try { if (__ws && __ws.__cid && __ws.__cid !== String(m.client || '')) __others++; } catch { }
+          }
+        } catch { }
+        if (__others === 0) {
+          try { console.log('rtc264: [单设备] 只有这一台在连 -> 永远给主路（不吃第二路），client=' + String(m.client || '-')); } catch { }
+          // 它只解 H.264 而主路是 HEVC：单设备没有别人可打扰，直接把主路切成 H.264，
+          // 否则它会拿到解不了的 HEVC（黑屏）—— 这比塞进 1280x800 的第二路好得多。
+          try {
+            if (wantH264 && H264_CODEC === 'hevc') {
+              console.log('rtc264: [单设备] 这台只解 H.264 -> 主路切 H.264（保持 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '）');
+              h264Ensure('h264', true);
+            }
+          } catch { }
+          jr(200, {
+            ok: true, stream: 1, dual: true, why: 'single-device-primary',
+            s2codec: h264DualS2Codec(),
+            profile: { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS },
+            main: { w: H264_W, h: H264_H, fps: H264_FPS },
+            cap: (ceil || null)
+          });
+          return;
+        }
         const stream = needLowFinal ? 2 : 1;
         // 档位变化（有人开始看第二路 / 走的人让剩下的观众能升档）→ 统一交给 h264DualReplan 处理，
         // 里面带防抖和"只按宽度/帧率判断"，不会因为 kbps 抖动反复重启。
