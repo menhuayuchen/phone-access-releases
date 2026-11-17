@@ -1210,6 +1210,34 @@ setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
   }
   setInterval(() => { try { h264CfgReload(); } catch { } }, 5000);
 
+  // 2026-11-18（用户要求：设置面板里画质那一栏能直接改配置）：
+  // 手动改画质（auto !== true）时，把 width/fps/kbps **写回 product.config.json** ——
+  // 这样"界面上看到的值"和"配置文件"永远一致，重启后也还是这个值。
+  // 防抖 1.5 秒：用户连点下拉框时只写一次文件。
+  let cfgSaveTimer = null;
+  function persistQualityToConfig(why) {
+    try {
+      if (cfgSaveTimer) clearTimeout(cfgSaveTimer);
+      cfgSaveTimer = setTimeout(() => {
+        cfgSaveTimer = null;
+        try {
+          const j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+          j.screen = j.screen || {};
+          j.screen.h264 = j.screen.h264 || {};
+          j.screen.h264.width = H264_W;
+          j.screen.h264.fps = H264_FPS;
+          j.screen.h264.kbps = H264_KBPS;
+          writeFileSync(CFG_FILE, JSON.stringify(j, null, 4), 'utf8');
+          // 自己写的不算"外部改动"，把基线同步掉，免得热重载重复处理
+          cfgH264Seen = { width: H264_W, fps: H264_FPS, kbps: H264_KBPS };
+          cfgH264.width = H264_W; cfgH264.fps = H264_FPS; cfgH264.kbps = H264_KBPS;
+          try { cfgMtime = statSync(CFG_FILE).mtimeMs; } catch { }
+          console.log('h264: 已写回配置文件 → ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（' + (why || '设置面板') + '）');
+        } catch (e) { console.log('h264: 写配置文件失败: ' + String((e && e.message) || e)); }
+      }, 1500);
+    } catch { }
+  }
+
 // ---- 2026-11-17（真机现场抓到）：编码器**进程活着但不再出帧** ----
 // 现场证据：nvenc 进程 CPU 完全归零、`dualFrames.s1` 三秒不长、平板画面定格，
 // 而服务端因为 `h264.proc` 还在，**完全不知道**（`h264.lastFrameAt` 以前只写不读）。
@@ -8338,12 +8366,13 @@ async function handler(req, res) {
       // 2026-11-17（用户反馈：码率像被锁死）：手动档要能压住 ABR。
       // 以前：手动把码率改成 20000 后，ABR 若还记着之前降到的 9800，下一轮又把编码器写回 9800，
       // 用户看到的就是「我明明调上去了，过一会儿自己又掉回来」。
-      // 现在：任何手动（auto !== true）改档都立即重置 ABR，并给它 120 秒让位期；
-      // 让位期过后 ABR 仍可为保帧率往下调，但永远不会超过用户设的目标值。
+      // 现在：任何手动（auto !== true）改档都立即重置 ABR —— 新码率就是**上限**，ABR 在它之下双向自适应；
+      // 并且把这次选择**写回配置文件**（2026-11-18 用户要求：设置面板里画质那一栏能直接改配置）。
+      // 注意：不再有"让位 120 秒"—— 让位会让用户设的 50M 迟迟上不去，和"自适应"矛盾。
       try {
         if (m.auto !== true) {
           h264AbrReset();
-          h264.abrHoldUntil = Date.now() + 120000;
+          try { persistQualityToConfig('设置面板'); } catch { }
         }
       } catch { }
       // 2026-11-17（共享主流防篡改·现场实测）：**没有身份标识的请求不得降低画质**。
