@@ -1059,12 +1059,24 @@ function h264WsNeedKey(ws) {
 function h264SendFrame(ws, tsUs, key, data) {
   if (ws.__gap) {
     // 等关键帧期间：delta 帧一律不发（发了就是花屏）
-    if (!key) { h264WsDropCount++; return; }
+    if (!key) { h264WsDropCount++; ws.__dropN = (ws.__dropN | 0) + 1; return; }
   } else if (ws.bufferedAmount > H264_WS_HIGH) {
     ws.__gap = true;
     ws.__gapAt = Date.now();
     h264WsGapCount++;
     h264WsDropCount++;
+    // 2026-11-17（可观测性）：**谁**在掉队、掉了多少、缓冲多大。
+    // 现场只看到 /h264-status 里一个总 wsDrops，根本定位不到是哪台设备在拖（限频 10 秒一条）。
+    try {
+      ws.__dropN = (ws.__dropN | 0) + 1;
+      const __now = Date.now();
+      if (!ws.__dropLogAt || __now - ws.__dropLogAt > 10000) {
+        ws.__dropLogAt = __now;
+        console.log('h264: 观众跟不上 → 丢弃并等关键帧（client=' + String(ws.__cid || '-').slice(0, 12)
+          + ' stream=' + (ws.__stream || 1) + ' 累计丢=' + ws.__dropN + ' 缓冲=' + Math.round(ws.bufferedAmount / 1024) + 'KB'
+          + ' 阈值=' + Math.round(H264_WS_HIGH / 1024) + 'KB）');
+      }
+    } catch { }
     h264WsNeedKey(ws);
     return;
   }
