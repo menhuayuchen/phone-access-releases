@@ -1440,6 +1440,15 @@ async function hqGet() {
   } catch (e) { return null; }
 }
 function hqApply(j) {
+  // 2026-11-18：服务端可能把编码格式从 HEVC 切成 H.264（单设备回落），
+  // 而 HUD 的模式徽标只在连接时写一次 —— 这里跟着状态刷新，别再显示错的格式。
+  try {
+    var __c = (j && j.codec) ? String(j.codec).toLowerCase() : '';
+    if (__c && __c !== String(h264.codec || '').toLowerCase()) {
+      h264.codec = __c;
+      try { setStat('高清 · ' + (__c === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket）'); } catch (e1) { }
+    }
+  } catch (e) { }
   if (!j || !j.ok) return;
   HQMODE.effFps = Number(j.fps) || 0; HQMODE.effKbps = Number(j.kbps) || 0;
   // 2026-11-17（换档提示）：记住服务端**实际发送宽度**，切档前用来判断"这次会不会真的变档"。
@@ -12030,7 +12039,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.76';
+export const PAGE_VER = '2026-11-18.77';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
