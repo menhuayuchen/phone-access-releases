@@ -1039,7 +1039,16 @@ function h264ExtractSamples(moof, mdat, kind) {
 //   ③ 同时（限频 400ms）让编码器立刻吐一个 IDR，别让用户等满一个 GOP；
 //   ④ 关键帧允许穿过阈值（否则"缓冲高 → 不发达标关键帧 → 又要再等一个 GOP"会锁死）；
 //   ⑤ 计数进 /h264-status 的 wsDrops / wsGaps，以后能直接看还发不发生。
-const H264_WS_HIGH = 256 * 1024;
+// 2026-11-17（延迟优先·实测重估）：256KB → 96KB。
+// 现场数据：这条链路的单程约 7ms（Wi-Fi 唤醒是主项，隧道只占很小一部分；实测"局域网直连 18ms"
+// 反而比"Tailscale 常热通道 13ms"更慢，因为新建连接要等射频唤醒）。
+// 既然如此，**延迟的敌人是排队而不是带宽**：256KB 在 13Mbps 下能堆 157ms 的陈旧帧，
+// 而客户端永远只显示"最新一帧"——堆着只会让每次触摸的回应晚半拍。
+// 96KB ≈ 58ms 上限，超了就走既有的 gap 机制（整帧丢弃 + 等关键帧），画面不会花。
+const H264_WS_HIGH = (() => {
+  try { const v = Number(cfgH264 && cfgH264.wsHighBytes); return (v >= 16384 && v <= 1048576) ? Math.round(v) : 96 * 1024; }
+  catch { return 96 * 1024; }
+})();
 let h264WsDropCount = 0;      // 因为客户端跟不上而丢掉的帧数
 let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数
 let h264WsKeyReqAt = 0;       // 上次向编码器请求 IDR 的时刻（限频用）
@@ -8241,6 +8250,14 @@ async function handler(req, res) {
       // ① 记下这台终端上报的解码能力（devCap），算出它的档位上限并落盘；
       // ② **自动档**请求按上限压一下（自动档是系统自己的选择，压它安全）；
       //    手动档一律不动 —— 用户的选择必须有权威，页面那边会用徽标说明"设备上限多少"。
+      // 2026-11-17（临诊）：把画质请求的来源打出来 —— 有个匿名来源在反复改主流，必须定案。
+      try {
+        console.log('[q] POST quality client=' + (m.client || '-') + ' w=' + (m.width || '-') + ' f=' + (m.fps || '-')
+          + ' k=' + (m.kbps || '-') + ' auto=' + (m.auto === true ? 1 : 0)
+          + ' from=' + String((req.socket && req.socket.remoteAddress) || '-')
+          + ' ua=' + String(req.headers['user-agent'] || '-').slice(0, 70)
+          + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
+      } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
       // 2026-11-17（共享主流防篡改·现场实测）：**没有身份标识的请求不得降低画质**。
       // 现场日志：画质变更 1920x1200@60 client=- —— 有个匿名来源（另一个工具/会话/旧标签）把
