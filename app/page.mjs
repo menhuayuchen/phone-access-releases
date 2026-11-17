@@ -2860,7 +2860,7 @@ try {
     __hevcCap.err++;                       // 没有 WebCodecs（老浏览器）
   } else {
     (function () {
-      var left = 3;
+      var left = 7;   // 2026-11-18：探针从 3 条扩到 7 条
       var probe = function (codec, hw, key) {
         var cfg = { codec: codec, optimizeForLatency: true };
         if (hw) cfg.hardwareAcceleration = hw;
@@ -2872,7 +2872,13 @@ try {
           }).catch(function () { __hevcCap.err++; fin(); });
         } catch (e) { __hevcCap.err++; fin(); }
       };
-      probe('hvc1.1.6.L123.B0', null, 'wc');
+      // 2026-11-18（手机被分到第二路 1280x800 的根因）：原来只探 L123(4.1) 且要求
+// prefer-hardware 也命中；Android 对 prefer-hardware 普遍保守 → 误判"只收 H.264"。
+probe('hvc1.1.6.L93.B0', null, 'wc');    // level 3.1：几乎所有 HEVC 解码器都声称支持
+probe('hvc1.1.6.L120.B0', null, 'wc');   // level 4.0
+probe('hev1.1.6.L120.B0', null, 'wc');   // hev1 变体（部分实现只认这个）
+probe('hvc1.1.6.L153.B0', null, 'wc51'); // level 5.1（高码率用）
+probe('hvc1.1.6.L123.B0', null, 'wc');
       probe('hvc1.1.6.L123.B0', 'prefer-hardware', 'hw');
       probe('hvc1.2.4.L123.B0', 'prefer-hardware', 'main10');
     })();
@@ -3025,7 +3031,7 @@ function __devCapEffectiveMax() {
   try {
     var d = __devCap || {};
     var hevcOk = false;
-    try { hevcOk = !!(__hevcCap.wc && __hevcCap.hw); } catch (e) { hevcOk = false; }
+    try { hevcOk = !!(__hevcCap.wc || __hevcCap.hw || __hevcCap.main10); } catch (e) { hevcOk = false; }   // 2026-11-18：任一证据即视为支持
     if (hevcOk && d.maxHevc) return d.maxHevc;
     return d.max || null;
   } catch (e) { return null; }
@@ -3135,7 +3141,7 @@ try {
       // 2026-11-16：**顺序问**而不是并发（安卓 MediaCodec 能力查询是串行的）；
       // 两种 codec 各一条阶梯、并行跑，整体 1.8 秒收工。
       var hevcOk = false;
-      try { hevcOk = !!(__hevcCap.wc && __hevcCap.hw); } catch (e) { hevcOk = false; }
+      try { hevcOk = !!(__hevcCap.wc || __hevcCap.hw || __hevcCap.main10); } catch (e) { hevcOk = false; }   // 2026-11-18：任一证据即视为支持
       if (hevcOk) runLadder('hevc'); else ladderDone('hevc-unavailable');
       runLadder('avc');
     };
@@ -11987,7 +11993,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.74';
+export const PAGE_VER = '2026-11-18.75';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
