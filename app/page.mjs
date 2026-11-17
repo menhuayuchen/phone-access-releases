@@ -1510,6 +1510,22 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
     // 2026-11-16（P0-1）：设备能力只降不升 —— 平板探到 60fps 就不能再起步 120。
     if (_dev && Number(_dev.fps) > 0 && Number(_dev.fps) < _f) _f = Math.max(30, Number(_dev.fps));
     if (_sp && Number(_sp.fps) > 0 && Number(_sp.fps) < _f) _f = Math.max(30, Number(_sp.fps));
+    // 2026-11-17（「又顺又卡」的第二个根因）：**帧率必须和屏幕刷新率整除**。
+    // 平板是 90Hz 屏，如果流是 60fps（旧档位被沿用下来的），一帧要撑 1.5 个刷新周期 →
+    // 节拍变成"1-2-1-2"，画面既不卡也不丢帧，但看着就是"又顺又卡"（经典 3:2 pulldown）。
+    // 90Hz/120Hz 屏上都成立：60fps 在 90Hz 上是 1.5，90fps 在 120Hz 上是 1.33，都会露出节奏。
+    // 所以这里发现"帧率 ÷ 刷新率不是整数档"时，直接按屏幕刷新率的标准档起步（并且不低于原来）。
+    try {
+      var _hz = Number(__devCap && __devCap.hz) || 0;
+      if (_hz >= 48 && _f > 0) {
+        var _r = _hz / _f;
+        var _near1 = Math.abs(_r - 1) < 0.09;                     // 60Hz 屏 + 60fps（含 64Hz 误测）
+        if (!_near1 && Math.abs(_r - Math.round(_r)) > 0.08) {
+          var _snap = Math.min(capF, (typeof __devCapStepHz === 'function') ? __devCapStepHz(_hz) : _f, 120);
+          if (_snap > _f) { try { console.log('hq: 帧率 ' + _f + ' 与屏幕 ' + _hz + 'Hz 不整除 → 起步改 ' + _snap + 'fps'); } catch (e1) { } _f = _snap; }
+        }
+      }
+    } catch (e2) { }
     HQMODE.autoStartFps = _f;
     // 发送宽度：第一版自动画质**只管帧率/码率，宽度沿用上次**（平板因此一直是 2560）。
     // 现在跟着设备能力一起定（只在这里下发，用户手动选宽度仍然优先）。
@@ -4470,7 +4486,9 @@ async function startH264() {
   h264.pendingFrames = [];
   h264.frames = 0;
   h264.fps = 0; h264.fpsAt = Date.now(); h264.fpsN = 0;
-  h264.decoder = new VideoDecoder({
+  // 2026-11-17：解码器抽成工厂函数 —— 服务端重发 h264-init（编码器重启 / 热换分辨率 / 部署）
+  // 时必须能重建解码器，否则 configure() 二次调用抛 InvalidStateError 会被误判成"HEVC 不行"。
+  const _mkDecoder = function () { return new VideoDecoder({
     output: function (frame) {
       if (h264.useTrack && h264.writer) {
         try {
@@ -4528,7 +4546,8 @@ async function startH264() {
       setNote('高清连续解码失败，已切到低频画面: ' + ((e && e.message) || ''), 8000);
       startMjpeg();
     }
-  });
+  }); };
+  h264.decoder = _mkDecoder();
   const connectWs = () => {  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   // 2026-11-17（WS+HEVC 诊断）：走 WebSocket 时不会产生 [wc264-diag]（那套是 WebRTC 的），
   // 平板上的 HEVC 到底解成什么样就完全看不见。每 30 秒上报一条精简诊断（服务端照样打
@@ -4545,6 +4564,13 @@ async function startH264() {
       let m = null;
       try { m = JSON.parse(ev.data); } catch (e) { }
       if (m && m.type === 'h264-init') {
+        // 2026-11-17（编码器/服务端重启踩到的坑）：服务端在**编码器重启**（换分辨率、故障重启、
+        // 部署重启）时会给所有已连接客户端**重发一次 h264-init**。而 VideoDecoder 一旦 configure
+        // 过，再 configure 会抛 InvalidStateError → 被下面的 catch 判成"这条通道的 HEVC 不行"
+        // → 无谓地回落到 WebRTC（用户看到画面断一下、模式也变了）。
+        // 正确做法：来了新的参数集就**重建解码器**（close → new → configure）。
+        if (h264.decoder && h264.decoder.state !== 'closed') { try { h264.decoder.close(); } catch (e0) { } }
+        h264.decoder = (typeof _mkDecoder === 'function') ? _mkDecoder() : h264.decoder;
         let desc = null;
         try { desc = Uint8Array.from(atob(m.description), function (c) { return c.charCodeAt(0); }); } catch (e) { desc = null; }
         try {
@@ -4621,11 +4647,27 @@ async function startH264() {
     // 结果是一串 "Cannot call 'decode' on a closed codec" —— 被误判成"HEVC 解不了"再回落一次。
     // 这里按解码器状态硬挡：不是 configured 就直接丢帧。
     try { if (!h264.decoder || h264.decoder.state !== 'configured') return; } catch (e) { return; }
-    const ts = new DataView(ev.data).getInt32(0);
-    const key = buf[4] === 1;
+    // 2026-11-17（时间戳展开）：服务端发的是"单调 µs 的低 32 位"。直接当有符号数用，会在回绕
+    // （71 分钟）或编码器重启（计数归零）时突然变成很大的负数 / 倒退。播放端是按时间戳算帧时长的，
+    // 倒退一下就会被判成"这帧早了/晚了" → 丢帧或缓冲抖动。这里展开成**永不倒退**的时间轴。
+    const _tsRaw = new DataView(ev.data).getUint32(0);
+    if (h264.tsUnwrapped == null) { h264.tsUnwrapped = _tsRaw; h264.tsLast = _tsRaw; }
+    else {
+      let _d = (_tsRaw - h264.tsLast) >>> 0;
+      if (_d > 0x40000000) _d = 0;            // 倒退/重启：不前进，别让时间轴往回走
+      h264.tsUnwrapped += _d;
+      h264.tsLast = _tsRaw;
+    }
+    const ts = h264.tsUnwrapped;
+    // 2026-11-17（花屏）：帧头 flags 的 bit0=关键帧，bit1=**服务端在这帧之前丢过帧**。
+    // 服务端既然丢过帧，后面这些 delta 帧的参考帧就缺了（解出来是花屏），所以先别喂，
+    // 等下一个关键帧再继续 —— 和服务端"gap 期间只发关键帧"是双保险。
+    const _flags = buf[4];
+    const key = (_flags & 1) === 1;
+    if (_flags & 2) { h264.needKey = true; h264.gapN = (h264.gapN || 0) + 1; }
     // 2026-11-17（真 bug）：configure()/flush() 之后解码器要求第一帧必须是关键帧，
     // 否则抛 "A key frame is required after configure() or flush()"。实时流连上的瞬间多半是
-    // delta 帧 —— 等关键帧之前全部丢掉（关键帧间隔 0.5s，最多等半秒）。
+    // delta 帧 —— 等关键帧之前全部丢掉（关键帧间隔 2 秒，服务端连上时会立刻按需给一个 IDR）。
     if (h264.needKey) {
       if (!key) return;
       h264.needKey = false;
@@ -4957,7 +4999,9 @@ const PCM_RING = {
   target: 48000 * 2 * 0.14,
   soft: 48000 * 2 * 0.26,
   hard: 48000 * 2 * 0.40,
-  trimSkip: 0, trimDup: 0, underruns: 0, hardDrops: 0
+  trimSkip: 0, trimDup: 0, underruns: 0, hardDrops: 0,
+  // 2026-11-17（爆音）：欠载/回收都不要再"硬切波形"，记着上一个输出采样做淡入淡出
+  lastL: 0, lastR: 0, xfade: 0
 };
 
 function pcmReset() {
@@ -4983,6 +5027,7 @@ function pcmPush(f32) {
     const drop = (R.avail - R.hard + 1) & ~1;
     R.rd = (R.rd + drop) % cap; R.avail -= drop;
     R.hardDrops++;
+    R.xfade = 64;   // 硬丢一大段 → 交叉淡化，别硬切
   }
   if (R.avail >= R.target) R.playing = true;
 }
@@ -5053,7 +5098,14 @@ async function startPcmAudio() {
       const l = ev.outputBuffer.getChannelData(0), r = ev.outputBuffer.getChannelData(1);
       const frames = l.length, need = frames * 2, R = PCM_RING, cap = R.cap;
       if (!R.playing || R.avail < need) {
-        l.fill(0); r.fill(0);
+        // 2026-11-17（爆音）：原来 l.fill(0) 是**硬切**——波形从某个非零值瞬间跳 0，
+        // 听起来就是"咔哒/爆音"。现在从上一块最后一个采样在 1.3ms 内线性淡到 0。
+        const pl = R.lastL || 0, pr = R.lastR || 0, RAMP = 64;
+        for (let i = 0; i < frames; i++) {
+          const g = i < RAMP ? (1 - i / RAMP) : 0;
+          l[i] = pl * g; r[i] = pr * g;
+        }
+        R.lastL = 0; R.lastR = 0; R.xfade = RAMP;
         if (R.playing) R.underruns++;
         if (window.__pcm) window.__pcm.stat = { playing: R.playing, availMs: Math.round(R.avail / 96) };
         return;
@@ -5068,6 +5120,7 @@ async function startPcmAudio() {
         const dropSamples = Math.min(over, 48000 * 2 * 0.04);
         const dropEven = dropSamples & ~1;
         R.rd = (R.rd + dropEven) % cap; R.avail -= dropEven; R.trimSkip++;
+        R.xfade = 64;   // 跳了 40ms：交叉淡化盖住断口（原来这里就是一次明显"嗒"）
       } else if (over > 0) {
         // 目标附近：1 帧/块慢速微调（0.1%，听不出来）
         if ((R.trimSkip++ % 8) === 0) { R.rd = (R.rd + 2) % cap; R.avail -= 2; }
@@ -5075,12 +5128,22 @@ async function startPcmAudio() {
         // 比目标少 50ms 以上：本块最后 1 帧重复（拉长 20.8µs）
         dupLast = true; R.trimDup++;
       }
-      let prevL = 0, prevR = 0;
+      // 2026-11-17（爆音）：回收/重锚会让读指针**跳变**，跳变处同样是波形断口。
+      // 跳完给一个 ~0.7ms 的交叉淡化（上次输出值 → 新数据），把断口盖住。
+      let prevL = R.lastL || 0, prevR = R.lastR || 0;
+      const _pl0 = prevL, _pr0 = prevR, _xf = Math.max(0, R.xfade | 0);
+      R.xfade = 0;
       for (let i = 0; i < frames; i++) {
         const sl = R.data[R.rd], sr = R.data[(R.rd + 1) % cap];
         R.rd = (R.rd + 2) % cap;
-        l[i] = sl; r[i] = sr; prevL = sl; prevR = sr;
+        if (i < _xf) {
+          const g = i / _xf;
+          l[i] = _pl0 * (1 - g) + sl * g;
+          r[i] = _pr0 * (1 - g) + sr * g;
+        } else { l[i] = sl; r[i] = sr; }
+        prevL = sl; prevR = sr;
       }
+      R.lastL = prevL; R.lastR = prevR;
       R.avail -= need;
       if (dupLast) { l[frames - 1] = prevL; r[frames - 1] = prevR; }
       if (window.__pcm) window.__pcm.stat = { playing: R.playing, availMs: Math.round(R.avail / 96), sk: R.trimSkip, dp: R.trimDup, ur: R.underruns, hd: R.hardDrops };
@@ -6561,24 +6624,21 @@ async function pollStats() {
     const t0 = performance.now();
     const r = await fetch('/health?s=' + SID, { cache: 'no-store' });
     const t = await r.text();
-    // 2026-11-17：服务端 /health 带 pv=<页面版本>。装到主屏幕/长期开着的页面不会自己更新，
-    // 这里发现版本不一致就自动刷新一次（页面可见且最近 8 秒没输入才刷，避免打断操作）。
+    // 2026-11-17（Service Worker 卡旧页面 → 已确认并修复的根因）：
+    // 装到主屏幕的页面**启动地址不带 ?k=**，靠 Service Worker 缓存的外壳里内嵌的密钥鉴权。
+    // 于是 location.reload() 会 401 → SW 命中 401 就把**旧外壳**吐回来 → 永远停在旧页面
+    // （实测：服务端已经是新版本，平板还在旧版本，我的修复根本没到设备）。
+    // 现在刷新一律**带上密钥 + 新版本号**，强制走鉴权拿到真页面（SW 顺手把外壳也换成新的）。
     try {
       var _pvm = /(?:^| )pv=([0-9][0-9.\-]+)/.exec(t);
       if (_pvm && _pvm[1] && _pvm[1] !== PA_PAGE_VER && document.visibilityState === 'visible') {
         if (Date.now() - lastInputAt > 8000 && !window.__paReloading) {
           window.__paReloading = 1;
-          setTimeout(function () { location.reload(); }, 600);
-        }
-      }
-    } catch (e) { }
-    // 2026-11-17：服务端 /health 带 pv=<页面版本>。装到主屏幕/长期开着的页面不会自己更新，
-    // 这里发现版本不一致就自动刷新一次（只在页面可见且最近 8 秒没输入时，避免打断操作）。
-    try {
-      const _m = /(?:^| )pv=([0-9][0-9.\-]+)/.exec(t);
-      if (_m && _m[1] && _m[1] !== PA_PAGE_VER && document.visibilityState === 'visible') {
-        if (Date.now() - lastInputAt > 8000) {
-          if (!window.__paReloading) { window.__paReloading = 1; setTimeout(() => location.reload(), 600); }
+          setTimeout(function () {
+            try {
+              location.replace(location.pathname + '?k=' + encodeURIComponent(KEY) + '&v=' + encodeURIComponent(PA_PAGE_VER));
+            } catch (e2) { location.reload(); }
+          }, 600);
         }
       }
     } catch (e) { }
@@ -11670,7 +11730,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.51';
+export const PAGE_VER = '2026-11-17.52';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

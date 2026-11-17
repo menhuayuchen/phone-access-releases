@@ -45,6 +45,14 @@ class NvEncSpike
     const uint NV_ENC_PIC_FLAG_FORCEIDR = 0x2;
     const uint NV_ENC_PIC_FLAG_OUTPUT_SPSPPS = 0x10;
 
+    // 2026-11-17（又顺又卡根因）：关键帧间隔原来取 fps/2（= 0.5 秒），实测 1920x1200 HEVC 的 IDR
+    // 平均 **1011KB**（VBV 给了 2 秒，RC 敢一次吐 8Mbit），26 秒里 52 个关键帧吃掉 **54% 的全部字节**。
+    // 后果：TCP 队头阻塞 → 每 0.5 秒画面"噎住" 100~200ms（用户说的"又顺又卡"），
+    // 并且单帧超过服务端 1MB 发送阈值就整帧丢 → P 帧参考链断裂 → 花屏。
+    // 现在：① 关键帧间隔 2 秒；② VBV 从"2 秒"收到 250ms，IDR 体积被压回 1/8 量级。
+    const int GOP_SEC = 2;          // 周期关键帧间隔（秒）
+    const int VBV_DIV = 4;          // VBV = kbps/4 位 = 250ms 的预算
+
     static Guid GUID_CODEC_HEVC = new Guid("790cdc88-4522-4d7b-9425-bda9975f7603");
     static Guid GUID_PROFILE_HEVC_MAIN = new Guid("b514c39a-b55b-40fa-878f-f1253b4dfdec");
     static Guid GUID_PRESET_P1 = new Guid("fc0a8d3e-45f8-4cf8-80c7-298871590ebf");
@@ -383,12 +391,13 @@ class NvEncSpike
                 int offGop = (int)Marshal.OffsetOf(typeof(ConfigHead), "gopLength");
                 int offFip = (int)Marshal.OffsetOf(typeof(ConfigHead), "frameIntervalP");
 
-                Marshal.WriteInt32(configBuf, offGop, Math.Max(1, fps / 2));
+                // 2026-11-17：GOP 从 fps/2（0.5s）改成 fps*GOP_SEC（2s）；VBV 从 2 秒收到 250ms。
+                Marshal.WriteInt32(configBuf, offGop, Math.Max(1, fps * GOP_SEC));
                 Marshal.WriteInt32(configBuf, offFip, 1);
                 Marshal.WriteInt32(configBuf, offRc + offRcm, cbr ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR);
                 Marshal.WriteInt32(configBuf, offRc + offAvg, kbps * 1000);
-                Marshal.WriteInt32(configBuf, offRc + offMax, (int)(kbps * 1000L * 3 / 2));
-                Marshal.WriteInt32(configBuf, offRc + offVbv, (int)(kbps * 1000L * 2));
+                Marshal.WriteInt32(configBuf, offRc + offMax, (int)(kbps * 1000L * 13 / 10));
+                Marshal.WriteInt32(configBuf, offRc + offVbv, VbvBits(kbps));
 
                 IntPtr initBuf = Marshal.AllocHGlobal(4096);
                 try
@@ -564,9 +573,16 @@ class NvEncSpike
                 int offAvg = (int)Marshal.OffsetOf(typeof(RcParamsHead), "averageBitRate");
                 int offMax = (int)Marshal.OffsetOf(typeof(RcParamsHead), "maxBitRate");
                 int offVbv = (int)Marshal.OffsetOf(typeof(RcParamsHead), "vbvBufferSize");
+                int offGop = (int)Marshal.OffsetOf(typeof(ConfigHead), "gopLength");
                 Marshal.WriteInt32(configBufKeep, offRc + offAvg, kbpsNew * 1000);
-                Marshal.WriteInt32(configBufKeep, offRc + offMax, (int)(kbpsNew * 1000L * 3 / 2));
-                Marshal.WriteInt32(configBufKeep, offRc + offVbv, (int)(kbpsNew * 1000L * 2));
+                Marshal.WriteInt32(configBufKeep, offRc + offMax, (int)(kbpsNew * 1000L * 13 / 10));
+                Marshal.WriteInt32(configBufKeep, offRc + offVbv, VbvBits(kbpsNew));
+                // 2026-11-17（实测踩到）：**GOP 长度不能在热更新里改** —— NVENC 直接拒绝整个
+                // reconfigure（rc=8 "Reconfiguration of GOP length / number of B-frames not supported"），
+                // 于是连码率/帧率都一起不生效。GOP 保持初始化时的值（按初始 fps 算），
+                // 周期关键帧由主循环按 forceIdr 自己控（那里会跟 fps 走）。
+                // 2026-11-17（热更新 fps 之前只改了 curFps，出帧节奏用的还是构造时的 fps → 帧率根本
+                // 没变，而 RC 被告知了新的 fps，于是被喂 4 倍帧率、码率失控到 3 倍）。现在两处一起改。
 
                 IntPtr rc = Marshal.AllocHGlobal(2048);
                 try
@@ -599,6 +615,9 @@ class NvEncSpike
                     if (ret == NV_ENC_SUCCESS)
                     {
                         curFps = fpsNew; curKbps = kbpsNew;
+                        // 2026-11-17：**出帧节奏才是 fps 的唯一真相**。主循环读的是 fps，
+                        // 以前这里只写 curFps → 服务端"热更新到 30fps"对实际出帧毫无影响（实测仍 118.7fps）。
+                        fps = fpsNew;
                         Console.Error.WriteLine("[s" + idx + "] reconfigure ok kbps=" + kbpsNew + " fps=" + fpsNew + "（未重启）");
                     }
                     else Console.Error.WriteLine("[s" + idx + "] reconfigure rc=" + ret + " " + LastErr());
@@ -983,12 +1002,20 @@ class NvEncSpike
         var proc = Process.GetCurrentProcess();
         var cpu0 = proc.TotalProcessorTime;
         bool haveScaled = false;
+        // 2026-11-17：节拍改成每圈重算 —— 热更新 fps 之后（例如 120→90）采集循环必须跟着变，
+        // 否则从 30 升到 120 时会被固定成 30fps 的旧节拍卡住。
         int baseInterval = Math.Max(1, 1000 / Math.Max(1, encs[0].fps));
         var statsOn = Environment.GetEnvironmentVariable("NVENC_STATS") == "1";
 
         while (sw.Elapsed.TotalSeconds < seconds)
         {
             long loopStart = sw.ElapsedMilliseconds;
+            // 两路 fps 可能不同：取**最快那一路**的间隔当采集节拍（多醒几次不花钱，少醒了会掉帧）
+            {
+                int bi = int.MaxValue;
+                foreach (var e in encs) { int iv = Math.Max(1, 1000 / Math.Max(1, e.fps)); if (iv < bi) bi = iv; }
+                if (bi != int.MaxValue) baseInterval = bi;
+            }
 
             // 1) 采集（一次）
             SharpDX.DXGI.Resource res = null;
@@ -1031,8 +1058,17 @@ class NvEncSpike
                         bool dueE = (nowMs - e.lastEncodeAt) >= (intervalE - 2);
                         if (!dueE) continue;
                         e.lastEncodeAt = nowMs;
-                        long ts = e.frames * 1000L * 1000L / Math.Max(1, e.fps);
-                        bool forceIdr = e.forceKeyNext || (e.frames % Math.Max(1, e.fps / 2) == 0);
+                        // 2026-11-17：时间戳用**真实时刻**（µs），不再用 frames*1e6/fps。
+                        // 后者有两个毛病：① 实际出帧节奏与名义 fps 差 1% 时，媒体时钟就越漂越远
+                        // （实测比值 1.01，播放端按时间戳算帧时长 → 久了就会积压/丢帧）；
+                        // ② fps 热更新会让同一个 frames 算出跳变的时间戳。
+                        // 用真实经过时间：单调、和墙钟完全一致、fps 怎么变都连续。
+                        // 32 位回绕（71 分钟一次）由客户端展开处理（见 page.mjs 的 tsUnwrapped）。
+                        long ts = sw.Elapsed.Ticks / 10;
+                        // 2026-11-17：周期关键帧从 fps/2（0.5 秒）改成 fps*GOP_SEC（2 秒）。
+                        // 0.5 秒一个 IDR 让关键帧吃掉了 54% 的带宽（实测每个 ~1011KB），
+                        // 是"又顺又卡"和"小范围花屏"的主因。按需关键帧（forceKeyNext）不变。
+                        bool forceIdr = e.forceKeyNext || (e.frames % Math.Max(1, e.fps * GOP_SEC) == 0);
                         if (e.forceKeyNext) e.forceKeyNext = false;
                         byte[] annexb = e.Encode(forceIdr, ts);
                         if (annexb != null) EmitFrame(e, annexb, ts);
@@ -1076,9 +1112,18 @@ class NvEncSpike
     }
 
     static void Zero(IntPtr p, int n)
-    {
-        byte[] z = new byte[n];
+    {        byte[] z = new byte[n];
         Marshal.Copy(z, 0, p, n);
+    }
+
+    // VBV 缓冲（单位 bit）。原来是 2 秒（kbps*1000*2），太大：RC 允许单帧一次吐 2 秒的预算，
+    // 于是每个 IDR 长到 ~1MB，在 TCP 上等于"每 0.5 秒卡 100~200ms"。
+    // 250ms 既能吸收场景切换，又能把单帧最大体积压回 1/8。
+    static int VbvBits(int kbps)
+    {
+        int v = (int)(kbps * 1000L / VBV_DIV);
+        if (v < 200000) v = 200000;                 // 下限 200kbit，避免极低码率下 VBV 太小
+        return v;
     }
 
     static void Copy(IntPtr src, IntPtr dst, int n)

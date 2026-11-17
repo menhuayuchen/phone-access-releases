@@ -1015,14 +1015,53 @@ function h264ExtractSamples(moof, mdat, kind) {
   }
   return out;
 }
+// 2026-11-17（花屏根因）：WS 发送侧原来 `bufferedAmount > 1MB` 就 **静默丢帧**——
+// 丢掉的还是 P 帧，后面的帧全缺参考帧，接收端从这一帧起一直花屏到下一个关键帧（原来是 0.5 秒一个，
+// 现在关键帧改成 2 秒，更不能这么丢）。而且 1MB 这个阈值本身就意味着"先攒 1MB 延迟再丢"。
+// 现在的规则（和 WebRTC 那条路 2026-11-21 定下的"丢帧必须让侧车等关键帧"一致）：
+//   ① 阈值降到 256KB（约 80ms 的排队）；
+//   ② 一旦丢帧，这一路进入 **gap 状态**：后续 delta 帧全部不发，只等关键帧；
+//   ③ 同时（限频 400ms）让编码器立刻吐一个 IDR，别让用户等满一个 GOP；
+//   ④ 关键帧允许穿过阈值（否则"缓冲高 → 不发达标关键帧 → 又要再等一个 GOP"会锁死）；
+//   ⑤ 计数进 /h264-status 的 wsDrops / wsGaps，以后能直接看还发不发生。
+const H264_WS_HIGH = 256 * 1024;
+let h264WsDropCount = 0;      // 因为客户端跟不上而丢掉的帧数
+let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数
+let h264WsKeyReqAt = 0;       // 上次向编码器请求 IDR 的时刻（限频用）
+
+function h264WsNeedKey(ws) {
+  try {
+    const now = Date.now();
+    if (now - h264WsKeyReqAt < 400) return;
+    h264WsKeyReqAt = now;
+    if (h264.proc && h264.proc.__native && h264.proc.stdin) {
+      const which = (h264.dualMode && ws.__stream === 2) ? 2 : 1;
+      h264.proc.stdin.write('{"key":' + which + '}\n');
+    }
+    // ffmpeg 路径没有 stdin 关键帧请求（它的 GOP/irMs 自己管）：不做，靠原生编码器的按需 IDR。
+  } catch { }
+}
 function h264SendFrame(ws, tsUs, key, data) {
-  if (ws.bufferedAmount > 1024 * 1024) return;
+  if (ws.__gap) {
+    // 等关键帧期间：delta 帧一律不发（发了就是花屏）
+    if (!key) { h264WsDropCount++; return; }
+  } else if (ws.bufferedAmount > H264_WS_HIGH) {
+    ws.__gap = true;
+    ws.__gapAt = Date.now();
+    h264WsGapCount++;
+    h264WsDropCount++;
+    h264WsNeedKey(ws);
+    return;
+  }
   try {
     const head = Buffer.alloc(9);
-    head.writeInt32BE(tsUs, 0);
-    head[4] = key ? 1 : 0;
+    head.writeUInt32BE(Math.max(0, Math.floor(Number(tsUs) || 0)) >>> 0, 0);   // 无符号：单调 µs 的低 32 位
+    // bit0=关键帧，bit1=这一帧之前丢过（接收端据此立刻等关键帧，双保险）
+    head[4] = (key ? 1 : 0) | (ws.__gap ? 2 : 0);
     head.writeUInt32BE(data.length, 5);
     ws.send(Buffer.concat([head, data]), { binary: true });
+    ws.__gap = false;
+    ws.__gapAt = 0;
   } catch { }
 }
 function processH264Buffer() {
@@ -1450,7 +1489,7 @@ function h264AttachNative(proc) {
     while (buf.length - off >= hdr) {
       const sid = h264.dualMode ? buf[off] : 0;
       const base = h264.dualMode ? off + 1 : off;
-      const ts = buf.readInt32BE(base);
+      const ts = buf.readUInt32BE(base);   // 2026-11-17：无符号（单调 µs 的低 32 位，回绕交给客户端展开）
       const key = buf[base + 4] === 1;
       const len = buf.readUInt32BE(base + 5);
       if (len <= 0 || len > 32 * 1024 * 1024) { buf = Buffer.alloc(0); break; }
@@ -1459,6 +1498,11 @@ function h264AttachNative(proc) {
       off += hdr + len;
       h264.frames++;
       if (h264.dualMode) { if (sid === 2) h264.frames2 = (h264.frames2 | 0) + 1; else h264.frames1 = (h264.frames1 | 0) + 1; }
+      // 2026-11-17：关键帧体积统计原来只在 RTC 侧的 feed264() 里做，WS+原生编码器这条主路
+      // 一直是空的（/h264-status 的 kf 恒为 0）。主路才是现在真正在用的那条，这里补上（只算流 1）。
+      if (!h264.dualMode || sid !== 2) {
+        try { kfBuf.push({ kb: data.length / 1024, key: !!key }); if (kfBuf.length > 4000) kfBuf.shift(); } catch { }
+      }
       h264.tsUs = ts;
       h264.lastFrameAt = Date.now();
       for (const ws of h264.clients) {
@@ -3498,12 +3542,17 @@ setInterval(() => {
 // WebRTC 那条音频轨只在「流畅」模式存在，清晰模式没有 <video>，所以单独开一条路。
 const audioClients = new Set();
 const audioWss = new WebSocketServer({ noServer: true });
+// 2026-11-17（爆音排查）：被发送侧丢掉的音频块数（进 /h264-status 的 audioDropChunks）
+let audioDropChunks = 0;
 
 function audioPush(pcm) {
   if (!audioClients.size) return;
   for (const ws of audioClients) {
     if (ws.readyState !== 1) continue;
-    if (ws.bufferedAmount > 256 * 1024) continue;   // 客户端跟不上就丢，保证延迟不越攒越大
+    // 2026-11-17（爆音）：原来是 256KB ≈ 1.37 秒音频 —— 触发时一次性丢掉 1.37 秒，
+    // 听感就是一声很响的"咔"。降到 64KB（≈340ms）后它只在真卡住时才动，
+    // 而且客户端环形缓冲会把这 340ms 慢慢吃掉，不会有整段断口。
+    if (ws.bufferedAmount > 64 * 1024) { audioDropChunks++; continue; }
     try { ws.send(pcm, { binary: true }); } catch { }
   }
 }
@@ -3916,7 +3965,10 @@ function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) 
       socket.destroy();
       return;
     }
-    audioWss.handleUpgrade(req, socket, head, (ws) => audioWss.emit('connection', ws, req));
+    // 2026-11-17（爆音）：音频块只有 1920B/10ms，绝不能吃 Nagle 攒包 —— 攒一次就是十几毫秒的
+    // 抖动，客户端环形缓冲一欠载就是"咔"。视频那条 WS 早就 setNoDelay 了，音频这条漏了。
+    try { socket.setNoDelay(true); } catch { }
+    audioWss.handleUpgrade(req, socket, head, (ws) => { try { ws._socket.setNoDelay(true); } catch { } audioWss.emit('connection', ws, req); });
   });
   if (__audioWsConnBound) return;
   __audioWsConnBound = true;
@@ -8498,6 +8550,9 @@ async function handler(req, res) {
       // 这里均匀而手机端 cad 成簇 → 问题在侧车发送或浏览器接收侧。
       touchMs: (function(){ try { const s = TOUCH_PROBE.samples; if (!s.length) return null; const a = s.slice().sort((x,y)=>x-y); return { n: s.length, p50: a[Math.floor(a.length*0.5)], p90: a[Math.floor(a.length*0.9)], max: a[a.length-1] }; } catch { return null; } })(),
     feedCad: feedCad,
+      // 2026-11-17（又顺又卡/花屏）：WS 发送侧因为"客户端跟不上"而丢的帧数、触发"等关键帧"的次数，
+      // 以及音频发送侧丢的块数。这三个数应当长期为 0；涨了就说明链路真的撑不住当前码率。
+      wsDrops: h264WsDropCount, wsGaps: h264WsGapCount, audioDropChunks: audioDropChunks,
       // 2026-11-10（1.0.21）：设备审查等级（good/basic/fallback）与它的画质上限
       device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
       lastError: h264.lastError
@@ -9301,12 +9356,38 @@ async function handler(req, res) {
       "  // 只接管页面；清旧缓存放在 install 且仅在成功缓存新外壳后做（见上）。",
       "  e.waitUntil((async () => { try { await self.clients.claim(); } catch (x) {} })());",
       "});",
+      // 2026-11-17（设备永远停在旧页面 → 已确认的根因）：装到主屏幕 / 用安卓壳打开时，导航请求
+      // **不带 ?k=** → 服务端 401 → 这里只能吐缓存里的旧外壳 → 设备永远停在旧版本
+      // （实测：服务端已是新版本，平板跑的还是旧页面，CSS/音频/花屏修复根本没到设备）。
+      // 缓存的外壳 HTML 里本来就内嵌密钥，所以这里把它取回来补到导航请求上，
+      // 让设备能真正拿到新页面；取不到就保持原行为（不影响任何已有能力）。
+      "async function shellKey() {",
+      "  try {",
+      "    const ks = await caches.keys();",
+      "    for (const k of ks) {",
+      "      const c = await caches.open(k);",
+      "      const hit = await c.match('/', { ignoreSearch: true });",
+      "      if (!hit) continue;",
+      "      const m = /KEY\\s*=\\s*\"([0-9a-f]{16,})\"/.exec(await hit.text());",
+      "      if (m) return m[1];",
+      "    }",
+      "  } catch (x) {}",
+      "  return '';",
+      "}",
       "self.addEventListener('fetch', (e) => {",
       "  const req = e.request;",
       "  if (req.mode !== 'navigate') return;   // 只接管页面本身",
       "  e.respondWith((async () => {",
+      "    let url = req.url;",
       "    try {",
-      "      const fresh = await fetch(req, { cache: 'no-store' });",
+      "      const u = new URL(req.url);",
+      "      if (!u.searchParams.get('k')) {",
+      "        const k = await shellKey();",
+      "        if (k) { u.searchParams.set('k', k); url = u.toString(); }",
+      "      }",
+      "    } catch (x) {}",
+      "    try {",
+      "      const fresh = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });",
       "      if (fresh && fresh.ok) { try { const c = await caches.open(CACHE); await c.put('/', fresh.clone()); } catch (e2) {} }",
       "      // 装出来的 App 打开 / 时可能没带 k、也没 cookie（服务端 401）：用缓存的外壳兜底，",
       "      // 外壳 HTML 里内嵌了密钥，页面自己能完成鉴权。",
