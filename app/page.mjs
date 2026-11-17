@@ -150,7 +150,10 @@ body.mouse-real #overlay, body.mouse-real #vid, body.mouse-real #stage, body.mou
   #hud { font-size: 11px !important; }
 }
 @media (max-width: 960px) {
-  #hud { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 2026-11-17（数值显示不全）：原来 nowrap + ellipsis 会把长数值截成 "…"，
+     而且 #stat 被隐藏后模式标签也看不到。改成允许换行（通常仍是一行），
+     每个模式的 HUD 自己带"模式+编码"前缀。 */
+  #hud { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.35; }
 }
 @media (max-width: 960px) {
   /* 2026-11-05 修：原来是 flex-wrap:nowrap + overflow:visible，窄屏（手机竖屏）时
@@ -158,7 +161,7 @@ body.mouse-real #overlay, body.mouse-real #vid, body.mouse-real #stage, body.mou
      同时把占位的 spacer 隐藏（#stat 已隐藏、#hud 已 fixed），避免多余空行。 */
   #stat { display: none !important; }
   #hint { display: none !important; }
-  #hud { position: fixed; left: 8px; bottom: 8px; z-index: 9998; max-width: 92vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px !important; background: rgba(0,0,0,.55); padding: 3px 6px; border-radius: 6px; }
+  #hud { position: fixed; left: 8px; bottom: 8px; z-index: 9998; max-width: 92vw; overflow: visible; text-overflow: clip; white-space: normal; line-height: 1.35; font-size: 10px !important; background: rgba(0,0,0,.55); padding: 3px 6px; border-radius: 6px; }
 }
 @media (max-width: 480px) {
   /* 更窄的竖屏手机：按钮和间距再收一点，保证两行内放得下 */
@@ -3820,7 +3823,8 @@ async function rtc264Stats() {
     // 2026-11-12（用户要求）：顶部数值只留"用户看得懂"的：连接方式 · 分辨率 · 帧率 · 码率 · 缓冲。
     // 原来尾巴上还挂着 autoqTag() 和 _fitTag（[画…]{RTP-TF/MSTP/VD/OC/VF} hw=… 这类调试信息），
     // 手机上根本看不懂，全部去掉；需要排查就看 [wc264-diag] 日志。
-    RTC264.hudText = 'WebRTC264 ' + (R.codec === 'hevc' ? 'HEVC ' : '') + how + ' · ' + res + ' · ' + fpsTxt
+    // 2026-11-17：统一口径（手机端换行不丢字段）：HEVC/H.264 直连|中继 · 分辨率 · fps · M · 缓Nms
+    RTC264.hudText = (R.codec === 'hevc' ? 'HEVC' : 'H.264') + ' ' + how + ' · ' + res + ' · ' + fpsTxt
       + (mbpsTxt ? ' · ' + mbpsTxt : '')
       + ' · 缓' + ((_wcBufOverride >= 0 ? _wcBufOverride : bufMs)) + 'ms' + (_wcBufOverride >= 0 ? '(WC)' : '');
     // 2026-11-10：把 WebCodecs 接收端的健康度也放进来（桌面排查用，手机上看不到 #stat）：
@@ -4304,8 +4308,13 @@ function updateWsHud() {
     const fps = Number(h264.fps) || 0;
     // 2026-11-17：标签跟着**实际 codec** 走（以前写死 H.264，WS+HEVC 时误导排障）
     const _codecTag = (String(h264.codec || '').toLowerCase() === 'hevc') ? 'HEVC' : 'H.264';
-    hud.textContent = _codecTag + (window.__paNativeEncoder ? ' 零拷贝 · ' : ' 直连 · ') + ((h264.stream === 2) ? '流2 · ' : '') + (w && h ? (w + 'x' + h) : '连接中') + ' · '
-      + (fps > 0.05 ? fps.toFixed(1) + ' fps' : '…') + (mbps > 0 ? ' · ' + mbps.toFixed(1) + ' Mbps' : '');
+    // 2026-11-17：统一口径「模式/编码 · 分辨率 · 帧率 · 码率」，手机端换行也不丢字段
+    const _parts = [];
+    _parts.push(_codecTag + (window.__paNativeEncoder ? ' 零拷贝' : ' 直连') + ((h264.stream === 2) ? ' 流2' : ''));
+    _parts.push(w && h ? (w + '×' + h) : '连接中');
+    _parts.push(fps > 0.05 ? (Math.round(fps) + 'fps') : '…');
+    if (mbps > 0) _parts.push(mbps.toFixed(1) + 'M');
+    hud.textContent = _parts.join(' · ');
   } catch (e) { }
 }
 async function startH264() {
@@ -6657,11 +6666,11 @@ async function pollStats() {
     if (state.mode === 'raw') {
       paRawStatsTick();
       var _rs = PA_RAW_STATS;
-      hud.textContent = 'WebRTC 流畅 · ' + (_rs.w && _rs.h ? (_rs.w + '×' + _rs.h) : '—')
-        + ' · ' + (vfcFps > 0 ? vfcFps.toFixed(1) + ' fps' : '—')
-        + (_rs.mbps > 0 ? (' · ' + _rs.mbps.toFixed(1) + ' Mbps') : '')
-        + (peers ? ' · ' + peers[1] + ' 连接' : '')
-        + ' · 延迟 ' + rttMs + 'ms';
+      hud.textContent = 'WebRTC 流畅 · ' + (_rs.w && _rs.h ? (_rs.w + '×' + _rs.h) : '连接中')
+        + ' · ' + (vfcFps > 0 ? (Math.round(vfcFps) + 'fps') : '—')
+        + (_rs.mbps > 0 ? (' · ' + _rs.mbps.toFixed(1) + 'M') : '')
+        + (peers ? (' · ' + peers[1] + '路') : '')
+        + (rttMs > 0 ? (' · ' + rttMs + 'ms') : '');
     } else if (state.mode === 'h264' && RTC264.pc) {
       // WebRTC264 通道：HUD 显示真实的 RTC 状态（直连/中继、帧数、接收缓冲），
       // 不要再显示 WebCodecs 那套（RTC 模式下 h264.dispFps 是旧的，会误导成 20fps）
@@ -6675,26 +6684,31 @@ async function pollStats() {
       // 2026-11-17：WS 通道的 HUD 由 updateWsHud()（每秒、带分辨率/码率）写；
       // 这里以前每轮又写一遍简化版 → 两种格式来回闪（看起来数值乱跳）。刚写过就别动。
       if (Date.now() - (h264.hudAt || 0) >= 1500) {
-        hud.textContent = ((h264.useTrack ? (vid.videoWidth ? vid.videoWidth + '×' + vid.videoHeight : '—') : (h264.canvas && h264.canvas.width ? h264.canvas.width + '×' + h264.canvas.height : '—')))
-          + ' · ' + (h264.useTrack && h264.dispFps ? ('显示 ' + h264.dispFps.toFixed(1) + ' fps') : (h264.fps ? h264.fps.toFixed(1) + ' fps' : '解码中…'));
+        const _cw = (h264.useTrack ? (vid.videoWidth || 0) : (h264.canvas ? h264.canvas.width : 0));
+        const _chh = (h264.useTrack ? (vid.videoHeight || 0) : (h264.canvas ? h264.canvas.height : 0));
+        const _cf = (h264.useTrack && h264.dispFps) ? h264.dispFps : (h264.fps || 0);
+        hud.textContent = (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264')
+          + (window.__paNativeEncoder ? ' 零拷贝' : '')
+          + ' · ' + (_cw && _chh ? (_cw + '×' + _chh) : '连接中')
+          + ' · ' + (_cf > 0.05 ? (Math.round(_cf) + 'fps') : '解码中…');
       }
     } else if (state.lowBw) {
       
       // 兜底的低频画面：显示轮询参数，避免误读成视频帧率
-      hud.textContent = '省流量模式 · ' + Math.round(1000 / LOWBW_MS) + ' 帧/秒 · ' + lowBwWidth() + ' 宽 q45';
+      hud.textContent = '省流量 · ' + lowBwWidth() + '宽 · ' + Math.round(1000 / LOWBW_MS) + 'fps（操作时提速）· q45';
     } else {
       // 普通 MJPEG：out=服务端真正推给观看者的帧率，in=抓屏产出，drop10=最近 10 秒跳过的帧
       const capMs = cap ? Number(cap[1]) : 0;
       const capFps = capMs > 0 ? (1000 / capMs).toFixed(1) : '?';
       const dN = drop ? Number(drop[1]) : 0;
       
-      hud.textContent = 'MJPEG 低频 · ' + (out ? out[1] : '?') + ' fps'
-        + (inp ? '（抓屏 ' + inp[1] + '）' : '')
-        + ' · 上限 ' + capFps
-        + (streamW < 2560 ? ' · ' + streamW + ' 宽' : '')
-        + (rttMs > 0 ? ' · 延迟 ' + rttMs + 'ms' : '')
-        + (dN > 0 ? ' · 丢帧 ' + dN + '/10s' : '')
-        + (window.__uq ? (window.__uq.exhausted ? ' · 超清已用完·高清出图' : ' · 超清余 ' + fmtUq(window.__uq.remaining)) : '');
+      hud.textContent = 'MJPEG 低频 · ' + (out ? Math.round(Number(out[1])) : '?') + 'fps'
+        + (inp ? '（抓' + inp[1] + '）' : '')
+        + ' · 上限' + capFps
+        + (streamW > 0 ? ' · ' + streamW + '宽' : '')
+        + (rttMs > 0 ? ' · ' + rttMs + 'ms' : '')
+        + (dN > 0 ? ' · 丢帧' + dN + '/10s' : '')
+        + (window.__uq ? (window.__uq.exhausted ? ' · 超清已用完' : ' · 超清余 ' + fmtUq(window.__uq.remaining)) : '');
     }
   } catch (e) {
     hud.textContent = '';
@@ -11648,7 +11662,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.47';
+export const PAGE_VER = '2026-11-16.49';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
