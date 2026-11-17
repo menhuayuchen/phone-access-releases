@@ -1551,6 +1551,7 @@ function h264AttachNative(proc) {
       }
       h264.tsUs = ts;
       h264.lastFrameAt = Date.now();
+      touchProbeConsume();   // 触摸→编出这一帧的间隔（/h264-status 的 touchMs）
       for (const ws of h264.clients) {
         if (h264.dualMode && (ws.__stream === 2 ? 2 : 1) !== sid) continue;
         try { h264SendFrame(ws, ts, key, data); } catch { }
@@ -2171,6 +2172,28 @@ function spsPpsPrefix() {
 // （不含网络传输）。单指拖动时会连续出事件，取每段连续拖动的第一次事件做样本，
 // 避免同一次拖动里几十个事件反复计入。
 const TOUCH_PROBE = { at: 0, lastEventAt: 0, samples: [], acc: 0 };
+// 2026-11-17（延迟测量）：打点/结算抽成函数。
+// 以前打点只挂在 HTTP `/input`、结算只挂在 RTC 侧车的 feed264() —— 而现在的生产主路是
+// **WS 输入通道 + 原生编码器**，两条都不经过上面那两处，于是 /h264-status 的 touchMs 一直是空的。
+function touchProbeMark() {
+  try {
+    const t = Date.now();
+    if (t - TOUCH_PROBE.lastEventAt > 120) TOUCH_PROBE.at = t;   // 间隔 >120ms 视为新一段操作
+    TOUCH_PROBE.lastEventAt = t;
+  } catch { }
+}
+function touchProbeConsume() {
+  try {
+    if (!TOUCH_PROBE.at) return;
+    const d = Date.now() - TOUCH_PROBE.at;
+    TOUCH_PROBE.at = 0;
+    if (d >= 0 && d < 2000) {
+      TOUCH_PROBE.samples.push(d);
+      if (TOUCH_PROBE.samples.length > 200) TOUCH_PROBE.samples.shift();
+      TOUCH_PROBE.acc += d;
+    }
+  } catch { }
+}
 function feed264(key, data) {
   // 关键帧体积统计（5 秒窗口，见 kfStat）：编码器产出的每一帧都算，供"关键帧突发"对比。
   try {
@@ -3481,6 +3504,7 @@ function attachH264Ws(server, key) {
         const m = JSON.parse(s);
         if (!m || m.t !== 'in') return;
         const evs = Array.isArray(m.ev) ? m.ev : [];        const __bw = ++INPUT_BATCH;
+        touchProbeMark();
         for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __bw); }
         INPUT_STATS.ws += evs.length;
       } catch (e) { }
@@ -3532,6 +3556,7 @@ function attachInputWs(server, key) {
         const evs = Array.isArray(m.ev) ? m.ev : (m.t ? [m] : []);
         if (!evs.length) return;
         const __b = ++INPUT_BATCH;
+        touchProbeMark();
         for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); }
         INPUT_STATS.ws += evs.length;
       } catch { }
@@ -8431,6 +8456,9 @@ async function handler(req, res) {
           // fps 与 disp 一起看才知道丢帧在解码还是呈现（实测平板解码 87 / 呈现 72.8）。
           + ' disp=' + (Math.round((Number(m.dispFps) || 0) * 10) / 10)
           + ' ' + (m.useTrack ? 'track' : 'canvas') + ' gap=' + n(m.gapN) + ' pv=' + String(m.pv || '-')
+          // 2026-11-17（延迟测量）：lat=帧到达→上屏（解码+合成）；rtt=输入通道 ping/pong 往返。
+          + ' lat=' + (m.lat ? ((Math.round(m.lat.p50 * 10) / 10) + '/' + (Math.round(m.lat.p90 * 10) / 10) + 'ms') : '-')
+          + ' rtt=' + (m.rtt ? ((Math.round(m.rtt.p50 * 10) / 10) + 'ms') : '-')
           // 2026-11-11：手机端刷新节奏 vs 呈现节奏。判断"解码 120 只画 60"归谁。
           + ' raf=' + n(m.raf) + 'Hz 解=' + (Math.round((Number(m.decHz) || 0) * 10) / 10)
           + ' 画=' + (Math.round((Number(m.drawnHz) || 0) * 10) / 10)
@@ -8883,11 +8911,7 @@ async function handler(req, res) {
 
   if (url.pathname === '/input' && req.method === 'POST') {
     // 触屏反馈探针：只在"一段连续输入"的**第一个事件**打点（间隔 >120ms 视为新一段）
-    try {
-      const _t = Date.now();
-      if (_t - TOUCH_PROBE.lastEventAt > 120) TOUCH_PROBE.at = _t;
-      TOUCH_PROBE.lastEventAt = _t;
-    } catch { }
+    touchProbeMark();
     let body = '';
     req.on('data', (c) => { body += c; if (body.length > 64 * 1024) req.destroy(); });
     req.on('end', () => {

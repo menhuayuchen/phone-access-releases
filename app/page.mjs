@@ -4461,6 +4461,18 @@ async function startH264() {
         const tick = () => {
           if (myGen !== h264.gen || !h264.useTrack || state.mode !== 'h264') return;
           h264.dispN++;
+          // 2026-11-17（延迟测量）：从"这一帧的数据到达手机"到"它真正上屏"的时间差 = 解码 + 合成延迟。
+          // 只取最近 20 个样本，随 5 秒自报发出去（手机上没法开控制台，只能靠自报）。
+          try {
+            if (h264.arrAt) {
+              const _lat = performance.now() - h264.arrAt;
+              if (_lat >= 0 && _lat < 2000) {
+                h264.latBuf = h264.latBuf || [];
+                h264.latBuf.push(Math.round(_lat * 10) / 10);
+                if (h264.latBuf.length > 20) h264.latBuf.shift();
+              }
+            }
+          } catch (e0) { }
           const now = Date.now();
           if (now - h264.dispAt >= 1000) { h264.dispFps = h264.dispN * 1000 / (now - h264.dispAt); h264.dispN = 0; h264.dispAt = now; }
           if (myGen === h264.gen && state.mode === 'h264' && h264.useTrack) vid.requestVideoFrameCallback(tick);
@@ -4654,6 +4666,8 @@ async function startH264() {
     }
     const buf = new Uint8Array(ev.data);
     if (buf.length < 9) return;
+    // 2026-11-17（延迟测量）：这一帧到达手机的时刻。rVFC 上屏时会减掉它算出"解码+合成"延迟。
+    try { h264.arrAt = performance.now(); } catch (e0) { }
     if (!h264.configured) return;
     // 2026-11-17（平板实测踩到的竞态）：解码器可能已被关（切档/回落/重建），但旧 socket 还在喂帧，
     // 结果是一串 "Cannot call 'decode' on a closed codec" —— 被误判成"HEVC 解不了"再回落一次。
@@ -4818,6 +4832,22 @@ function ws264Diag() {
   dispFps: Math.round((Number(h264.useTrack ? h264.dispFps : h264.fps) || 0) * 10) / 10,
   useTrack: h264.useTrack ? 1 : 0,
   gapN: h264.gapN | 0,
+  // 2026-11-17（延迟测量）：lat = 帧到达→上屏（解码+合成）；rtt = 输入通道 ping/pong 往返。
+  // 端到端 ≈ rtt/2(输入上行) + 服务端 touchMs(触摸→编出帧) + 帧传输 + lat + 一个刷新周期。
+  lat: (function () {
+    try {
+      const a = (h264.latBuf || []).slice().sort(function (x, y) { return x - y; });
+      if (!a.length) return null;
+      return { n: a.length, p50: a[Math.floor(a.length * 0.5)], p90: a[Math.floor(a.length * 0.9)] };
+    } catch (e) { return null; }
+  })(),
+  rtt: (function () {
+    try {
+      const a = (window.__inRtt || []).slice().sort(function (x, y) { return x - y; });
+      if (!a.length) return null;
+      return { n: a.length, p50: a[Math.floor(a.length * 0.5)], p90: a[Math.floor(a.length * 0.9)] };
+    } catch (e) { return null; }
+  })(),
   // 2026-11-17（音质排障）：手机端音频缓冲水位/欠载/微调次数（手机上没法看控制台，靠这个观察）
   pcm: (function () {
     try {
@@ -5794,6 +5824,33 @@ function startInputWs() {
       paInWsTimer = setTimeout(startInputWs, d);
     };
     s.onerror = function () { };
+    // 2026-11-17（延迟测量）：给输入通道加 ping/pong 往返（服务端早就支持 {t:'ping',n} → {t:'pong',n}，
+    // 但页面从来没发过）。这条 RTT 就是"手机→电脑"的网络往返，输入腿的延迟基本等于它的 1/2。
+    s.onmessage = function (ev) {
+      try {
+        if (typeof ev.data === 'string' && ev.data.indexOf('"pong"') >= 0) {
+          var m = JSON.parse(ev.data);
+          if (m && m.t === 'pong' && window.__paInPingAt && window.__paInPingAt.n === (m.n | 0)) {
+            var rtt = performance.now() - window.__paInPingAt.t;
+            window.__inRtt = window.__inRtt || [];
+            window.__inRtt.push(Math.round(rtt * 10) / 10);
+            if (window.__inRtt.length > 20) window.__inRtt.shift();
+            window.__paInPingAt = null;
+          }
+        }
+      } catch (e) { }
+    };
+    if (!window.__paInPingTimer) {
+      var _pn = 0;
+      window.__paInPingTimer = setInterval(function () {
+        try {
+          if (paInWs && paInWs.readyState === 1 && !window.__paInPingAt) {
+            window.__paInPingAt = { t: performance.now(), n: ++_pn };
+            paInWs.send(JSON.stringify({ t: 'ping', n: _pn }));
+          }
+        } catch (e) { }
+      }, 3000);
+    }
   } catch (e) { }
 }
 
@@ -11794,7 +11851,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.58';
+export const PAGE_VER = '2026-11-17.59';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
