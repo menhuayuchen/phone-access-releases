@@ -4577,9 +4577,12 @@ async function startH264() {
   // 服务端日志能当"实时仪表盘"用（解码/呈现 fps、码率、gap、音频欠载），
   // 调档位时不用等半分钟才看到一行。手机上没法开控制台，这个间隔就是可观测性的下限。
   try { if (!window.__wsDiagTimer) window.__wsDiagTimer = setInterval(ws264Diag, 5000); } catch (e) { }
-  // 2026-11-17（两路）：带上自己那一路，服务端据此发对应的 init、只喂对应的帧
+  // 2026-11-17（两路）：带上自己那一路，服务端据此发对应的 init、只喂对应的帧。
+  // 2026-11-17（第二路换档）：再带上 client —— 服务端要按"真正在看第二路的设备"算档位，
+  // 不带上就只能按"24 小时内见过的最弱设备"猜，一台弱设备会把别人的第二路永久压低。
+  const _cid = (function () { try { return (typeof paClientId === 'function') ? (paClientId() || '') : ''; } catch (e) { return ''; } })();
   const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID
-    + '&stream=' + (h264.stream === 2 ? 2 : 1));
+    + '&stream=' + (h264.stream === 2 ? 2 : 1) + (_cid ? ('&client=' + encodeURIComponent(_cid)) : ''));
   h264.ws = sock;
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
@@ -11851,7 +11854,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.59';
+export const PAGE_VER = '2026-11-17.60';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

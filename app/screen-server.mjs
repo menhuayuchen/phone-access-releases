@@ -1447,8 +1447,88 @@ function h264NativeDualProfile() {
   return { w: w2, h: h2, fps: fps2, kbps: kbps2 };
 }
 
-function h264AttachNative(proc) {
-  const isCurrent = () => h264.proc === proc;
+// ============================================================================
+// 2026-11-17（第二路换档）：第二路的档位要跟着**当前真正在看第二路的设备**走。
+// 老逻辑是"24 小时内登记过的最弱设备" —— 只要家里来过一台弱设备，所有人的第二路都被它
+// 永久压在 1280，哪怕今天在看的是一台能吃 1920@60 的平板。而按观众算档位的 `s2PlanFor()`
+// 早就写好了，只是没接到原生双路上。
+// 现在的策略：
+//   · 有第二路观众 → 取"这几台里最弱的那一档"（多台同时看第二路时谁都不能糊）；
+//   · 没人看 → 沿用上一次实际生效的档位（不重启、不乱跳），没有历史才回落到老启发式；
+//   · 档位真变了才重启编码器（防抖 12 秒，且重启后排 4 秒再动手，避免连接风暴）。
+// ============================================================================
+const DUAL_TIERS = [2560, 1920, 1600, 1280];
+function dualTierFromCap(cap, curW) {
+  const mainW = Number(curW) > 0 ? Number(curW) : (H264_W || 1920);
+  const mainF = Math.min(120, Number(H264_FPS) || 60);
+  const cw = Number(cap && cap.w) > 0 ? Number(cap.w) : 1280;
+  const cf = Number(cap && cap.fps) > 0 ? Number(cap.fps) : 60;
+  // 宽度：取设备能吃的最接近的标准档，且必须**严格小于主路**（否则开第二路没意义）
+  let w2 = 1280;
+  for (const tw of DUAL_TIERS) { if (tw <= cw) w2 = tw; }
+  if (w2 >= mainW) w2 = 1280;
+  // 帧率：设备上限、60、主路帧率 三者取小（第二路只喂解不动主路的设备）
+  const fps2 = Math.max(30, Math.min(60, cf, mainF || 60));
+  const ratio = (H264_W && H264_H) ? (H264_H / H264_W) : 0.625;
+  const h2 = evenDown(Math.max(360, Math.round(w2 * ratio)));
+  const kbps2 = Math.max(4000, Math.min(16000, Math.round(w2 * fps2 * 0.1)));
+  return { w: w2, h: h2, fps: fps2, kbps: kbps2 };
+}
+// 当前在看第二路的设备里，最弱的那一档；没人看 → null
+function h264DualAudience() {
+  try {
+    let weakest = null;
+    let any = false;
+    for (const ws of h264.clients) {
+      if (ws.__stream !== 2) continue;
+      any = true;
+      let lim = null;
+      try { lim = ws.__cid ? devProfCeiling(ws.__cid) : null; } catch { lim = null; }
+      // 查不到这台设备的档位 → 按安全档算（宁可糊一点，也不能让它看着崩）
+      const cap = lim || { w: 1280, fps: 60 };
+      if (!weakest) { weakest = cap; continue; }
+      if ((Number(cap.w) || 0) < (Number(weakest.w) || 0)
+        || ((Number(cap.w) || 0) === (Number(weakest.w) || 0) && (Number(cap.fps) || 0) < (Number(weakest.fps) || 0))) {
+        weakest = cap;
+      }
+    }
+    if (!any || !weakest) return null;
+    return dualTierFromCap(weakest, H264_W);
+  } catch { return null; }
+}
+function h264EffectiveDualProfile() {
+  const aud = h264DualAudience();
+  if (aud) return aud;
+  if (h264.lastDualProfile) return h264.lastDualProfile;   // 没人看：沿用上次实际生效的档位
+  return h264NativeDualProfile();                          // 从没跑过：老的启发式（保证首次可用）
+}
+let h264DualReplanAt = 0;
+function h264DualReplan(why) {
+  try {
+    if (!h264NativeWanted()) return;
+    if (!(cfgH264 ? cfgH264.nativeDual !== false : false)) return;
+    if (!h264.proc || !h264.proc.__native) return;          // 编码器没在跑：下次启动自然会用新档
+    const want = h264EffectiveDualProfile();
+    if (!want) return;
+    const cur = h264.dualProfile;
+    // 只按"宽度/帧率"判断要不要重启；kbps 变化不值得重启一次（热更新就能改）
+    const same = !!(cur && Number(cur.w) === want.w && Number(cur.fps) === want.fps);
+    if (same) return;
+    const now = Date.now();
+    if (now - h264DualReplanAt < 12000) return;             // 防抖：12 秒内最多换一次
+    h264DualReplanAt = now;
+    h264.lastDualProfile = want;
+    console.log('h264: [native] 第二路换档 ' + (cur ? (cur.w + 'x' + cur.h + '@' + cur.fps) : '未开')
+      + ' → ' + want.w + 'x' + want.h + '@' + want.fps + '（' + why + '）');
+    if (h264.dualRestartTimer) clearTimeout(h264.dualRestartTimer);
+    h264.dualRestartTimer = setTimeout(() => {
+      try { if (h264AnyViewer()) h264ForceRestart('dual-profile:' + why); } catch { }
+    }, 4000);
+    if (h264.dualRestartTimer.unref) h264.dualRestartTimer.unref();
+  } catch { }
+}
+
+function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
   let buf = Buffer.alloc(0);
   let inited = false;
   proc.stdout.on('data', (d) => {
@@ -1715,7 +1795,9 @@ function h264Start() {
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
       // 2026-11-17（两路）：同一进程再开一路编码（不同分辨率/帧率），帧在同一条 stdout 上打 stream 标签
       const __dualNat = h264NativeDualOn();
-      const __p2 = __dualNat ? h264NativeDualProfile() : null;
+      // 2026-11-17（第二路换档）：启动时用"当前第二路观众的最弱档"，没人看就沿用上次的档位
+      const __p2 = __dualNat ? h264EffectiveDualProfile() : null;
+      if (__p2) { h264.lastDualProfile = __p2; }
       if (__p2) nargs.push('dual', String(__p2.w), String(__p2.h), String(__p2.fps), String(__p2.kbps));
       h264.dualProfile = __p2 || null;
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
@@ -3476,9 +3558,14 @@ function attachH264Ws(server, key) {
       const s = Number(u.searchParams.get('stream'));
       ws.__stream = (s === 2) ? 2 : 1;
     } catch { ws.__stream = 1; }
+    // 2026-11-17（第二路换档）：记下"这条连接是哪台设备"，第二路的档位要按**真正在看它的人**算，
+    // 而不是按"24 小时内见过的最弱设备"（那是老逻辑，一台弱设备会把别人的第二路永久压低）。
+    try { ws.__cid = String(new URL(req.url, 'http://x').searchParams.get('client') || '').slice(0, 40); } catch { ws.__cid = ''; }
     h264.clients.add(ws);
-    console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0));
+    console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0) + (ws.__cid ? (' client=' + ws.__cid.slice(0, 12)) : ''));
     setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
+    // 第二路来了新观众 / 换了设备 → 重新算一次第二路档位（防抖，见 h264DualReplan）
+    if (ws.__stream === 2) setTimeout(() => { try { h264DualReplan('stream2-join'); } catch { } }, 800);
     h264Start();
     h264SendInit(ws);
     // 2026-11-17（N2/N3）：原生编码器 → 新观众连入时**立刻要一个 IDR**，
@@ -3512,6 +3599,8 @@ function attachH264Ws(server, key) {
     ws.on('close', () => {
       h264.clients.delete(ws);
       console.log('h264: viewer closed (' + h264.clients.size + ')');
+      // 2026-11-17（第二路换档）：走的人可能是第二路唯一的观众 → 剩下的观众可能吃得起更高档
+      if (ws.__stream === 2) setTimeout(() => { try { h264DualReplan('stream2-leave'); } catch { } }, 800);
       // 2026-11-17（两路）：走的人可能是第二路唯一的观众 → 让它暂停编码
       setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
       if (h264.clients.size === 0) {
@@ -7860,33 +7949,22 @@ async function handler(req, res) {
       try { devProfNoteCap(String(m.client || ''), m.devCap); } catch { }
       // 2026-11-17（两路·原生）：服务端已在一个进程里编两路，直接按"这台设备吃得下主路吗"分路。
       if (h264NativeDualOn()) {
-        const p2 = h264NativeDualProfile();
+        // 2026-11-17（第二路换档）：这台设备**自己的**档位用来分路（吃得下主路就走主路），
+        // 而第二路编码器的档位由"当前真正在看第二路的人里最弱的那个"决定（h264DualReplan）。
         const ceil = devProfCeiling(String(m.client || '')) || null;
+        const selfTier = ceil ? dualTierFromCap(ceil, H264_W) : null;
         const capW = ceil && Number(ceil.w) > 0 ? Number(ceil.w) : 0;
         const capF = ceil && Number(ceil.fps) > 0 ? Number(ceil.fps) : 0;
         const needLow = (capW > 0 && capW < H264_W) || (capF > 0 && capF < Math.min(60, H264_FPS));
         const stream = needLow ? 2 : 1;
-        // 2026-11-17：家里来了更弱的设备 → 第二路该更小 → 编码器要按新档位重启一次（防抖 6 秒，最多 12 秒一次）
-        try {
-          const cur = h264.dualProfile;
-          const changed = !cur || cur.w !== p2.w || cur.fps !== p2.fps || cur.kbps !== p2.kbps;
-          if (changed && h264.proc && h264.proc.__native) {
-            const now = Date.now();
-            if (!h264.dualRestartAt || now - h264.dualRestartAt > 12000) {
-              h264.dualRestartAt = now;
-              clearTimeout(h264.dualRestartTimer);
-              h264.dualRestartTimer = setTimeout(() => {
-                console.log('h264: [native] 第二路档位变化 ' + (cur ? (cur.w + 'x' + cur.h + '@' + cur.fps) : '无') + ' → ' + p2.w + 'x' + p2.h + '@' + p2.fps + '，重启编码器换档');
-                try { h264ForceRestart('dual-profile'); } catch { }
-              }, 6000);
-              if (h264.dualRestartTimer.unref) h264.dualRestartTimer.unref();
-            }
-          }
-        } catch { }
+        // 档位变化（有人开始看第二路 / 走的人让剩下的观众能升档）→ 统一交给 h264DualReplan 处理，
+        // 里面带防抖和"只按宽度/帧率判断"，不会因为 kbps 抖动反复重启。
+        if (needLow) setTimeout(() => { try { h264DualReplan('stream-pick'); } catch { } }, 1000);
         jr(200, {
           ok: true, stream: stream, dual: true,
           why: needLow ? 'native-dual-low' : 'native-dual-main',
-          profile: needLow ? p2 : { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS },
+          profile: needLow ? (selfTier || h264EffectiveDualProfile() || { w: 1280, h: 800, fps: 60, kbps: 8000 })
+            : { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS },
           main: { w: H264_W, h: H264_H, fps: H264_FPS }
         });
         return;
@@ -8612,7 +8690,9 @@ async function handler(req, res) {
       encKind: H264_ENCODER,
       mfHw: H264_MF_HW ? 1 : 0,
       // 2026-11-17（两路）：开关 + 第二路档位 + 各路帧数（排障用）
-      dual: h264NativeDualOn() ? Object.assign({ on: true }, h264NativeDualProfile()) : null,
+      // 2026-11-17（第二路换档）：报**实际在跑的**档位（h264.dualProfile），
+      // 以前报的是"24 小时最弱设备"启发式算出来的值 —— 换档之后这两个数会不一样，容易看错。
+      dual: h264NativeDualOn() ? Object.assign({ on: true }, (h264.dualProfile || h264EffectiveDualProfile() || {})) : null,
       dualFrames: { s1: (h264.frames1 | 0), s2: (h264.frames2 | 0) },
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },

@@ -12,6 +12,7 @@ const base = process.argv[2] || 'http://127.0.0.1:8660';
 const key = process.argv[3] || '';
 const secs = Number(process.argv[4] || 20);
 const stream = String(process.argv[5] || '1');
+const client = String(process.argv[6] || '');
 const u = new URL(base);
 const host = u.hostname, port = Number(u.port || 80);
 
@@ -21,7 +22,7 @@ const frames = [];   // {t, len, key, ts}
 const t0 = performance.now();
 
 sock.on('connect', () => {
-  sock.write('GET /ws-h264?k=' + encodeURIComponent(key) + '&s=probe&stream=' + stream + ' HTTP/1.1\r\nHost: ' + host + ':' + port +
+  sock.write('GET /ws-h264?k=' + encodeURIComponent(key) + '&s=probe&stream=' + stream + (client ? ('&client=' + encodeURIComponent(client)) : '') + ' HTTP/1.1\r\nHost: ' + host + ':' + port +
     '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ' + crypto.randomBytes(16).toString('base64') +
     '\r\nSec-WebSocket-Version: 13\r\n\r\n');
 });
