@@ -548,6 +548,30 @@ if (Test-Path -LiteralPath $ffmpegExe) {
 } else {
   Write-WarnLine '没有网页端 H.264 组件（未找到 app\bin\ffmpeg.exe）：网页端继续用 MJPEG'
 }
+# 可选组件：原生编码器（2026-11-17）。app\bin\nvenc.exe 是自研零拷贝 DXGI+NVENC 编码器，
+# 依赖同目录的 SharpDX 四个 DLL。缺了它服务端会整体退回 ffmpeg 路径（CPU 高、切档要重启）。
+$nvencExe = Join-Path $AppDir 'bin\nvenc.exe'
+if (Test-Path -LiteralPath $nvencExe) {
+    $binDstNv = Join-Path $stage 'bin'
+    if (-not (Test-Path -LiteralPath $binDstNv)) { $null = New-Item -ItemType Directory -Path $binDstNv -Force }
+    Copy-Item -LiteralPath $nvencExe -Destination (Join-Path $binDstNv 'nvenc.exe') -Force
+    $sharpDx = @('SharpDX.dll', 'SharpDX.Direct3D11.dll', 'SharpDX.DXGI.dll', 'SharpDX.Mathematics.dll')
+    $copiedDll = 0
+    foreach ($dll in $sharpDx) {
+        $srcDll = Join-Path $AppDir ('bin\' + $dll)
+        if (Test-Path -LiteralPath $srcDll) {
+            Copy-Item -LiteralPath $srcDll -Destination (Join-Path $binDstNv $dll) -Force
+            $copiedDll = $copiedDll + 1
+        }
+    }
+    if ($copiedDll -ne 4) {
+        Write-WarnLine ('原生编码器依赖不全：只带上了 ' + $copiedDll + '/4 个 SharpDX DLL，客户机上 nvenc.exe 会起不来（自动回退 ffmpeg）')
+    }
+    Write-OkLine ('原生编码器已带上（bin\nvenc.exe ' + (Format-Mb (Get-Item -LiteralPath $nvencExe).Length) + '，SharpDX ' + $copiedDll + '/4）')
+} else {
+    Write-WarnLine '没有原生编码器（未找到 app\bin\nvenc.exe）：客户机全部走 ffmpeg 编码路径'
+}
+
 # 可选组件：单窗口采集（实验，2026-11-05）。app\bin\win-capture.exe 存在就带上；
 # 缺失时服务端自动回退全屏采集，不影响主流程。
 $winCapExe = Join-Path $AppDir 'bin\win-capture.exe'

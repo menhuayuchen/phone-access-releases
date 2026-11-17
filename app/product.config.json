@@ -63,6 +63,8 @@
             "_intraRefresh说明": "渐进式刷新（-intra-refresh）周期，单位**毫秒**（字段名是历史遗留）；0=关闭（老的周期性 IDR）。500=任何帧率下都是 0.5 秒刷完一轮，关键帧间隔也按同一时间强制真 IDR，所以新连入/丢包恢复的等待时间与帧率无关。2026-11-12 真机实测：关键帧峰值 310KB→114KB、浏览器 PLI 请求关键帧 29 次→2 次，解码/画出帧率与码率不变（详见 docs\\交接-2026-11-12-intra-refresh.md）。",
             "intraRefreshMs": 500,
             "_codec说明": "编码器默认：\"hevc\"（H.265，全局默认；设备不支持时页面自动按 H.264 回落，编码器/环境不支持 HEVC 时服务端也会回落 H.264 只留一行日志）| \"h264\"（全 H.264，行为与 1.0.22 完全一致）。页面也可用 ?codec=hevc / ?codec=h264 显式覆盖。切回 H.264 只改这一行。验收数据见 docs\\HEVC-P1-进展-2026-11-12.md。",
+            "_nativeEncoder说明": "自研原生编码器（2026-11-17）：true 且机器有 NVENC + bin\\nvenc.exe 时，清晰模式走零拷贝 DXGI+NVENC（CPU ≈0.06 核、换档不重启、同进程两路编码）；没有 NVENC/缺 exe 会自动回退 ffmpeg（AMD/Intel 走 Media Foundation 硬件编码）。",
+            "nativeEncoder": true,
             "codec": "hevc"
         },
         "_offline说明": "true=离线模式（旧路子）：把 8660/8661/8662 都绑到所有网卡，并停用「拒绝局域网」的防火墙规则。能用，但把 tailnet 入口一起放宽了，安全上不推荐；保留只为兼容老用户。",
@@ -145,7 +147,7 @@
     "features": {
         "realCursor": true
     },
-    "version": "1.0.26",
+    "version": "1.0.27",
     "_update说明": "「检查更新」的数据源（2026-11-02 改版：国内默认 Gitee，GitHub 只做备选）。① gitee: { owner, repo } —— 拉 Gitee 发行版列表，在 tag 形如 vX.Y.Z 的产品版本里挑最高版本，把它的 exe 直链当默认下载源（国内实测约 2MB/s）。注意不要依赖 Gitee 的 /releases/latest：那个接口返回『最近创建的发行版』，补传旧版归档后会指向旧版。② github: { owner, repo } —— 备选下载源；Gitee 拿不到版本时才用它取版本号（国内 api.github.com 很慢/常被墙）。③ url: 任意返回 JSON 的地址，格式 { \"version\": \"1.0.1\", \"notes\": \"...\", \"url\": \"下载页\" }。④ mirror：老字段，填一个能直连的 exe 地址；只有它的版本号与本机一致时才用（老客户兼容），新版本一律走 Gitee。⑤ mirrorPage + mirrorPageNote：手动下载页（蓝奏云分享页 + 密码），设置面板里**常驻**显示为『安装备选』，不点检查更新也能看到。都留空 = 不做联网检查。注意：只有客户主动点「检查更新」才会联网，产品平时不主动连接任何服务器。",
     "update": {
         "gitee": {
