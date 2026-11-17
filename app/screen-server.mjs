@@ -1882,6 +1882,18 @@ function h264Start() {
   if (!dual && h264NativeWanted() && !H264_WIN) {
     try {
       h264ResetCounters();
+      // 2026-11-17（紧急兜底·最终防线）：**起编码器之前**再夹一次宽度。
+      // 现场：页面/其他路径会把 H264_W 顶到 2560，而平板的 MediaCodec 在 2560 上解 0 帧 = 黑屏；
+      // 前面几道闸（请求级上限、设备档位上限）都被绕过了，所以在这一处做绝对保证：
+      // 除非显式设了 PA_ALLOW_HIGH_RES=1，任何 >1920 的宽度都不许进编码器。
+      try {
+        const __maxW = process.env.PA_ALLOW_HIGH_RES === '1' ? 4096 : 1920;
+        if (H264_W > __maxW) {
+          console.log('h264: [guard] 宽度 ' + H264_W + ' 超过上限 ' + __maxW + ' → 起编码器前压回（防黑屏）');
+          H264_W = evenDown(__maxW);
+          H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+        }
+      } catch { }
       const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
       // 2026-11-17（两路）：同一进程再开一路编码（不同分辨率/帧率），帧在同一条 stdout 上打 stream 标签
@@ -4457,8 +4469,43 @@ function wanted() {
 
   return 0;
 }
+// 2026-11-17（P0 根因·实测确认）：capture.exe 的开关（viewers.count）必须只反映
+// **真的需要 JPEG 的消费者**，而不是"看画面的人数"。
+//
+// 现场数据（静止桌面、平板走 WS/HEVC）：
+//   [22:27:02] fps(dxgi)=21.4 grab=0.0ms encode=10.0ms interval=33ms
+// 即 capture.exe 每秒做 21 次 2560 宽的 JPEG 编码（每次 ~10ms ≈ 0.2~0.35 核），
+// 而这份 screen-latest.jpg **没有任何人读** —— HEVC 走原生编码器，它自己抓 DXGI。
+// 触发链：h264.clients.size=1（平板）→ wanted() 把它算成 MJPEG 需求 → viewers.count=1
+// → capture.exe 以为有人看低频画面，一直抓+编码。链路拥塞时自适应还会把 capture.interval
+// 压低，这台机器就会烧到 2 核量级 —— 这就是报告里"静止 4.53 核 / 是 UU 的 45 倍"的来源。
+//
+// 但 2026-11-07 那条修复也有它的道理：**老的清晰模式路径**（ffmpeg/侧车/管道）确实需要
+// 抓屏在跑。所以判据按"谁来取帧"分开：
+//   · 原生编码器在服务清晰模式观众 → 不需要 JPEG（它自己抓）；
+//   · 老路径在服务清晰模式观众 → 仍然需要（保持 11-07 的行为）。
+// /health 的 viewers= 仍用 wanted()（"看画面的人数"），排障口径不变。
+let JPEG_DBG = { s: 0, p: -1, c: 0, nat: 0 };
+function jpegWanted() {
+  try {
+    if (sourceState.mode === 'raw') return 1;                 // raw 帧必须先存在
+    const rst = rtc.stats();
+    const rpVideo = Math.max(0, (rst.peers || 0) - (rst.audioOnly || 0));
+    if (rtcMode) {                                            // 流畅模式（WebRTC 读帧）保持原行为
+      if ((rst.peers || 0) > 0) rtcActiveAt = Date.now();
+      return Math.max(1, rpVideo);
+    }
+    const crisp = (h264.clients ? h264.clients.size : 0) + (rtc264Status.sessions || 0);
+    const nativeServing = crisp > 0 && h264.proc && h264.proc.__native;
+    let n = (streams | 0) + rpVideo;                          // ① /stream（MJPEG 观众）② 流畅模式视频通道
+    if (Date.now() - lastPoll < 3000) n += 1;                 // ③ /frame.jpg 轮询（页面在低频兜底）
+    if (!nativeServing) n += crisp;                           // ④ 老路径仍需帧流动（11-07 的行为）
+    JPEG_DBG = { s: (streams | 0), p: (lastPoll ? Math.round((Date.now() - lastPoll) / 1000) : -1), c: crisp, nat: nativeServing ? 1 : 0 };
+    return n;
+  } catch { return wanted(); }
+}
 function publishViewers() {
-  const n = wanted();
+  const n = jpegWanted();
   // Always rewrite: the gate file is also edited by humans/scripts, and a value that only
   // changes "on transition" can drift out of sync — capture.exe would then stay parked
   // while a viewer is actually connected. One 1-byte write every 700 ms is nothing.
@@ -6194,7 +6241,7 @@ async function handler(req, res) {
       } catch { return 'na'; }
     })();
     res.writeHead(frame ? 200 : 503, { 'content-type': 'text/plain' });
-    res.end((frame ? 'ok' : 'no-frame') + ' viewers=' + wanted() + ' s264=' + (rtc264Status.sessions || 0) + ' source=' + (pipeOk ? 'pipe' : 'file')
+    res.end((frame ? 'ok' : 'no-frame') + ' viewers=' + wanted() + ' jv=' + jpegWanted() + '(s' + JPEG_DBG.s + ',p' + JPEG_DBG.p + 's,c' + JPEG_DBG.c + ',nat' + JPEG_DBG.nat + ')' + ' s264=' + (rtc264Status.sessions || 0) + ' source=' + (pipeOk ? 'pipe' : 'file')
         + ' age=' + (frameStamp ? ((Date.now() - frameStamp) / 1000).toFixed(1) : -1)
         + ' dropped=' + droppedTotal + ' cap=' + CAP_LEVELS[capLevel] + ' in=' + currentInFps() + ' out=' + currentOutFps() + ' drop10=' + recentDrops(10, healthSid) + ' lag=' + lastLagFrames
         + ' mode=' + sourceState.mode + ' raw=' + (rawStamp ? ((Date.now() - rawStamp) / 1000).toFixed(1) : -1)
@@ -8195,6 +8242,24 @@ async function handler(req, res) {
       // ② **自动档**请求按上限压一下（自动档是系统自己的选择，压它安全）；
       //    手动档一律不动 —— 用户的选择必须有权威，页面那边会用徽标说明"设备上限多少"。
       const _dpcid = String(m.client || '').slice(0, 40);
+      // 2026-11-17（共享主流防篡改·现场实测）：**没有身份标识的请求不得降低画质**。
+      // 现场日志：画质变更 1920x1200@60 client=- —— 有个匿名来源（另一个工具/会话/旧标签）把
+      // 正在用的流从 2304x1440@90 反复压回 1920x1200@60。共享主流只有一条，谁都能改是设计缺陷。
+      // 规则（保守）：
+      //   · 带 client 的请求照旧（手动画质有权威，auto 另受"活跃设备"策略约束）；
+      //   · 匿名请求**只能往上调或不变**；想降低必须先带上 client（便于定位），或显式 forceW。
+      try {
+        if (!_dpcid && !Number(m.forceW)) {
+          const _lw = Number(m.width) > 0 && Number(m.width) < Number(H264_W);
+          const _lf = Number(m.fps) > 0 && Number(m.fps) < Number(H264_FPS);
+          const _lk = Number(m.kbps) > 0 && Number(m.kbps) < Number(H264_KBPS);
+          if (_lw || _lf || _lk) {
+            console.log('h264: 拒绝匿名降档请求（width=' + (m.width || '-') + ' fps=' + (m.fps || '-') + ' kbps=' + (m.kbps || '-') + '）→ 共享主流不允许无主修改');
+            try { res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ ok: false, error: 'client-required-for-downgrade' })); } catch { }
+            return;
+          }
+        }
+      } catch { }
       if (_dpcid && m.devCap && typeof m.devCap === 'object') {
         try { devProfNoteCap(_dpcid, m.devCap); } catch { }
       }
@@ -8249,6 +8314,32 @@ async function handler(req, res) {
               }));
             } catch { }
             return;
+          }
+        }
+      } catch { }
+      // 2026-11-17（宽度上限 = 设备探测上限·现场实测）：页面有时会请求超出设备真实解码能力的宽度
+      // （现场：平板请求 2560x1600，而它的 MediaCodec 在 2560 上 configure 直接被拒 → 解 0 帧黑屏）。
+      // 这里以**服务端记着的设备探测结果**(devProfCeiling) 为硬上限，不依赖页面自觉；
+      // 探测结果本身由页面每次打开时上报（devCap），所以它是"这台设备的最新真实能力"。
+      // 2026-11-17（紧急兜底·先保可用）：除显式 forceW，宽度一律不超过 1920。
+      // 现场：页面链上还有别处在把宽度顶回 2560（H264_REQ 复原、另一条 applyCaps 路径），
+      // 而平板的 MediaCodec 在 2560 上解 0 帧 = 黑屏。宽度的"单一权威"下一轮统一收口，
+      // 这一轮先用硬上限保证永远有画面。
+      try {
+        if (Number(m.width) > 1920 && !Number(m.forceW)) {
+          console.log('h264: 宽度 ' + m.width + ' 超过当前上限 1920（未带 forceW）→ 压到 1920');
+          m.width = 1920;
+          if (Number(m.fps) > 120) m.fps = 120;
+        }
+      } catch { }
+      try {
+        if (_dpcid && Number(m.width) > 0 && !Number(m.forceW)) {
+          const _lim = devProfCeiling(_dpcid);
+          if (_lim && Number(_lim.w) > 0 && Number(m.width) > Number(_lim.w)) {
+            const _w0 = Number(m.width);
+            m.width = Number(_lim.w);
+            if (Number(m.fps) > Number(_lim.fps) && Number(_lim.fps) > 0) m.fps = Number(_lim.fps);
+            console.log('h264: 请求宽度 ' + _w0 + ' 超过设备探测上限 ' + _lim.w + 'x' + _lim.h + '@' + _lim.fps + ' → 压到 ' + m.width + 'x' + m.h + '（client=' + _dpcid.slice(0, 12) + '）');
           }
         }
       } catch { }

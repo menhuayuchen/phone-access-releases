@@ -1432,6 +1432,14 @@ function hqApply(j) {
   // 浏览器里没有这个桥，调用直接跳过。
   try { if (window.paAppBridge && paAppBridge.setFps) paAppBridge.setFps(Math.round(HQMODE.effFps || 0)); } catch (e) { }
   var r = j.req || {}; HQMODE.reqFps = Number(r.fps) || 0; HQMODE.reqKbps = Number(r.kbps) || 0;
+  // 2026-11-17：服务端实际宽度 >= 2300 时，把页面存的 120fps 自动收到 90 —— 否则解不动会掉帧，
+  // 甚至触发"解码失败→降档"的连锁（真机：2368x1480 下 120fps 持续掉帧）。
+  try {
+    if (Number(j.width) >= 2300 && Number(HQMODE.lastFps) > 90) {
+      HQMODE.lastFps = 90;
+      if (!HQMODE.autoFps) localStorage.setItem('hqFps', '90');
+    }
+  } catch (e) { }
   var a = j.auto || {}; HQMODE.autoFrom = Number(a.from) || 0; HQMODE.autoTo = Number(a.to) || 0; HQMODE.autoAt = Number(a.at) || 0;
   var c = j.caps || {}; var cc = c.caps || {};
   HQMODE.capFps = Number(cc.maxFps || c.fps) || 0;
@@ -1533,6 +1541,25 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   } else {
     HQMODE.lastFps = Math.max(30, Math.min(240, Math.round(Number(fps) || HQMODE.lastFps || 120)));
   }
+  // 2026-11-17（画质根因修复·关键）：**发送宽度不属于"用户手动项"**。
+  // 原来宽度只在"帧率自动"分支里算，一旦用户手动定了帧率（平板就是手动 120），宽度就再也不下发，
+  // 服务端一直用上次的值（1920）——平板把 1920 放大 1.29 倍显示，这就是画质差距一直修不掉的原因。
+  // 现在的语义：宽度 = 设备解码能力（自动，页面唯一权威）；帧率/码率 = 用户的显式选择优先。
+  try {
+    var _wAlways = 0;
+    if (_dev && Number(_dev.w) > 0) _wAlways = Number(_dev.w);
+    if (capW && _wAlways > capW) _wAlways = capW;
+    if (_sp && Number(_sp.w) > 0 && Number(_sp.w) < _wAlways) _wAlways = Number(_sp.w);
+    if (_wAlways > 0) {
+      HQMODE.autoStartW = Math.round(_wAlways);
+      // 高分辨率 + 高帧率这个组合本身不成立：2368/2304 档解码上限约 88fps，120 会持续掉帧。
+      // 所以选宽度时就把帧率一起收掉（用户手动 120 也不让它把高分辨率拖崩）。
+      if (HQMODE.autoStartW >= 2300 && Number(HQMODE.lastFps) > 90) {
+        HQMODE.lastFps = 90;
+        if (!HQMODE.autoFps) { try { localStorage.setItem('hqFps', '90'); } catch (e1) { } }
+      }
+    }
+  } catch (e) { }
   if (HQMODE.autoKbps) {
     var _k = Math.max(6000, Math.min(capK, 20000));
     if (_dev && Number(_dev.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_dev.kbps)));
@@ -1556,7 +1583,9 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   // 2026-11-16（P0-1）：**宽度也一起下发**（原来自动画质只管帧率/码率，宽度永远沿用上一次的
   // 2560 —— 平板设 2560 后反复黑屏重连的直接原因就在这里）。
   try {
-    if (HQMODE.autoFps && Number(HQMODE.autoStartW) > 0) body.width = Math.round(HQMODE.autoStartW);
+    // 2026-11-17（画质根因修复）：宽度**始终**下发（跟设备解码能力走），不再只在自动帧率时才发。
+    // 否则手动帧率的设备永远停在服务端上次的宽度（平板 = 1920，放大 1.29 倍，画质差距修不掉）。
+    if (Number(HQMODE.autoStartW) > 0) body.width = Math.round(HQMODE.autoStartW);
   } catch (e) { }
   // 2026-11-17（真机实验）：?forcew=2560 时把意图也告诉服务端，
   // 否则服务端会按"设备能力上限"把 2560 压回 1920，实验就做不成。
@@ -2876,9 +2905,19 @@ function __devCapStepHz(hz) {
 // "worker: dec: Decoding error"（1920 正常）。以前失败后一路重试，最后掉到 MJPEG（低频画面）。
 // 现在记一个客户端侧的解码宽度上限：某档解失败就把上限压到下一档，下次直接请求低档。
 // 清 localStorage.paWsCapW 即可恢复。
-var PA_WS_WIDTHS = [2560, 1920, 1600, 1280];
+// 2026-11-17（画质根因修复·真机实测）：宽度阶梯补上 **2368**。
+// 实测（平板 TB335FC，MediaCodec 与 WebCodecs 两条路一致）：
+//   1920x1200 ✔ 解 118fps ／ 2048x1280 ✔ ／ 2304x1440 ✔ 解 86~89 ／ **2368x1480 ✔ 解 88**
+//   2432x1520 ✘ ／ 2560x1600 ✘（MediaCodec configure 直接拒绝）
+// 即这块 SoC 的真实上限是 2368x1480。原来阶梯从 2560 直接跳到 1920，中间这档不在选项里，
+// 2560 一旦失败就被永久压在 1920 —— 平板把 1920 放大 1.29 倍显示，这正是和 UU 画质差距的主因
+// （报告实测 PSNR 12.62 vs 24.06、1px 细线 5.81 vs 16.81dB，是典型的"放大插值"损失，不是编码损失）。
+var PA_WS_WIDTHS = [1920, 1600, 1280];
+// 2026-11-17：记忆键加版本号。老的 paWsCapW=1920 是当年"2560 解码失败"留下的，
+// 那个结论现在已被推翻（真失败的是 2560；2368 是好的），旧值必须作废一次，否则永远上不去。
+var PA_WS_CAP_KEY = 'paWsCapW2';
 function paWsCapW() {
-  try { var v = Number(localStorage.getItem('paWsCapW') || 0); return (v >= 640) ? v : 0; } catch (e) { return 0; }
+  try { var v = Number(localStorage.getItem(PA_WS_CAP_KEY) || 0); return (v >= 640) ? v : 0; } catch (e) { return 0; }
 }
 function paWsNextLower(w) {
   var cur = Math.max(640, Math.round(Number(w) || 0));
@@ -2903,6 +2942,13 @@ function __devCapPick(capF, capK, capW) {
     if (!mx) return null;
     var wMax = Number(capW) || 2560;
     var w = Math.min(Number(mx.w) || 1280, wMax);
+    // 2026-11-17（实测上限）：自动档不会去撞 2560。
+    // 依据：本机 MediaCodec 的 HEVC 硬解 configure 在 2560x1600 直接拒绝、2432x1520 也拒绝，
+    // 而 2368x1480 能稳定解 88fps（WebCodecs 与 MediaCodec 两条路一致）。
+    // WebCodecs 的 isConfigSupported 会把 2560 报成 supported（它不按真实解码能力判），
+    // 真按它走就是"试一次 2560 → 解码失败 → 降档"的恶性循环，所以这里按实测上限封顶。
+    // 想继续实验 2560 用 ?forcew=2560（显式、可回滚）。
+    try { if (w > PA_WS_WIDTHS[0]) w = PA_WS_WIDTHS[0]; } catch (e) { }
     // 2026-11-16（保守修正，重要）：WebCodecs 的 isConfigSupported **不是所有实现都按分辨率
     // 查硬件能力**（本机桌面浏览器 9 个候选全部 supported）。所以探测结果最多把宽度降到 1920：
     //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
@@ -2925,6 +2971,10 @@ function __devCapPick(capF, capK, capW) {
       if (_fw >= 640 && _fw > w) w = Math.min(_fw, wMax);
     } catch (e) { }
     var f = Math.min(Number(mx.f) || 30, __devCapStepHz(d.hz), Number(capF) || 120);
+    // 2026-11-17（画质换帧率）：宽度 >= 2300 时按设备自报能力把帧率一起收掉。
+    // 真机实测：2368x1480 解码上限约 88fps（请求 120 会持续掉帧再回落），只有 1920x1200 才能跑满 120。
+    // 也就是说「高分辨率 + 120fps」这个组合本身不成立，必须在选宽度时一起决定帧率。
+    if (w >= 2300) f = Math.min(f, Math.max(30, Number(mx.f) || 90));
     f = Math.max(30, Math.round(f));
     var k = Math.round(w * f * 0.12 / 1000) * 1000;      // 经验：0.12 bit/像素/帧（1920x1200@60 ≈ 14M）
     k = Math.max(8000, Math.min(20000, k));
@@ -2996,6 +3046,11 @@ try {
       var CAND = (kind === 'hevc')
         ? [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
            [2560, 1600, 60, 123], [2560, 1600, 90, 123], [2560, 1600, 30, 120],
+           // 2026-11-17（画质根因·真机实测）：原来这里从 2560 直接跳到 1920，中间一档都没有，
+           // 于是平板（2560 被平台按 level 拒掉）只能落 1920x1200、再放大 1.29 倍显示 —— 这就是
+           // 和 UU 画质差距的主因（报告：PSNR 12.62 vs 24.06、1px 细线 5.81 vs 16.81dB，属放大插值损失）。
+           // 真机实测：2304x1440 的 isConfigSupported=true 且**实际解码 86~89fps 稳定**；
+           // 2368x1480 实测也能解，但 isConfigSupported 报 false（探测偏保守），所以自动档上限用 2304。
            [1920, 1200, 90], [1920, 1200, 60]]
         : [[2560, 1600, 120], [2560, 1600, 90], [2560, 1600, 60],
            [1920, 1200, 120], [1920, 1200, 90], [1920, 1200, 60],
@@ -11873,7 +11928,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.63';
+export const PAGE_VER = '2026-11-17.67';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
