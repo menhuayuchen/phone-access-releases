@@ -495,9 +495,12 @@ body.ha-right #paHandle {
 /* --- 覆盖旧规则：小屏原来把 #stat 和 #hud 藏了 / 钉到底部，现在它们住在顶部胶囊里 --- */
 @media (max-width: 960px) {
   #stat { display: inline !important; }
-  /* 手机上 #stat 和 #hud 的内容是重复的（都是"分辨率 · 帧率 · 码率"），
-     两个都显示会让顶部胶囊拉得特别长，只留 #stat 一个。设置里的开关仍然两者一起控制。 */
-  #hud { display: none !important; }
+  /* 2026-11-17（数值显示不全）：原来这里把 #hud 藏了，以为 #stat 会带着数值 ——
+     但 #stat 只有模式名，分辨率/帧率/码率全在 #hud 里，结果手机上**一个数字都没有**。
+     现在 #hud 一律显示；顶部胶囊改成可换行（最多两行），长数值不会被截断。 */
+  #hud { display: inline !important; }
+  #paTop { white-space: normal !important; flex-wrap: wrap !important; row-gap: 2px !important; }
+  #paTop #stat, #paTop #hud { overflow: visible !important; text-overflow: clip !important; }
   #hud {
     position: static !important; left: auto !important; bottom: auto !important;
     max-width: none !important; background: none !important;
@@ -4727,6 +4730,10 @@ function ws264Diag() {
       on: 1, ws: 1, hw: 'ws-webcodecs',
       client: (function () { try { return (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { return ''; } })(),
       stats: { ws: 1, dec: h264.frames | 0, drop: h264.errs | 0, cfg: h264.decoderCfg | 0 },
+  // 2026-11-17（数值显示排查）：把页面**实际显示**的文本、版本、模式、WS 状态一起报上来
+  hudTxt: (function () { try { return String((document.getElementById('hud') || {}).textContent || '').slice(0, 80); } catch (e) { return 'err'; } })(),
+  statTxt: (function () { try { return String((document.getElementById('stat') || {}).textContent || '').slice(0, 60); } catch (e) { return 'err'; } })(),
+  pv: PA_PAGE_VER, mode: state.mode, wsSt: h264.ws ? h264.ws.readyState : -1, cfg: h264.decoderCfg | 0, decN: h264.frames | 0,
   // 2026-11-17（音质排障）：手机端音频缓冲水位/欠载/微调次数（手机上没法看控制台，靠这个观察）
   pcm: (function () {
     try {
@@ -11531,8 +11538,9 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 <style>
 @media (max-width: 960px) {
   body { padding-top: 0 !important; }
-  /* 第 3 批：#hud 已经住进顶部状态胶囊，不能再按 " · " 拆成多行（会把胶囊撑高挡住画面） */
-  #hud { white-space: nowrap !important; text-align: left !important; }
+  /* 第 3 批：#hud 已经住进顶部状态胶囊。2026-11-17：改成允许换行 ——
+     手机上一行放不下全部数值时宁可占两行，也不能截断（用户反馈"数值显示不全"）。 */
+  #hud { white-space: normal !important; text-align: left !important; }
 }
 </style>
 <script>
@@ -11662,7 +11670,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.49';
+export const PAGE_VER = '2026-11-16.51';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
