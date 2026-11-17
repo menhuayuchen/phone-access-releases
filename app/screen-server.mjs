@@ -3698,7 +3698,9 @@ function attachInputWs(server, key) {
       return;
     }
     try { socket.setNoDelay(true); } catch { }
-    inputWss.handleUpgrade(req, socket, head, (ws) => { try { ws._socket.setNoDelay(true); } catch { } inputWss.emit('connection', ws, req); });
+    // 2026-11-17（活跃设备优先）：把 client 挂到 socket 上，后面判断"谁在真正操作"用。
+    try { req.__cid = String(url.searchParams.get('client') || '').slice(0, 40); } catch { }
+    inputWss.handleUpgrade(req, socket, head, (ws) => { try { ws._socket.setNoDelay(true); } catch { } try { ws.__cid = req.__cid || ''; } catch { } inputWss.emit('connection', ws, req); });
   });
   if (__inputWsConnBound) return;
   __inputWsConnBound = true;
@@ -3715,6 +3717,8 @@ function attachInputWs(server, key) {
         if (!evs.length) return;
         const __b = ++INPUT_BATCH;
         touchProbeMark();
+        // 2026-11-17（活跃设备优先）：谁在这台设备上操作，谁就该拿到主流的高档位。
+        try { if (ws.__cid) { h264.activeCid = ws.__cid; h264.activeAt = Date.now(); } } catch { }
         for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); }
         INPUT_STATS.ws += evs.length;
       } catch { }
@@ -8150,6 +8154,40 @@ async function handler(req, res) {
           }
         } catch { }
       }
+      // 2026-11-17（活跃设备优先）：**后台/被动设备不得把正在操作的那台拖下去**。
+      // 现场：平板在 120fps 用着，桌面某个挂着的浏览器标签一重连就按自己的自动档要 60fps，
+      // 服务端把"共享主流"降到 60 —— 正在用的那台白掉一档，用户只会觉得"怎么忽然变卡了"。
+      // 判据（保守）：
+      //   · 这次是**自动档**请求（手动画质不受影响，用户的选择永远有权威）；
+      //   · 最近 60 秒内有人在操作（h264.activeCid，输入 WS 上打的标记）；
+      //   · 操作者不是这个请求方；
+      //   · 这次请求是把帧率或码率**往下调**。
+      // 四条同时满足 → 跳过这次变更并回包说明（页面会按回包更新 UI，不会反复重试）。
+      try {
+        const _actCid = String(h264.activeCid || '');
+        const _actFresh = !!_actCid && (Date.now() - Number(h264.activeAt || 0) < 60000);
+        if (m.auto === true && _actFresh && _dpcid && _dpcid !== _actCid) {
+          const _reqF = Number(m.fps) || 0, _reqK = Number(m.kbps) || 0;
+          const _lower = (_reqF > 0 && _reqF < (H264_FPS || 0)) || (_reqK > 0 && _reqK < (H264_KBPS || 0));
+          if (_lower) {
+            if (!h264.__pasvLogAt || Date.now() - h264.__pasvLogAt > 60000) {
+              h264.__pasvLogAt = Date.now();
+              console.log('h264: 忽略被动设备 ' + _dpcid.slice(0, 12) + ' 的自动降档（活跃设备 '
+                + _actCid.slice(0, 12) + '，' + Math.round((Date.now() - Number(h264.activeAt || 0)) / 1000) + 's 前还在操作）');
+            }
+            try {
+              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+              res.end(JSON.stringify({
+                ok: true, skipped: 'passive-viewer',
+                width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
+                activeClient: _actCid,
+                why: '另一台设备正在操作，自动档降档不影响正在用的那台'
+              }));
+            } catch { }
+            return;
+          }
+        }
+      } catch { }
       // 2026-11-16（P0-3 快速通道）：页面明确报告"这次会话一帧都没出"（devFail）。
       // 这是最强证据（客户端亲眼看到没画面），立刻降一档；同一台设备 60 秒内只降一次。
       // 比只靠服务端看门狗（连续两次 8 秒没帧，约 60~75 秒）快得多，用户不用看两轮黑屏。

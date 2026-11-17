@@ -5829,7 +5829,10 @@ function startInputWs() {
     if (paInWsTimer) { try { clearTimeout(paInWsTimer); } catch (e) { } paInWsTimer = 0; }
     if (paInWs && (paInWs.readyState === 0 || paInWs.readyState === 1)) return;
     var proto = (location.protocol === 'https:') ? 'wss:' : 'ws:';
-    var s = new WebSocket(proto + '//' + location.host + '/ws-input?k=' + encodeURIComponent(KEY));
+    // 2026-11-17（活跃设备优先）：输入通道也带上 client —— 服务端据此知道"谁在真正操作"，
+    // 免得一台挂着的后台标签把正在用的那台设备的自动档位拖下去。
+    var _icid = (function () { try { return (typeof paClientId === 'function') ? (paClientId() || '') : ''; } catch (e) { return ''; } })();
+    var s = new WebSocket(proto + '//' + location.host + '/ws-input?k=' + encodeURIComponent(KEY) + (_icid ? ('&client=' + encodeURIComponent(_icid)) : ''));
     paInWs = s;
     s.onopen = function () {
       if (paInWs !== s) return;                 // 老 socket 的迟到事件，忽略
@@ -11870,7 +11873,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.62';
+export const PAGE_VER = '2026-11-17.63';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
