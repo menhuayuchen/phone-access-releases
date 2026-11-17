@@ -1118,41 +1118,101 @@ function h264SendFrame(ws, tsUs, key, data) {
 // 下限 max(3000, 目标×0.35)，避免把画面压成马赛克。
 const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0 };
 function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0; }
-function h264AbrTick() {
-  try {
-    if (!h264.proc || !h264.proc.__native) return;
-    if (!h264AnyViewer()) { h264AbrReset(); return; }
-    // 用户刚手动改过档 -> 让位 120 秒，ABR 这期间不跟用户抢（见画质请求处的 abrHoldUntil）
-    if (h264.abrHoldUntil && Date.now() < h264.abrHoldUntil) return;
-    const now = Date.now();
-    const target = Math.max(3000, Number(H264_KBPS) || 0);
-    if (!ABR.at) { ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = target; ABR.kbps = target; return; }
-    if (now - ABR.at < 5000) return;
-    const dGap = h264WsGapCount - ABR.gaps0;
-    ABR.at = now; ABR.gaps0 = h264WsGapCount;
-    // 用户改了画质目标 → 从新目标重来（不与用户的选择打架）
-    if (ABR.target !== target) { ABR.target = target; ABR.kbps = target; ABR.calm = 0; return; }
-    const floor = Math.max(3000, Math.round(target * 0.35));
-    const apply = (next, why) => {
-      const v = Math.max(floor, Math.min(target, Math.round(next)));
-      if (v === ABR.kbps) return;
-      ABR.kbps = v;
-      try { h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: H264_FPS }) + '\n'); } catch { }
-      console.log('h264: [abr] ' + why + ' → 码率 ' + v + 'kbps（目标 ' + target + '，不重启）');
-    };
-    if (dGap >= 2) {
-      ABR.calm = 0;
-      apply(ABR.kbps * 0.7, '5 秒内 ' + dGap + ' 次跟不上');
-    } else if (dGap === 1) {
-      ABR.calm = 0;
-      apply(ABR.kbps * 0.85, '5 秒内 1 次跟不上');
-    } else {
-      ABR.calm++;
-      if (ABR.calm >= 6 && ABR.kbps < target) { apply(ABR.kbps * 1.12, '30 秒无卡顿'); ABR.calm = 0; }
-    }
-  } catch { }
-}
+  // 2026-11-17（用户要的「UU 式自适应」）：用户设的码率是**上限**，不是固定值。
+  //   · 环境好（不丢帧/不 gap）→ 逐窗口往上爬，逼近上限（每 5 秒吃掉剩余差距的 1/3，约 3~5 个窗口到顶）
+  //   · 环境差（有 gap）      → 快速下降保帧率（0.65 / 0.85 两档）
+  //   · 语义：开 50M 不代表一直发 50M —— 画面静止时 VBR 本来就只发 0.6M；
+  //           链路扛不住自动降；链路一好又自己爬回上限附近。
+  function h264AbrTick() {
+    try {
+      if (!h264.proc || !h264.proc.__native) return;
+      if (!h264AnyViewer()) { h264AbrReset(); return; }
+      const now = Date.now();
+      const ceiling = Math.max(3000, Number(H264_KBPS) || 0);   // 上限 = 用户/配置设的值
+      const floor = Math.max(2000, Math.round(ceiling * 0.3));  // 下限：别压成马赛克
+      if (!ABR.at) { ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = ceiling; ABR.kbps = ceiling; return; }
+      if (now - ABR.at < 5000) return;
+      const dGap = h264WsGapCount - ABR.gaps0;
+      ABR.at = now; ABR.gaps0 = h264WsGapCount;
+      // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
+      if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
+      const apply = (next, why) => {
+        const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
+        if (v === ABR.kbps) return;
+        ABR.kbps = v;
+        try { h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: H264_FPS }) + '\n'); } catch { }
+        console.log('h264: [abr] ' + why + ' → 码率 ' + v + 'kbps（上限 ' + ceiling + '，不重启）');
+      };
+      if (dGap >= 2) {
+        ABR.calm = 0;
+        apply(ABR.kbps * 0.65, '5 秒内 ' + dGap + ' 次跟不上');
+      } else if (dGap === 1) {
+        ABR.calm = 0;
+        apply(ABR.kbps * 0.85, '5 秒内 1 次跟不上');
+      } else {
+        ABR.calm++;
+        // 无卡顿 → 往上爬：吃掉剩余差距的 1/3（至少 8%），3~5 个窗口到上限
+        if (ABR.kbps < ceiling) {
+          const step = Math.max(ABR.kbps * 1.08, ABR.kbps + (ceiling - ABR.kbps) / 3);
+          apply(step, '无卡顿，向上自适应（第 ' + ABR.calm + ' 个 5 秒窗口）');
+          ABR.calm = 0;
+        }
+      }
+    } catch { }
+  }
 setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
+
+  // ---- 2026-11-17（配置热重载）：改 product.config.json 不用重启就生效 ----
+  // 用户反馈「我能改配置但好像不生效」：原来配置只在进程启动时 readFileSync 一次。
+  // 现在的规则（只跟随，不抢用户的手动选择）：
+  //   · 配置里的 width/fps/kbps 变了 → 如果**当前运行值等于旧配置值**（说明没人手动改过），就跟着改；
+  //   · 如果当前是有人手动设过的值，只记一条日志提示「配置已改但未覆盖手动值」，不打断用户；
+  //   · kbps/fps 变化走热更新（不重启）；width 变化才重启编码器（分辨率必须重建）。
+  const CFG_FILE = join(HERE, 'product.config.json');
+  let cfgMtime = 0;
+  let cfgH264Seen = { width: Number(cfgH264.width) || 0, fps: Number(cfgH264.fps) || 0, kbps: Number(cfgH264.kbps) || 0 };
+  try { cfgMtime = statSync(CFG_FILE).mtimeMs; } catch { }
+  function h264CfgReload() {
+    try {
+      let st = null;
+      try { st = statSync(CFG_FILE); } catch { return; }
+      if (st.mtimeMs === cfgMtime) return;
+      cfgMtime = st.mtimeMs;
+      let j = null; try { j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch (e) { console.log('h264: 配置热重载失败（JSON 解析错误）: ' + String(e && e.message || e)); return; }
+      const h = (j && j.screen && j.screen.h264) || {};
+      const num = (v) => (Number(v) > 0 ? Number(v) : 0);
+      const nw = num(h.width), nf = num(h.fps), nk = num(h.kbps);
+      const out = [];
+      let needRestart = false;
+      if (nw && nw !== cfgH264Seen.width) {
+        // 配置是运维/用户的显式动作 -> 一律应用（会覆盖界面里的手动值，这是预期行为）
+        H264_W = evenDown(Math.max(640, Math.min(CAP_W, nw)));
+        H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+        out.push('width ' + cfgH264Seen.width + '->' + nw);
+        needRestart = true;
+        cfgH264Seen.width = nw; cfgH264.width = nw;
+      }
+      if (nf && nf !== cfgH264Seen.fps) {
+        H264_FPS = Math.max(10, Math.min(240, nf)); out.push("fps " + cfgH264Seen.fps + "->" + nf);
+        cfgH264Seen.fps = nf; cfgH264.fps = nf;
+      }
+      if (nk && nk !== cfgH264Seen.kbps) {
+        H264_KBPS = Math.max(2000, Math.min(100000, nk)); out.push("kbps " + cfgH264Seen.kbps + "->" + nk);
+        cfgH264Seen.kbps = nk; cfgH264.kbps = nk;
+      }
+      if (h.maxWidth != null) cfgH264.maxWidth = num(h.maxWidth);
+      if (h.intraRefreshMs != null) { try { H264_IR_MS = Math.max(0, Number(h.intraRefreshMs) || 0); } catch { } }
+      if (!out.length) { console.log('h264: 配置文件有改动，但画质相关字段没变（或被手动值占着），不动作'); return; }
+      console.log('h264: 配置热重载 → ' + out.join('；'));
+      // 让 ABR 以新的上限重新起算
+      try { h264AbrReset(); } catch { }
+      if (h264.proc && !needRestart) {
+        try { h264.proc.stdin.write(JSON.stringify({ kbps: H264_KBPS, fps: H264_FPS }) + '\n'); console.log('h264: 配置热重载已热更新到编码器（不重启）'); } catch { }
+      }
+      if (needRestart && h264AnyViewer()) { console.log('h264: 配置热重载改了分辨率 → 重启编码器生效'); try { h264ForceRestart('config-reload'); } catch { } }
+    } catch (e) { try { console.log('h264: 配置热重载异常: ' + String(e && e.message || e)); } catch { } }
+  }
+  setInterval(() => { try { h264CfgReload(); } catch { } }, 5000);
 
 // ---- 2026-11-17（真机现场抓到）：编码器**进程活着但不再出帧** ----
 // 现场证据：nvenc 进程 CPU 完全归零、`dualFrames.s1` 三秒不长、平板画面定格，

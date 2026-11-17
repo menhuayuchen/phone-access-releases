@@ -417,7 +417,11 @@ class NvEncSpike
                     Marshal.Copy((codec == "h264" ? GUID_PROFILE_H264_HIGH : GUID_PROFILE_HEVC_MAIN).ToByteArray(), 0, IntPtr.Add(configBuf, _offProf0), 16);
                     Marshal.WriteInt32(configBuf, _offRc0 + _offRcVer, unchecked((int)(NVENCAPI_VERSION | (1u << 16) | (0x7u << 28))));
                     int _hv = _offCodec;
-                    Marshal.WriteInt32(configBuf, _hv + 0, 153);   // level 5.1
+                    // 2026-11-17（真机 bug：设 50Mbps 时原生编码器直接起不来）：
+                    // 这里原来写死 153（HEVC L5.1），而 L5.1 的码率上限约 40Mbps —— 用户把码率设到 50M，
+                    // NVENC 立刻报 `rc=8 Invalid Level`，连续 4 次失败后整条流掉到 ffmpeg（CPU 暴涨、码率也不对）。
+                    // 改成 0 = NVENC **自动选 level**（按分辨率 × 帧率 × 码率算），这样调到 50M/100M 也不会顶死。
+                    Marshal.WriteInt32(configBuf, _hv + 0, 0);     // level = AUTOSELECT（不再写死 5.1）
                     Marshal.WriteInt32(configBuf, _hv + 4, 0);     // tier main
                     Marshal.WriteInt32(configBuf, _hv + 8, 0);
                     Marshal.WriteInt32(configBuf, _hv + 12, 0);
