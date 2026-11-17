@@ -8272,7 +8272,9 @@ async function handler(req, res) {
           const _lk = Number(m.kbps) > 0 && Number(m.kbps) < Number(H264_KBPS);
           if (_lw || _lf || _lk) {
             console.log('h264: 拒绝匿名降档请求（width=' + (m.width || '-') + ' fps=' + (m.fps || '-') + ' kbps=' + (m.kbps || '-') + '）→ 共享主流不允许无主修改');
-            try { res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ ok: false, error: 'client-required-for-downgrade' })); } catch { }
+            // 2026-11-17（审查修正）：这里原来是 403 + ok:false —— 老页面会当成'改档失败'弹红字，甚至重试。
+            // 改成 200 + skipped（和'被动设备不降档'同一种回包语义），页面按正常回包刷新状态即可，不报错、不重试。
+            try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ ok: true, skipped: 'anonymous-downgrade', width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, why: '共享主流不允许无主降档，请带上 client 标识' })); } catch { }
             return;
           }
         }
