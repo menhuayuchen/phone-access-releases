@@ -5647,7 +5647,7 @@ async function handler(req, res) {
   // 明确公开的少量资源（不含任何画面/控制/许可证数据）
   // 2026-11-10：/wc264-worker.js 也要免鉴权 —— Worker 请求是浏览器自己发的，带不上 ?k=。
   // 它只是 RTP 解包 + VideoDecoder 的代码，不含任何密钥或主机信息。
-  const PUBLIC_PATHS = new Set(['/health', '/sw.js', '/wc264-worker.js', '/ca.crt', '/icon-192.png', '/icon-512.png']);
+  const PUBLIC_PATHS = new Set(['/health', '/sw.js', '/wc264-worker.js', '/pcm-worklet.js', '/ca.crt', '/icon-192.png', '/icon-512.png']);
   // 临时诊断：记录每个需要鉴权的请求路径（确认 /wc264-worker.js 到底走到这里没有）
   // 2026-11-10：/wc264-diag 每 30 秒一次，别让它把日志刷满，单独排除。
   if (url.pathname.indexOf('wc264') >= 0 && url.pathname !== '/wc264-diag') { console.log('[diag] wc264 request path=' + JSON.stringify(url.pathname) + ' inPublic=' + PUBLIC_PATHS.has(url.pathname)); }
@@ -8315,6 +8315,8 @@ async function handler(req, res) {
           + ' over=' + n(s.arrOver) + ' under=' + n(s.arrUnder)
           + ' lost=' + n(m.lost) + ' pli=' + n(m.pli)
           + ' canvas=' + n(m.cw) + 'x' + n(m.ch) + ' vid=' + n(m.vw) + 'x' + n(m.vh)
+          // 2026-11-17（音质）：手机端音频缓冲水位(ms)/欠载/微调/硬丢/收到的块数
+          + ' pcm=' + JSON.stringify(m.pcm || null)
           // 2026-11-17：WS 路径（useTrack）下 canvas/vid 可能为 0，靠 init 宣告的 stream 尺寸取证
           + ' stream=' + n(m.sw) + 'x' + n(m.sh)
           + ' tdb=' + String(m.tdb || '-')
@@ -9373,6 +9375,16 @@ async function handler(req, res) {
   // 2026-11-10：WebCodecs 自研接收端的 Worker 脚本。
   // 必须放在兜底鉴权之前 —— Worker 请求是浏览器自己发的，带不上 ?k=，
   // 而且它只是 RTP 解包 + VideoDecoder 的代码，不含任何密钥/画面/主机信息。
+  // 2026-11-17（音质）：PCM 播放 Worklet（在主线程之外跑，页面解 120fps 视频也不会欠载）
+  if (url.pathname === '/pcm-worklet.js') {
+    try {
+      const js = readFileSync(join(HERE, 'pcm-worklet.js'));
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(js);
+    } catch (e) { res.writeHead(404); res.end('not found'); }
+    return;
+  }
+
   if (url.pathname === '/wc264-worker.js') {
     try {
       const js = readFileSync(join(HERE, 'wc264-worker.js'));

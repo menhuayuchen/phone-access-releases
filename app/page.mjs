@@ -4718,6 +4718,22 @@ function ws264Diag() {
       on: 1, ws: 1, hw: 'ws-webcodecs',
       client: (function () { try { return (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { return ''; } })(),
       stats: { ws: 1, dec: h264.frames | 0, drop: h264.errs | 0, cfg: h264.decoderCfg | 0 },
+  // 2026-11-17（音质排障）：手机端音频缓冲水位/欠载/微调次数（手机上没法看控制台，靠这个观察）
+  pcm: (function () {
+    try {
+      const P = window.__pcm || {};
+      // Worklet 模式下统计在音频线程里，通过 port 回传（P.stat）；ScriptProcessor 模式读 PCM_RING。
+      if (P.worklet) {
+        // worklet 模式：stat 由音频线程每秒回传；还没回传（上下文挂起）时也给 w:1，别误报成 ScriptProcessor
+        const s = P.stat || {};
+        return { w: 1, st: P.ctx ? String(P.ctx.state) : '?', ms: s.ms | 0, ur: s.ur | 0, sk: s.sk | 0, dp: s.dp | 0, hd: s.hd | 0, ch: P.chunks | 0 };
+      }
+      const R = PCM_RING;
+      return { w: 0, ms: Math.round(R.avail / 96), ur: R.underruns | 0, sk: R.trimSkip | 0, dp: R.trimDup | 0, hd: R.hardDrops | 0, ch: (P.chunks | 0),
+        sec: (window.isSecureContext ? 1 : 0), aw: (window.AudioContext && AudioContext.prototype && 'audioWorklet' in AudioContext.prototype) ? 1 : 0,
+        werr: window.__pcmWorkletErr || '' };
+    } catch (e) { return null; }
+  })(),
       cw: cw, ch: ch,
       sw: (h264.streamW | 0), sh: (h264.streamH | 0),
       tdb: (function () { try { var d = window.__tapDbg || {}; return (d.down | 0) + '/' + (d.up | 0) + '/' + (d.drop | 0); } catch (e) { return '-'; } })(),
@@ -4919,21 +4935,40 @@ async function restartRtc() {
 
 let audioCtx = null, audioNode = null, audioWs = null;
 // 环形缓冲（交错立体声 Float32）
-const PCM_RING = { cap: 48000 * 2 * 3, data: new Float32Array(48000 * 2 * 3), avail: 0, rd: 0, wr: 0, playing: false };
+// 2026-11-17（音质修复）：目标水位 110ms、软上限 260ms、硬上限 400ms；cap 仍 3 秒。
+const PCM_RING = {
+  cap: 48000 * 2 * 3, data: new Float32Array(48000 * 2 * 3), avail: 0, rd: 0, wr: 0, playing: false,
+  target: 48000 * 2 * 0.14,
+  soft: 48000 * 2 * 0.26,
+  hard: 48000 * 2 * 0.40,
+  trimSkip: 0, trimDup: 0, underruns: 0, hardDrops: 0
+};
 
 function pcmReset() {
   PCM_RING.avail = 0; PCM_RING.rd = 0; PCM_RING.wr = 0; PCM_RING.playing = false;
 }
 
 function pcmPush(f32) {
-  const R = PCM_RING, cap = R.cap, target = 48000 * 2 * 0.08, max = 48000 * 2 * 0.4;
+  // 2026-11-17（关键）：音频上下文没在跑（还没拿到用户手势 / 被系统挂起）时，写进去也播不出来，
+  // 只会把环形缓冲顶到 400ms 硬上限、然后恢复时**永久晚 400ms**（这就是"音画不同步"的直接来源）。
+  try { if (!audioCtx || audioCtx.state !== 'running') { PCM_RING.suspended = 1; return; } } catch (e) { }
+  PCM_RING.suspended = 0;
+  const R = PCM_RING, cap = R.cap;
+  // 写入前保证不覆盖未读数据；真要覆盖也按**帧对齐**丢最旧的（丢奇数会左右声道错位 → 相位反转=电声）
+  if (R.avail + f32.length > cap) {
+    const drop = (R.avail + f32.length - cap + 1) & ~1;
+    R.rd = (R.rd + drop) % cap;
+    R.avail = Math.max(0, R.avail - drop);
+  }
   for (let i = 0; i < f32.length; i++) { R.data[R.wr] = f32[i]; R.wr = (R.wr + 1) % cap; }
   R.avail = Math.min(cap, R.avail + f32.length);
-  if (R.avail > max) {                       // 积压太多就丢最旧的，压住延迟
-    const drop = R.avail - max;
+  // 硬上限（罕见）：一次积压太多才整段丢，按帧对齐
+  if (R.avail > R.hard) {
+    const drop = (R.avail - R.hard + 1) & ~1;
     R.rd = (R.rd + drop) % cap; R.avail -= drop;
+    R.hardDrops++;
   }
-  if (R.avail >= target) R.playing = true;
+  if (R.avail >= R.target) R.playing = true;
 }
 
 function stopPcmAudio() {
@@ -4952,19 +4987,87 @@ async function startPcmAudio() {
     // 连 ws 都建不起来）。放到最后，用超时兜底。
     const ratio = audioCtx.sampleRate / 48000;
     // 页面是 http:// 访问的，AudioWorklet 只在安全上下文可用，所以用 ScriptProcessor 兜底
-    const sp = audioCtx.createScriptProcessor(2048, 0, 2);
+    // 2026-11-17（音质关键）：安全上下文（平板走 https）优先用 AudioWorklet —— 播放跑在
+    // 音频线程，主线程解 120fps HEVC 再忙也不会欠载；这直接消除了"偶尔电声"。
+    // 拿不到就落回下面的 ScriptProcessor（http/老 WebView）。
+    try {
+      if (window.isSecureContext && audioCtx.audioWorklet) {
+        await audioCtx.audioWorklet.addModule('/pcm-worklet.js');
+        const node = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+        node.connect(audioCtx.destination);
+        audioNode = node;
+        PCM_RING.avail = 0; PCM_RING.rd = 0; PCM_RING.wr = 0; PCM_RING.playing = false;
+        const protoW = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        audioWs = new WebSocket(protoW + '//' + location.host + '/ws-audio?k=' + encodeURIComponent(KEY));
+        audioWs.binaryType = 'arraybuffer';
+        window.__pcm = { ctx: audioCtx, node: node, ws: audioWs, chunks: 0, last: null, stat: null, worklet: 1 };
+        node.port.onmessage = function (ev) {
+          try { if (ev.data && ev.data.stat && window.__pcm) window.__pcm.stat = ev.data.stat; } catch (e) { }
+        };
+        if (audioCtx.state !== 'running') {
+          Promise.race([audioCtx.resume().catch(() => { }), new Promise((r) => setTimeout(r, 700))]);
+        }
+        audioWs.onmessage = (ev) => {
+          if (typeof ev.data === 'string') return;
+          if (window.__pcm) window.__pcm.chunks++;
+          const i16 = new Int16Array(ev.data);
+          const f32 = new Float32Array(i16.length);
+          for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+          try { node.port.postMessage({ pcm: f32 }); } catch (e) { }
+        };
+        audioWs.onclose = () => {
+          audioWs = null;
+          if (state.audio && (state.mode === 'mjpeg' || state.mode === 'h264') && !stopped) {
+            setTimeout(() => { if (state.audio && (state.mode === 'mjpeg' || state.mode === 'h264')) startPcmAudio(); }, 1500);
+          }
+        };
+        setStat('声音已开（清晰模式 · Worklet）');
+        return;   // 成功就不再走 ScriptProcessor
+      }
+    } catch (e) {
+      try { window.__pcmWorkletErr = String((e && (e.name + ':' + e.message)) || e).slice(0, 80); } catch (e0) { }
+      console.log('pcm worklet 不可用，回落 ScriptProcessor: ' + (e && e.message));
+      try { if (audioNode) { audioNode.disconnect(); audioNode = null; } } catch (e2) { }
+      try { if (audioWs) { audioWs.close(); audioWs = null; } } catch (e2) { }
+    }
+
+    // 1024 帧 = 21.3ms（原来 2048 帧 = 42.7ms，一次欠载就断 43ms）
+    const sp = audioCtx.createScriptProcessor(1024, 0, 2);
     sp.onaudioprocess = (ev) => {
       const l = ev.outputBuffer.getChannelData(0), r = ev.outputBuffer.getChannelData(1);
-      const n = l.length, need = n * 2, R = PCM_RING;
-      if (!R.playing || R.avail < need) { l.fill(0); r.fill(0); return; }
-      const cap = R.cap;
-      for (let i = 0; i < n; i++) {
-        l[i] = R.data[R.rd];
-        r[i] = R.data[(R.rd + 1) % cap];
+      const frames = l.length, need = frames * 2, R = PCM_RING, cap = R.cap;
+      if (!R.playing || R.avail < need) {
+        l.fill(0); r.fill(0);
+        if (R.playing) R.underruns++;
+        if (window.__pcm) window.__pcm.stat = { playing: R.playing, availMs: Math.round(R.avail / 96) };
+        return;
+      }
+      // 慢速微调（每块最多 1 帧 = 20.8µs，听不出来）：把水位慢慢拉回 110ms 目标，
+      // 避免"攒到 400ms 一次性丢掉"那种爆音和永久音画错位。注意这里改的是**播放读速**，
+      // 不动任何时间戳（规则 0caac6ef：不许连续改时间戳，NetEq 会电音）。
+      let dupLast = false;
+      const over = R.avail - R.target;          // >0 = 比目标多（音频偏晚）
+      if (over > 48000 * 2 * 0.10) {
+        // 超目标 100ms 以上：快速回收，每块最多丢 40ms（一次性轻微跳一下，几块内收敛到目标）
+        const dropSamples = Math.min(over, 48000 * 2 * 0.04);
+        const dropEven = dropSamples & ~1;
+        R.rd = (R.rd + dropEven) % cap; R.avail -= dropEven; R.trimSkip++;
+      } else if (over > 0) {
+        // 目标附近：1 帧/块慢速微调（0.1%，听不出来）
+        if ((R.trimSkip++ % 8) === 0) { R.rd = (R.rd + 2) % cap; R.avail -= 2; }
+      } else if (over < -48000 * 2 * 0.05) {
+        // 比目标少 50ms 以上：本块最后 1 帧重复（拉长 20.8µs）
+        dupLast = true; R.trimDup++;
+      }
+      let prevL = 0, prevR = 0;
+      for (let i = 0; i < frames; i++) {
+        const sl = R.data[R.rd], sr = R.data[(R.rd + 1) % cap];
         R.rd = (R.rd + 2) % cap;
+        l[i] = sl; r[i] = sr; prevL = sl; prevR = sr;
       }
       R.avail -= need;
-      if (window.__pcm) window.__pcm.stat = { stat: 1, playing: R.playing, avail: R.avail };
+      if (dupLast) { l[frames - 1] = prevL; r[frames - 1] = prevR; }
+      if (window.__pcm) window.__pcm.stat = { playing: R.playing, availMs: Math.round(R.avail / 96), sk: R.trimSkip, dp: R.trimDup, ur: R.underruns, hd: R.hardDrops };
     };
     sp.connect(audioCtx.destination);
     audioNode = sp;
@@ -4973,6 +5076,18 @@ async function startPcmAudio() {
     audioWs.binaryType = 'arraybuffer';
     window.__pcm = { ctx: audioCtx, node: sp, ws: audioWs, chunks: 0, last: null, stat: null };
     // 有用户手势时立刻恢复；没有就等下一次点击再恢复（避免卡住）
+    // 2026-11-17：状态变化留痕；恢复成 running 时清一次环形缓冲的"旧积压"
+    // （挂起期间不写，但万一之前攒了，恢复后立刻从干净状态开始攒目标水位）
+    try {
+      audioCtx.onstatechange = function () {
+        try {
+          if (audioCtx && audioCtx.state === 'running') {
+            if (PCM_RING.avail > PCM_RING.target) { pcmReset(); }
+          }
+          console.log('pcm audio state=' + (audioCtx && audioCtx.state));
+        } catch (e) { }
+      };
+    } catch (e) { }
     if (audioCtx.state !== 'running') {
       Promise.race([audioCtx.resume().catch(() => {}), new Promise((r) => setTimeout(r, 700))]);
     }
@@ -11533,7 +11648,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.41';
+export const PAGE_VER = '2026-11-16.47';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
