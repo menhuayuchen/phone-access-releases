@@ -54,6 +54,7 @@ class NvEncSpike
     const int VBV_DIV = 4;          // VBV = kbps/4 位 = 250ms 的预算
 
     static Guid GUID_CODEC_HEVC = new Guid("790cdc88-4522-4d7b-9425-bda9975f7603");
+    static Guid GUID_CODEC_H264 = new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf");
     static Guid GUID_PROFILE_HEVC_MAIN = new Guid("b514c39a-b55b-40fa-878f-f1253b4dfdec");
     static Guid GUID_PRESET_P1 = new Guid("fc0a8d3e-45f8-4cf8-80c7-298871590ebf");
 
@@ -191,6 +192,10 @@ class NvEncSpike
     class Enc
     {
         public int idx;                 // 1 或 2
+        // 2026-11-17（第二路改 H.264）：**每路自己的编码**。以前是全局一个 codecName，
+        // 两路只能同编码；而 H.264 是所有设备都能解的，让第二路固定 H.264 后，
+        // 吃不动 HEVC 的设备也能走第二路拿到高清（不用再掉 5fps 兜底）。
+        public string codec = "hevc";
         public int outW, outH, fps, kbps;
         public bool cbr;
         public SharpDX.Direct3D11.VideoProcessor vproc;
@@ -328,7 +333,7 @@ class NvEncSpike
             {
                 Zero(presetBuf, 8192);
                 Marshal.WriteInt32(presetBuf, 0, unchecked((int)VER_PRESET_CFG));
-                var codecGuid = codecName == "h264" ? new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf") : GUID_CODEC_HEVC;
+                var codecGuid = codec == "h264" ? GUID_CODEC_H264 : GUID_CODEC_HEVC;
 
                 // 取 preset 配置（失败就自建配置；日志只让流 1 打）
                 int rc = -1;
@@ -357,6 +362,34 @@ class NvEncSpike
                     }
                 }
 
+                // 2026-11-17（第二路改 H.264 踩到）：老的 nvEncGetEncodePresetConfig **不认 P1 preset**
+                // （P1~P7 是新版 API 的 preset），所以一直走下面"自建最小配置"那条路。
+                // 手搓的 NV_ENC_CONFIG 是按 HEVC 写的；H.264 的 codec 配置是另一个 union 布局，
+                // 直接套会报 `rc=8 Unsupported color format`（实测第二路就死在这）。
+                // 修法：H.264 这条流改用 **nvEncGetEncodePresetConfigEx**（支持 P1 + tuning）拿驱动真实配置，
+                // HEVC 主路仍走原来的老路，一行不动 —— 把改动范围限制在第二路。
+                if (rc != 0 && codec == "h264" && fPresetEx != null)
+                {
+                    int tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+                    for (int ver = 5; ver >= 1 && rc != 0; ver--)
+                    {
+                        foreach (bool hi in new[] { true, false })
+                        {
+                            Zero(presetBuf, 8192);
+                            uint sv = NVENCAPI_VERSION | ((uint)ver << 16) | (0x7u << 28);
+                            if (hi) sv |= (1u << 31);
+                            Marshal.WriteInt32(presetBuf, 0, unchecked((int)sv));
+                            rc = fPresetEx(session, ref codecGuid, ref presetGuid, tuning, presetBuf);
+                            if (rc == NV_ENC_SUCCESS)
+                            {
+                                okVer = sv;
+                                if (logVerbose || idx == 2) Console.WriteLine("[s" + idx + "] preset(Ex) ok ver=0x" + sv.ToString("X8"));
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 IntPtr srcCfg = IntPtr.Add(presetBuf, 8);
                 if (rc == 0)
                 {
@@ -364,7 +397,15 @@ class NvEncSpike
                 }
                 else
                 {
-                    // 自建最小可用 NV_ENC_CONFIG（HEVC）
+                    // 自建最小可用 NV_ENC_CONFIG 只对 HEVC 成立（按 HEVC 的 codec 段布局写的）。
+                    // H.264 走到这里说明两条 preset API 都失败了 —— 宁可**不启动第二路**，
+                    // 也不要把 HEVC 布局硬塞给 H.264（实测会 rc=8 Unsupported color format，
+                    // 更糟的是它会让整个编码器进程退出、主路跟着黑）。
+                    if (codec == "h264")
+                    {
+                        Console.WriteLine("[s" + idx + "] FAIL: H.264 preset 不可用（rc=" + rc + "），不启动第二路");
+                        return false;
+                    }
                     Zero(configBuf, 8192);
                     int _offRc0 = (int)Marshal.OffsetOf(typeof(ConfigHead), "rcParams");
                     int _offProf0 = (int)Marshal.OffsetOf(typeof(ConfigHead), "profileGUID");
@@ -429,7 +470,7 @@ class NvEncSpike
                     if (rc2 != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] FAIL: InitializeEncoder rc=" + rc2 + " " + LastErr()); return false; }
                     configBufKeep = configBuf;
                     curFps = fps; curKbps = kbps;
-                    Console.WriteLine("[s" + idx + "] nvenc init ok " + outW + "x" + outH + "@" + fps + " " + kbps + "kbps " + codecName + (cbr ? " cbr" : " vbr"));
+                    Console.WriteLine("[s" + idx + "] nvenc init ok " + outW + "x" + outH + "@" + fps + " " + kbps + "kbps " + codec + (cbr ? " cbr" : " vbr"));
                 }
                 finally { Marshal.FreeHGlobal(initBuf); }
 
@@ -593,7 +634,7 @@ class NvEncSpike
                     var ih = new InitHead
                     {
                         version = VER_INIT,
-                        encodeGUID = codecName == "h264" ? new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf") : GUID_CODEC_HEVC,
+                        encodeGUID = codec == "h264" ? GUID_CODEC_H264 : GUID_CODEC_HEVC,
                         presetGUID = GUID_PRESET_P1,
                         encodeWidth = (uint)outW,
                         encodeHeight = (uint)outH,
@@ -653,6 +694,10 @@ class NvEncSpike
     static byte[] AnnexBToAvcc(byte[] data, Enc e, out bool isKey)
     {
         isKey = false;
+        // 2026-11-17（第二路改 H.264）：NAL 头解析按本路编码走 —— HEVC 的类型在 (b>>1)&0x3F，
+        // H.264 在 b&0x1F；参数集编号也不同（HEVC 32/33/34=VPS/SPS/PPS，H.264 7/8=SPS/PPS），
+        // 关键帧 HEVC 19/20、H.264 是 5(IDR)。
+        bool h264 = (e.codec == "h264");
         var list = new List<byte[]>();
         int i = 0;
         while (i < data.Length - 3)
@@ -663,7 +708,7 @@ class NvEncSpike
             if (start < 0) { i++; continue; }
             int nalStart = start + hdr;
             if (nalStart >= data.Length) break;
-            int type = (data[nalStart] >> 1) & 0x3F;
+            int type = h264 ? (data[nalStart] & 0x1F) : ((data[nalStart] >> 1) & 0x3F);
             int next = data.Length;
             for (int j = nalStart + 1; j < data.Length - 2; j++)
             {
@@ -674,7 +719,17 @@ class NvEncSpike
             {
                 byte[] nal = new byte[len];
                 Array.Copy(data, nalStart, nal, 0, len);
-                if (type == 32) e.vps = nal;
+                if (h264)
+                {
+                    if (type == 7) e.sps = nal;             // H.264 SPS
+                    else if (type == 8) e.pps = nal;        // H.264 PPS
+                    else
+                    {
+                        if (type == 5) isKey = true;        // IDR
+                        list.Add(nal);
+                    }
+                }
+                else if (type == 32) e.vps = nal;
                 else if (type == 33) e.sps = nal;
                 else if (type == 34) e.pps = nal;
                 else
@@ -733,9 +788,34 @@ class NvEncSpike
         return ms.ToArray();
     }
 
-    // =====================================================================
-    //  stdout 输出（单路 / 双路）
-    // =====================================================================
+    // 2026-11-17（第二路改 H.264）：H.264 的 AVCDecoderConfigurationRecord（avcC）。
+    // 和 hvcC 的区别：只有 SPS/PPS 两组，前 4 字节就是 profile/compat/level，
+    // lengthSizeMinusOne=3（和 AVCC 的 4 字节长度前缀对应）。client 的 VideoDecoder 直接吃。
+    static byte[] BuildAvcC(Enc e)
+    {
+        byte[] s = e.sps, p = e.pps;
+        if (s == null || p == null || s.Length < 4) return null;
+        var ms = new MemoryStream();
+        ms.WriteByte(1);                    // configurationVersion
+        ms.WriteByte(s[1]);                 // AVCProfileIndication
+        ms.WriteByte(s[2]);                 // profile_compatibility
+        ms.WriteByte(s[3]);                 // AVCLevelIndication
+        ms.WriteByte(0xFF);                 // reserved(6) + lengthSizeMinusOne=3
+        ms.WriteByte(0xE1);                 // reserved(3) + numOfSequenceParameterSets=1
+        ms.WriteByte((byte)(s.Length >> 8)); ms.WriteByte((byte)s.Length);
+        ms.Write(s, 0, s.Length);
+        ms.WriteByte(1);                    // numOfPictureParameterSets
+        ms.WriteByte((byte)(p.Length >> 8)); ms.WriteByte((byte)p.Length);
+        ms.Write(p, 0, p.Length);
+        return ms.ToArray();
+    }
+    // avc1.PPCCLL（profile/compat/level 三个字节的十六进制）
+    static string AvcCodecString(Enc e)
+    {
+        byte[] s = e.sps;
+        if (s == null || s.Length < 4) return "avc1.42E01E";
+        return "avc1." + s[1].ToString("X2") + s[2].ToString("X2") + s[3].ToString("X2");
+    }
     static Stream stdout_ = null;
     static bool initAllSent = false;
 
@@ -754,13 +834,18 @@ class NvEncSpike
 
         if (!dualMode)
         {
-            // 单路：与服务端老格式完全一致
+            // 单路：与服务端老格式完全一致（H.264 时换成 avc1 + avcC）
             if (!e.initSent)
             {
-                if (e.vps == null || e.sps == null || e.pps == null) return;
-                byte[] hvcC = BuildHvcC(e);
-                string json = "{\"type\":\"h264-init\",\"codec\":\"hvc1.1.6.L153.90\",\"kind\":\"hevc\",\"description\":\""
-                    + Convert.ToBase64String(hvcC) + "\",\"timescale\":90000,\"width\":" + e.outW + ",\"height\":" + e.outH + "}\n";
+                bool h264 = (e.codec == "h264");
+                if (h264) { if (e.sps == null || e.pps == null) return; }
+                else { if (e.vps == null || e.sps == null || e.pps == null) return; }
+                byte[] desc = h264 ? BuildAvcC(e) : BuildHvcC(e);
+                if (desc == null) return;
+                string json = "{\"type\":\"h264-init\",\"codec\":\"" + (h264 ? AvcCodecString(e) : "hvc1.1.6.L153.90")
+                    + "\",\"kind\":\"" + (h264 ? "h264" : "hevc") + "\",\"sampleEntry\":\"" + (h264 ? "avc1" : "hvc1")
+                    + "\",\"description\":\"" + Convert.ToBase64String(desc)
+                    + "\",\"timescale\":90000,\"width\":" + e.outW + ",\"height\":" + e.outH + "}\n";
                 byte[] jb = System.Text.Encoding.UTF8.GetBytes(json);
                 Out().Write(jb, 0, jb.Length);
                 Out().Flush();
@@ -802,11 +887,17 @@ class NvEncSpike
         for (int i = 0; i < encs.Count; i++)
         {
             var e = encs[i];
-            byte[] hvcC = BuildHvcC(e);
+            // 2026-11-17（第二路改 H.264）：每条流各自报自己的编码/参数集/采样入口，
+            // 客户端据此 configure 对应的解码器（主路 HEVC + 第二路 H.264 可以同时在一条 stdout 上跑）。
+            bool h264 = (e.codec == "h264");
+            byte[] desc = h264 ? BuildAvcC(e) : BuildHvcC(e);
             if (i > 0) sb.Append(",");
             sb.Append("{\"stream\":").Append(e.idx)
-              .Append(",\"codec\":\"hvc1.1.6.L153.90\",\"kind\":\"hevc\",\"description\":\"")
-              .Append(Convert.ToBase64String(hvcC))
+              .Append(",\"codec\":\"").Append(h264 ? AvcCodecString(e) : "hvc1.1.6.L153.90")
+              .Append("\",\"kind\":\"").Append(h264 ? "h264" : "hevc")
+              .Append("\",\"sampleEntry\":\"").Append(h264 ? "avc1" : "hvc1")
+              .Append("\",\"description\":\"")
+              .Append(desc == null ? "" : Convert.ToBase64String(desc))
               .Append("\",\"timescale\":90000,\"width\":").Append(e.outW)
               .Append(",\"height\":").Append(e.outH).Append("}");
         }
@@ -980,7 +1071,9 @@ class NvEncSpike
         if (!LoadNvenc()) return;
 
         var encs = new List<Enc>();
-        var e1 = new Enc { idx = 1, outW = w1, outH = h1, fps = fps1, kbps = kbps1, cbr = cbr, logVerbose = true };
+        // 2026-11-17（第二路改 H.264）：每路各自一个 codec。主路跟 argv[6]，第二路可选 argv[14]（默认 hevc，
+        // 保持老行为；服务端需要"给吃不动 HEVC 的设备一条高清路"时才传 h264）。
+        var e1 = new Enc { idx = 1, outW = w1, outH = h1, fps = fps1, kbps = kbps1, cbr = cbr, codec = codecName, logVerbose = true };
         encs.Add(e1);
         if (dualMode)
         {
@@ -988,7 +1081,9 @@ class NvEncSpike
             int h2 = args.Length > 11 ? int.Parse(args[11]) : 720;
             int fps2 = args.Length > 12 ? int.Parse(args[12]) : 30;
             int kbps2 = args.Length > 13 ? int.Parse(args[13]) : 8000;
-            encs.Add(new Enc { idx = 2, outW = w2, outH = h2, fps = fps2, kbps = kbps2, cbr = cbr, logVerbose = false });
+            string codec2 = args.Length > 14 ? args[14].ToLowerInvariant() : "hevc";
+            if (codec2 != "h264") codec2 = "hevc";
+            encs.Add(new Enc { idx = 2, outW = w2, outH = h2, fps = fps2, kbps = kbps2, cbr = cbr, codec = codec2, logVerbose = false });
         }
 
         foreach (var e in encs)

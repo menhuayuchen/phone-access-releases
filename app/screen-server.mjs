@@ -1458,6 +1458,19 @@ function h264NativeDualProfile() {
 //   · 档位真变了才重启编码器（防抖 12 秒，且重启后排 4 秒再动手，避免连接风暴）。
 // ============================================================================
 const DUAL_TIERS = [2560, 1920, 1600, 1280];
+// 2026-11-17（第二路改 H.264）：第二路固定编 H.264 —— H.264 天下所有设备都能解，
+// 所以第二路既能喂"解不动主路的弱设备"，也能喂"根本不吃 HEVC 的设备"（这类以前只能掉 5fps 兜底）。
+// 想回到老行为（第二路也编 HEVC）把配置 screen.h264.nativeDualS2Codec 设成 "hevc"。
+function h264DualS2Codec() {
+  // 2026-11-17（实测结论）：本机 nvEncodeAPI64.dll 是 **API 11**，老版 nvEncGetEncodePresetConfig
+  // 和新版 Ex 变体**都不认 P1 preset**（rc=15），所以编码器一直走""手搓 NV_ENC_CONFIG""那条路；
+  // 而手搓的布局是按 HEVC 写的，H.264 的 codec 段是另一个 union → InitializeEncoder 报
+  // ""rc=8 Unsupported color format""（实测第二路就死在这）。所以第二路暂**仍编 HEVC**；
+  // 吃不动 HEVC 的设备改走""唯一观众时允许整体切 ffmpeg H.264""那条路（见 h264Ensure）。
+  // 将来要开：先把 P1 preset 这条路打通（换新版 DLL 或用经典 preset GUID），再把默认值改成 h264。
+  try { return String((cfgH264 && cfgH264.nativeDualS2Codec) || '').toLowerCase() === 'h264' ? 'h264' : 'hevc'; }
+  catch { return 'hevc'; }
+}
 function dualTierFromCap(cap, curW) {
   const mainW = Number(curW) > 0 ? Number(curW) : (H264_W || 1920);
   const mainF = Math.min(120, Number(H264_FPS) || 60);
@@ -1549,13 +1562,21 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
       }
       // 2026-11-17（两路）：双路 init 形如 {dual:true, streams:[{stream,W,H,description}]}
       if (j.dual === true && Array.isArray(j.streams) && j.streams.length >= 1) {
+        // 2026-11-17（第二路改 H.264）：每条流按**自己上报的编码**建 init（主路 hvc1 / 第二路 avc1），
+        // 以前这里写死 hevc，第二路一旦编 H.264 就会把 avcC 当成 hvcC 解析 → 客户端 configure 失败。
         const mk = (s) => {
-          const h = s.description ? Buffer.from(String(s.description), 'base64') : null;
+          const desc = s.description ? Buffer.from(String(s.description), 'base64') : null;
+          const kindStr = String(s.kind || '').toLowerCase();
+          const codecStr = String(s.codec || '');
+          const isAvc = (kindStr === 'h264') || /^avc1/i.test(codecStr);
           return {
-            avcC: null, hvcC: h, kind: 'hevc', sampleEntry: 'hvc1',
+            avcC: isAvc ? desc : null,
+            hvcC: isAvc ? null : desc,
+            kind: isAvc ? 'h264' : 'hevc',
+            sampleEntry: isAvc ? 'avc1' : 'hvc1',
             timescale: Number(s.timescale) || 90000,
             width: Number(s.width) || H264_W, height: Number(s.height) || H264_H,
-            codec: String(s.codec || 'hvc1.1.6.L153.90'), sprop: null
+            codec: codecStr || (isAvc ? 'avc1.42E01E' : 'hvc1.1.6.L153.90'), sprop: null
           };
         };
         h264.dualInit = {};
@@ -1581,19 +1602,26 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
       }
       h264.dualMode = false;
       h264.dualInit = null;
-      const hvcC = j.description ? Buffer.from(String(j.description), 'base64') : null;
-      h264.initInfo = {
-        avcC: null,
-        hvcC: hvcC,
-        kind: 'hevc',
-        sampleEntry: 'hvc1',
-        timescale: Number(j.timescale) || 90000,
-        width: Number(j.width) || H264_W,
-        height: Number(j.height) || H264_H,
-        codec: String(j.codec || 'hvc1.1.6.L153.90'),
-        sprop: null
-      };
+      // 单路原生：同样按上报的编码建 init（老行为是 hevc；H.264 只在第二路用，这里为一致性也支持）
+      {
+        const _desc = j.description ? Buffer.from(String(j.description), 'base64') : null;
+        const _kind = String(j.kind || '').toLowerCase();
+        const _codec = String(j.codec || '');
+        const _avc = (_kind === 'h264') || /^avc1/i.test(_codec);
+        h264.initInfo = {
+          avcC: _avc ? _desc : null,
+          hvcC: _avc ? null : _desc,
+          kind: _avc ? 'h264' : 'hevc',
+          sampleEntry: _avc ? 'avc1' : 'hvc1',
+          timescale: Number(j.timescale) || 90000,
+          width: Number(j.width) || H264_W,
+          height: Number(j.height) || H264_H,
+          codec: _codec || (_avc ? 'avc1.42E01E' : 'hvc1.1.6.L153.90'),
+          sprop: null
+        };
+      }
       try {
+        const hvcC = h264.initInfo.hvcC;
         const hi = hvcC ? hevcHvcCInfo(hvcC) : null;
         if (hi && hi.vps.length && hi.sps.length && hi.pps.length) {
           h264.initInfo.sprop = {
@@ -1606,7 +1634,7 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
       } catch { }
       inited = true;
       console.log('h264: [native] init ' + h264.initInfo.codec + ' ' + h264.initInfo.width + 'x' + h264.initInfo.height
-        + ' hvcC=' + (hvcC ? hvcC.length : 0) + 'B');
+        + ' desc=' + ((h264.initInfo.hvcC || h264.initInfo.avcC || { length: 0 }).length) + 'B');
       for (const ws of h264.clients) { try { h264SendInit(ws); } catch { } }
     }
     // 逐帧：单路 [ts][key][len][data]（9 字节头）；双路 [stream][ts][key][len][data]（10 字节头）
@@ -1798,7 +1826,7 @@ function h264Start() {
       // 2026-11-17（第二路换档）：启动时用"当前第二路观众的最弱档"，没人看就沿用上次的档位
       const __p2 = __dualNat ? h264EffectiveDualProfile() : null;
       if (__p2) { h264.lastDualProfile = __p2; }
-      if (__p2) nargs.push('dual', String(__p2.w), String(__p2.h), String(__p2.fps), String(__p2.kbps));
+      if (__p2) nargs.push('dual', String(__p2.w), String(__p2.h), String(__p2.fps), String(__p2.kbps), h264DualS2Codec());
       h264.dualProfile = __p2 || null;
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
       console.log('h264: [native] args=' + nargs.join(' '));
@@ -1966,6 +1994,16 @@ function h264StartWindow() {
 
 function h264Stop() {
   if (h264.stopTimer) { clearTimeout(h264.stopTimer); h264.stopTimer = null; }
+  // 2026-11-17（非 HEVC 设备的临时切档）：为了给"吃不动 HEVC 的设备"临时切到 ffmpeg H.264 之后，
+  // 编码器一停就把 codec 愿望**恢复成配置默认（HEVC）** —— 否则下一次启动还会是 H.264，
+  // 你平板（能解 HEVC）就再也回不到零拷贝原生编码了。
+  try {
+    if (h264.__h264Temporary) {
+      h264.__h264Temporary = 0;
+      H264_WANT_CODEC = H264_CODEC_CFG;
+      console.log('h264: 临时 H.264 结束，编码器下次启动恢复成 ' + H264_CODEC_CFG);
+    }
+  } catch { }
   // 单窗口模式：采集端必须一起收掉，否则 h264Start 会被 h264.cap 挡住
   if (h264.cap) { const c = h264.cap; h264.cap = null; try { c.kill(); } catch { } }
   h264.winRect = null;   // 停止采集后旧的客户区矩形不再可信
@@ -2006,11 +2044,31 @@ function h264Ensure(wantCodec, force) {
   try {
     const __locked = (H264_CODEC_CFG === 'hevc') && !!(cfgH264 && cfgH264.nativeEncoder === true) && fileExists(NATIVE_ENC_EXE);
     if (__locked && wantCodec === 'h264') {
-      if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
-        h264.__lockWarnedAt = Date.now();
-        console.log('h264: 原生编码器模式锁定 HEVC，忽略客户端的 H.264 请求（该设备走兜底通道）');
+      // 2026-11-17（给"吃不动 HEVC 的设备"一条高清路）：锁的本意是"一台设备回落 H.264 不能把
+      // 全家人拖下水"。所以判据不该是"锁死"，而是**还有其他观众吗**：
+      //   · 只有它一个人在看（或压根没人看）→ 允许整体切到 ffmpeg H.264，让它也能有高清
+      //     （以前一律忽略 → 这类设备只能掉 5fps 的 MJPEG 兜底，实测 Android WebView 老版本/Linux Chrome 都这样）。
+      //   · 还有别人在看 → 保持 HEVC 不动，它继续走兜底，绝不让别人的画面跟着降级。
+      let __others = 0;
+      try {
+        __others = (h264.clients ? h264.clients.size : 0)
+          + (rtc264Status.sessions || 0)
+          + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
+      } catch { __others = 0; }
+      // 注意：offer 这一侧"正要开始看"的那台设备还没被算进任何计数里，所以这里的 __others
+      // 就是**其他观众**的人数。必须是 0 才允许切（哪怕只剩 1 个 WS 观众，也不能拉着它一起降级）。
+      if (__others === 0) {
+        if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
+          h264.__lockWarnedAt = Date.now();
+          console.log('h264: 只有 1 个观众且它要 H.264 → 允许切 ffmpeg H.264（原生模式让位，H.264 也是硬编）');
+        }
+      } else {
+        if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
+          h264.__lockWarnedAt = Date.now();
+          console.log('h264: 原生编码器模式锁定 HEVC（还有 ' + (__others - 1) + ' 个其他观众），忽略这台设备的 H.264 请求（它走兜底通道）');
+        }
+        wantCodec = 'hevc';
       }
-      wantCodec = 'hevc';
     }
   } catch { }
   if (wantCodec === 'hevc') {
@@ -2093,14 +2151,25 @@ async function offerSessionCodec(desired) {
     const side = await http264('/health', 'GET', null, 800);
     if (side && typeof side.sessions === 'number') liveSessions = side.sessions;
   } catch { }
-  // 2026-11-17：原生模式下主路只有 HEVC —— 要 h264 的客户端在 RTC 这条路上没东西可谈，
-  // 直接告诉页面去走兜底，避免反复 offer → 失败 → 重连（实测会把全局编码器拖成 h264）。
+  // 2026-11-17：原生模式下主路只有 HEVC —— 要 h264 的客户端在 RTC 这条路上没东西可谈。
+  // 但"一律拒绝"会让这类设备直接掉进 5fps 的 MJPEG 兜底（实测 Android 老 WebView / Linux Chrome）。
+  // 现在按观众数区分：
+  //   · 没有别的观众（liveSessions==0 且没有 WS 观众）→ 允许切 ffmpeg H.264（硬编，画质/帧率都正常）；
+  //   · 还有别人在看 → 维持 HEVC 和 409，绝不把别人的画面拖下水。
+  let __allowH264Switch = false;
   try {
     const __locked2 = (H264_CODEC_CFG === 'hevc') && !!(cfgH264 && cfgH264.nativeEncoder === true) && fileExists(NATIVE_ENC_EXE);
     if (__locked2 && String(desired) === 'h264') {
-      console.log('[rtc264-offer] native-hevc-only：客户端要 h264，但原生模式只有 HEVC → 让页面走兜底');
-      try { res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, reason: 'native-hevc-only' })); } catch { }
-      return;
+      const __others2 = Math.max(0, liveSessions) + ((h264.clients && h264.clients.size) || 0);
+      if (__others2 === 0) {
+        __allowH264Switch = true;
+        try { h264.__h264Temporary = 1; } catch (e) { }   // 编码器一停就回 HEVC（见 h264Stop）
+        console.log('[rtc264-offer] 客户端要 h264，且没有其他观众 → 允许切 ffmpeg H.264（原生让位，之后自动回 HEVC）');
+      } else {
+        console.log('[rtc264-offer] native-hevc-only：客户端要 h264，但还有 ' + __others2 + ' 个其他观众 → 让页面走兜底');
+        try { res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, reason: 'native-hevc-only' })); } catch { }
+        return;
+      }
     }
   } catch { }
   const noOtherViewer = liveSessions === 0 && (!h264.clients || h264.clients.size === 0);
@@ -7956,14 +8025,20 @@ async function handler(req, res) {
         const capW = ceil && Number(ceil.w) > 0 ? Number(ceil.w) : 0;
         const capF = ceil && Number(ceil.fps) > 0 ? Number(ceil.fps) : 0;
         const needLow = (capW > 0 && capW < H264_W) || (capF > 0 && capF < Math.min(60, H264_FPS));
-        const stream = needLow ? 2 : 1;
+        // 2026-11-17（第二路改 H.264）：**吃不动 HEVC 的设备**直接分到第二路（H.264）——
+        // 这样它也有高清，不用再掉进 5fps 的 MJPEG 兜底；主路继续 HEVC，不影响其他观众。
+        const wantH264 = String(m.codec || '').toLowerCase() === 'h264';
+        const s2IsH264 = (h264DualS2Codec() === 'h264');
+        const needLowFinal = needLow || (wantH264 && s2IsH264);
+        const stream = needLowFinal ? 2 : 1;
         // 档位变化（有人开始看第二路 / 走的人让剩下的观众能升档）→ 统一交给 h264DualReplan 处理，
         // 里面带防抖和"只按宽度/帧率判断"，不会因为 kbps 抖动反复重启。
-        if (needLow) setTimeout(() => { try { h264DualReplan('stream-pick'); } catch { } }, 1000);
+        if (needLowFinal) setTimeout(() => { try { h264DualReplan('stream-pick'); } catch { } }, 1000);
         jr(200, {
           ok: true, stream: stream, dual: true,
-          why: needLow ? 'native-dual-low' : 'native-dual-main',
-          profile: needLow ? (selfTier || h264EffectiveDualProfile() || { w: 1280, h: 800, fps: 60, kbps: 8000 })
+          why: (wantH264 && s2IsH264) ? 'native-dual-s2-h264' : (needLow ? 'native-dual-low' : 'native-dual-main'),
+          s2codec: h264DualS2Codec(),
+          profile: needLowFinal ? (selfTier || h264EffectiveDualProfile() || { w: 1280, h: 800, fps: 60, kbps: 8000 })
             : { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS },
           main: { w: H264_W, h: H264_H, fps: H264_FPS }
         });

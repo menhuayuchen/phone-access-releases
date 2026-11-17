@@ -3111,6 +3111,9 @@ function hevcFallbackBlocked() {
   var win = (!_hwKnown || __hevcCap.hw) ? HEVC_RETRY_MS : HEVC_OFF_MS;
   return (Date.now() - HEVC_OFF_AT_MEM) < win;
 }
+// 2026-11-17（调试开关）：URL 带 ?nohevc=1 → 页面按"这台设备吃不动 HEVC"处理。
+// 用途：验证"非 HEVC 设备走第二路 H.264"这条链路（生产不会带这个参数，行为不变）。
+try { if (/[?&]nohevc=1(&|$)/.test(location.search)) { window.__paNoHevc = 1; } } catch (e) { }
 function markHevcFallback(why) {
   HEVC_OFF_AT_MEM = Date.now();
   // 只有"侧车明确说对端不支持这个 codec"才算协商级终局。
@@ -3217,6 +3220,8 @@ function waitHevcCap(ms) {
 }
 // 返回这一次会话该用的 codec（'h264' | 'hevc'）。st = /h264-status 的结果。
 async function resolveSessionCodec(st) {
+  // 2026-11-17（调试开关）：?nohevc=1 直接按"这台设备吃不动 HEVC"走，用来验证第二路 H.264
+  if (window.__paNoHevc) { try { markHevcFallback('调试 nohevc=1'); setNote('调试：按不支持 HEVC 处理（应走第二路 H.264）', 6000); } catch (e) { } return 'h264'; }
   var explicit = '';
   try { explicit = String(new URLSearchParams(location.search).get('codec') || '').toLowerCase(); } catch (e) { }
   var want = 'h264';
@@ -4333,6 +4338,14 @@ function updateWsHud() {
 }
 async function startH264() {
   stopRtc264('switch-to-h264');                       // 从 WebRTC264 切回来时先收掉 RTC 会话，避免两路同时解码
+  // 2026-11-17（调试）：?nohevc=1 时直接走 WebRTC 的 H.264 路线。
+  // 为什么必须绕这一下：WS 通道的 init 是服务端给什么就解什么，这台平板自己 HEVC 解得了，
+  // 光让页面"以为不支持 HEVC"并不能触发服务端的"非 HEVC 设备"分支；走 RTC 才会带
+  // codec=h264 去 /rtc264/offer，才验证得到"唯一观众 → 允许切 ffmpeg H.264"这条逻辑。
+  if (window.__paNoHevc) {
+    try { h264.codec = 'h264'; } catch (e) { }
+    try { if (typeof startRtc264 === 'function') { startRtc264(); return; } } catch (e) { }
+  }
   try { syncWin264(); } catch (e) { }  // 单窗口采集开关：切到清晰模式时把当前窗口/全屏重新告诉服务端
   try { sendCaptureArgs(false); } catch (e) { }   // 显示器序号 + 裁剪矩形；2026-11-14：不再强制（force=true 会每次重连都重复下发）
   let st = null;
@@ -4604,6 +4617,9 @@ async function startH264() {
           h264.decoder.configure({ codec: m.codec, description: desc, optimizeForLatency: true });
           h264.streamW = m.width || 0;
           h264.streamH = m.height || 0;
+          // 2026-11-17（第二路改 H.264）：按服务端实际下发的编码更新本地 codec ——
+          // 走到第二路（avc1）时 HUD/诊断必须显示 H.264，否则排障会被误导。
+          try { if (m.codec) h264.codec = /^avc1/i.test(String(m.codec)) ? 'h264' : 'hevc'; } catch (e0) { }
           // 2026-11-17（平板实测踩到的真 bug）：VideoDecoder 在 configure()/flush() 之后**必须先喂关键帧**，
           // 否则抛 "A key frame is required after configure() or flush()"，一连串错误又被判成"解不了"。
           // 我们接的是**运行中的实时流**，连上的瞬间多半是 delta 帧 —— 所以这里标记"等关键帧"，
@@ -11854,7 +11870,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.60';
+export const PAGE_VER = '2026-11-17.62';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
