@@ -1,0 +1,749 @@
+package com.lightscreen.app;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
+/**
+ * 壳层原生播放器（灰度版 v1）：MediaCodec 硬解 → SurfaceView 零拷贝上屏。
+ *
+ * 为什么要有它：WebView 的 WebCodecs 路线在真机上呈现只有 75~85fps，而同一台设备
+ * 用 MediaCodec → SurfaceView 实测能到 118fps（见 android/native-spike 的验证）。
+ * 这个 Activity 就是把那条验证过的通路接进产品 App 的最小实现。
+ *
+ * 设计要点（都是为了"不炸、好退"）：
+ *   · **自包含单文件**：WS 客户端、解码器、输入、HUD 都在这里，不动 MainActivity 一行；
+ *   · 用 Intent extras 传参（base/key/client），不读全局状态，便于从 WebView 页或 adb 拉起；
+ *   · 任何一步失败都只 finish() 回 WebView，不影响原有链路（灰度开关就是"别进这个 Activity"）；
+ *   · 只做**视频 + 输入**，音频先不接（音频通道还要对齐 /ws-audio 与音画同步，单独一轮做）。
+ *
+ * 启动（真机调试）：
+ *   adb shell am start -n com.lightscreen.app/.NativePlayerActivity \
+ *       --es base "wss://dsh-laptop.tailb9b4f0.ts.net" --es key "<访问密钥>" --es client "native-test"
+ */
+public class NativePlayerActivity extends Activity implements SurfaceHolder.Callback {
+
+    static final String TAG = "NativePlayer";
+
+    // ---- Intent 参数 ----
+    static final String EX_BASE = "base";      // wss://host（不带路径）或 ws://host:port
+    static final String EX_KEY = "key";        // 访问密钥
+    static final String EX_CLIENT = "client";  // 设备标识（可空，服务端会补一个）
+    static final String EX_CODEC = "codec";    // hevc（默认）/ h264
+
+    private String base = "";
+    private String key = "";
+    private String client = "";
+    private String wantCodec = "hevc";
+
+    private SurfaceView surfaceView;
+    private TextView hud;
+    private Decoder decoder;
+    private WsClient videoWs;
+    private InputClient inputWs;
+
+    private volatile int streamW = 0, streamH = 0;
+    private volatile long lastStatsAt = 0;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try {
+            base = str(getIntent().getStringExtra(EX_BASE));
+            key = str(getIntent().getStringExtra(EX_KEY));
+            client = str(getIntent().getStringExtra(EX_CLIENT));
+            String c = str(getIntent().getStringExtra(EX_CODEC));
+            if (c.length() > 0) wantCodec = c.toLowerCase();
+        } catch (Throwable ignored) { }
+        if (base.length() == 0) {
+            Log.e(TAG, "缺少 base 参数，直接退出");
+            finish();
+            return;
+        }
+        if (client.length() == 0) client = "native-" + Long.toHexString(System.currentTimeMillis() & 0xffffff);
+
+        FrameLayout root = new FrameLayout(this);
+        surfaceView = new SurfaceView(this);
+        surfaceView.getHolder().addCallback(this);
+        root.addView(surfaceView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        hud = new TextView(this);
+        hud.setTextColor(Color.parseColor("#B9F6CA"));
+        hud.setTextSize(11f);
+        hud.setPadding(18, 12, 18, 12);
+        hud.setBackgroundColor(0x66000000);
+        hud.setText("正在连接…");
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        hp.gravity = Gravity.TOP | Gravity.START;
+        root.addView(hud, hp);
+
+        setContentView(root);
+
+        // 触摸 → 服务端输入通道
+        surfaceView.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                handleTouch(e);
+                return true;
+            }
+        });
+    }
+
+    // ---------------- Surface 生命周期 ----------------
+
+    @Override public void surfaceCreated(SurfaceHolder h) {
+        startStream(h.getSurface());
+    }
+
+    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
+
+    @Override public void surfaceDestroyed(SurfaceHolder h) {
+        stopStream();
+    }
+
+    private synchronized void startStream(Surface surface) {
+        stopStream();
+        decoder = new Decoder(surface);
+        String url = joinWs(base, "/ws-h264")
+                + "?k=" + enc(key) + "&client=" + enc(client)
+                + "&codec=" + enc(wantCodec) + "&stream=1";
+        videoWs = new WsClient(url, new WsClient.Listener() {
+            @Override public void onOpen() {
+                setHud("已连接，等待首帧…");
+            }
+            @Override public void onText(String t) {
+                handleInit(t);
+            }
+            @Override public void onBinary(byte[] p) {
+                handleFrame(p);
+            }
+            @Override public void onClose(String why) {
+                setHud("连接断开：" + why);
+                // 简单重连（3 秒后一次，避免风暴）
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (!isFinishing() && surfaceView != null && surfaceView.getHolder().getSurface() != null) {
+                            Surface s2 = surfaceView.getHolder().getSurface();
+                            if (s2 != null && s2.isValid()) startStream(s2);
+                        }
+                    }
+                }, 3000);
+            }
+        });
+        videoWs.start();
+
+        String inUrl = joinWs(base, "/ws-input")
+                + "?k=" + enc(key) + "&client=" + enc(client) + "&stream=1";
+        inputWs = new InputClient(inUrl);
+        inputWs.start();
+
+        ui.postDelayed(statsTick, 1000);
+    }
+
+    private synchronized void stopStream() {
+        try { if (videoWs != null) videoWs.stop(); } catch (Throwable ignored) { }
+        try { if (inputWs != null) inputWs.stop(); } catch (Throwable ignored) { }
+        videoWs = null;
+        inputWs = null;
+        try { if (decoder != null) decoder.release(); } catch (Throwable ignored) { }
+        decoder = null;
+    }
+
+    @Override protected void onDestroy() {
+        try { ui.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
+        stopStream();
+        super.onDestroy();
+    }
+
+    // ---------------- 协议处理 ----------------
+
+    private void handleInit(String json) {
+        try {
+            if (json == null || json.indexOf("h264-init") < 0) return;
+            String codec = jStr(json, "codec");
+            String kind = jStr(json, "kind");
+            String descB64 = jStr(json, "description");
+            int w = jInt(json, "width");
+            int h = jInt(json, "height");
+            byte[] desc = (descB64 != null && descB64.length() > 0) ? b64Decode(descB64) : null;
+            String k = (kind != null && kind.length() > 0) ? kind.toLowerCase() : "";
+            if (k.length() == 0) k = (codec != null && codec.toLowerCase().startsWith("hvc")) ? "hevc" : "h264";
+            streamW = w;
+            streamH = h;
+            Decoder d = decoder;
+            if (d != null) d.onInit(k, desc, w, h);
+            setHud("已连接 " + w + "x" + h + " " + k.toUpperCase());
+            Log.i(TAG, "init codec=" + codec + " kind=" + k + " " + w + "x" + h + " desc=" + (desc == null ? 0 : desc.length));
+        } catch (Throwable e) {
+            Log.w(TAG, "handleInit: " + e);
+        }
+    }
+
+    private void handleFrame(byte[] p) {
+        try {
+            if (p == null || p.length < 9) return;
+            // 两种布局都要兼容（单路 9 字节 / 双路 10 字节，服务端按 h264DualOn 决定）
+            int off = -1;
+            long len = 0;
+            if (p.length >= 9) {
+                long l9 = u32(p, 5);
+                if (l9 > 0 && p.length == 9 + l9) { off = 0; len = l9; }
+            }
+            if (off < 0 && p.length >= 10) {
+                long l10 = u32(p, 6);
+                if (l10 > 0 && p.length == 10 + l10) { off = 1; len = l10; }
+            }
+            if (off < 0 || len <= 0 || len > (16 << 20)) return;
+            int hdr = 9 + off;
+            long ts = u32(p, off);         // 服务端时间戳（毫秒/微秒由服务端定义，这里仅作 pts 传入）
+            boolean kf = p[off + 4] == 1;
+            byte[] data = new byte[(int) len];
+            System.arraycopy(p, hdr, data, 0, (int) len);
+            Decoder d = decoder;
+            if (d != null) d.onFrame(data, ts * 1000L, kf);
+        } catch (Throwable ignored) { }
+    }
+
+    // ---------------- 输入 ----------------
+
+    private void handleTouch(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) {
+            sendEv("{t:'down',b:0}");
+        } else if (a == MotionEvent.ACTION_MOVE) {
+            sendEv("{t:'move',x:" + mapX(e.getX()) + ",y:" + mapY(e.getY()) + "}");
+        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            sendEv("{t:'move',x:" + mapX(e.getX()) + ",y:" + mapY(e.getY()) + "}");
+            sendEv("{t:'up',b:0}");
+        }
+    }
+
+    private int mapX(float x) {
+        float vw = surfaceView == null ? 1 : Math.max(1, surfaceView.getWidth());
+        int w = streamW > 0 ? streamW : 1920;
+        int v = (int) (x / vw * w);
+        return Math.max(0, Math.min(w - 1, v));
+    }
+
+    private int mapY(float y) {
+        float vh = surfaceView == null ? 1 : Math.max(1, surfaceView.getHeight());
+        int h = streamH > 0 ? streamH : 1200;
+        int v = (int) (y / vh * h);
+        return Math.max(0, Math.min(h - 1, v));
+    }
+
+    private void sendEv(String singleQuotedJson) {
+        InputClient c = inputWs;
+        if (c == null) return;
+        // 服务端只认标准 JSON；这里把 {t:'down',b:0} 这种简写转成标准形式
+        String j = singleQuotedJson.replace('\'', '"');
+        c.sendInput("{\"t\":\"in\",\"ev\":[" + j + "]}");
+    }
+
+    // ---------------- HUD ----------------
+
+    private final Runnable statsTick = new Runnable() {
+        @Override public void run() {
+            Decoder d = decoder;
+            if (d != null) {
+                String s = d.stats();
+                setHud(s);
+                try { Log.i(TAG, "stats " + s); } catch (Throwable ignored) { }
+            }
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    private void setHud(final String s) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (hud != null) hud.setText(s);
+            }
+        });
+    }
+
+    // ---------------- 工具 ----------------
+
+    static String str(String s) { return s == null ? "" : s; }
+
+    static String enc(String s) {
+        try { return java.net.URLEncoder.encode(str(s), "UTF-8"); } catch (Throwable e) { return str(s); }
+    }
+
+    static long u32(byte[] p, int i) {
+        return ((long) (p[i] & 0xff) << 24) | ((p[i + 1] & 0xff) << 16) | ((p[i + 2] & 0xff) << 8) | (p[i + 3] & 0xff);
+    }
+
+    /** 把 base（wss://host 或 ws://host:port）拼成完整的 ws 地址。 */
+    static String joinWs(String base, String path) {
+        String b = str(base);
+        if (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        return b + path;
+    }
+
+    // ---- 极简 JSON 取值（只处理服务端自己的 init 报文） ----
+    static String jStr(String json, String k) {
+        String pat = "\"" + k + "\"";
+        int i = json.indexOf(pat);
+        if (i < 0) return null;
+        int c = json.indexOf(':', i + pat.length());
+        if (c < 0) return null;
+        int q1 = json.indexOf('"', c + 1);
+        if (q1 < 0) return null;
+        int q2 = json.indexOf('"', q1 + 1);
+        if (q2 < 0) return null;
+        return json.substring(q1 + 1, q2);
+    }
+
+    static int jInt(String json, String k) {
+        String pat = "\"" + k + "\"";
+        int i = json.indexOf(pat);
+        if (i < 0) return 0;
+        int c = json.indexOf(':', i + pat.length());
+        if (c < 0) return 0;
+        int j = c + 1;
+        while (j < json.length() && (json.charAt(j) == ' ' || json.charAt(j) == '\t')) j++;
+        int st = j;
+        while (j < json.length() && (json.charAt(j) == '-' || (json.charAt(j) >= '0' && json.charAt(j) <= '9'))) j++;
+        try { return Integer.parseInt(json.substring(st, j)); } catch (Throwable t) { return 0; }
+    }
+
+    // =========================================================================
+    //                              输入通道
+    // =========================================================================
+    static final class InputClient {
+        private final String url;
+        private WsClient ws;
+
+        InputClient(String url) { this.url = url; }
+
+        void start() {
+            ws = new WsClient(url, new WsClient.Listener() {
+                @Override public void onOpen() { Log.i(TAG, "input ws open"); }
+                @Override public void onText(String t) { }
+                @Override public void onBinary(byte[] p) { }
+                @Override public void onClose(String why) { Log.i(TAG, "input ws close: " + why); }
+            });
+            ws.start();
+        }
+
+        void sendInput(String json) {
+            WsClient w = ws;
+            if (w != null) w.sendText(json);
+        }
+
+        void stop() { if (ws != null) ws.stop(); }
+    }
+
+    // =========================================================================
+    //                         极简 WebSocket 客户端（ws / wss）
+    // =========================================================================
+    static final class WsClient {
+        interface Listener {
+            void onOpen();
+            void onText(String t);
+            void onBinary(byte[] p);
+            void onClose(String why);
+        }
+
+        private final String url;
+        private final Listener cb;
+        private volatile boolean running;
+        private Socket sock;
+        private OutputStream out;
+        private Thread reader;
+
+        WsClient(String url, Listener cb) { this.url = url; this.cb = cb; }
+
+        void start() {
+            running = true;
+            reader = new Thread(new Runnable() {
+                @Override public void run() { loop(); }
+            }, "ws");
+            reader.setDaemon(true);
+            reader.start();
+        }
+
+        void stop() {
+            running = false;
+            try { if (sock != null) sock.close(); } catch (Throwable ignored) { }
+            sock = null;
+            Thread t = reader;
+            reader = null;
+            if (t != null) { try { t.join(600); } catch (Throwable ignored) { } }
+        }
+
+        synchronized void sendText(String s) {
+            try {
+                if (out == null || s == null) return;
+                writeFrame(out, 0x1, s.getBytes("UTF-8"));
+            } catch (Throwable ignored) { }
+        }
+
+        private void loop() {
+            String why = "closed";
+            try {
+                URI u = URI.create(url);
+                String scheme = u.getScheme() == null ? "ws" : u.getScheme().toLowerCase();
+                String host = u.getHost();
+                int port = u.getPort() > 0 ? u.getPort() : (scheme.equals("wss") ? 443 : 80);
+                String path = u.getRawPath() == null || u.getRawPath().isEmpty() ? "/" : u.getRawPath();
+                String q = u.getRawQuery();
+                String pathQ = (q == null || q.isEmpty()) ? path : (path + "?" + q);
+                if (host == null) throw new IllegalStateException("bad url " + url);
+
+                Socket raw = new Socket();
+                raw.setTcpNoDelay(true);
+                raw.connect(new InetSocketAddress(host, port), 6000);
+                Socket s;
+                if (scheme.equals("wss")) {
+                    SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                            .createSocket(raw, host, port, true);
+                    ssl.startHandshake();
+                    s = ssl;
+                } else {
+                    s = raw;
+                }
+                sock = s;
+                InputStream in = s.getInputStream();
+                out = s.getOutputStream();
+
+                byte[] nonce = new byte[16];
+                new SecureRandom().nextBytes(nonce);
+                String k = b64(nonce);
+                String req = "GET " + pathQ + " HTTP/1.1\r\n"
+                        + "Host: " + host + ":" + port + "\r\n"
+                        + "Upgrade: websocket\r\n"
+                        + "Connection: Upgrade\r\n"
+                        + "Sec-WebSocket-Key: " + k + "\r\n"
+                        + "Sec-WebSocket-Version: 13\r\n\r\n";
+                out.write(req.getBytes("UTF-8"));
+                out.flush();
+                String head = readHeaders(in);
+                if (head.indexOf(" 101 ") < 0) throw new IllegalStateException("handshake: " + firstLine(head));
+                cb.onOpen();
+
+                while (running) {
+                    int b0 = in.read();
+                    if (b0 < 0) break;
+                    int b1 = in.read();
+                    if (b1 < 0) break;
+                    int opcode = b0 & 0x0f;
+                    boolean masked = (b1 & 0x80) != 0;
+                    long len = b1 & 0x7f;
+                    if (len == 126) len = ((in.read() & 0xff) << 8) | (in.read() & 0xff);
+                    else if (len == 127) { len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | (in.read() & 0xff); }
+                    if (len < 0 || len > (16 << 20)) break;
+                    byte[] mask = null;
+                    if (masked) { mask = new byte[4]; readFully(in, mask, 4); }
+                    byte[] payload = new byte[(int) len];
+                    readFully(in, payload, (int) len);
+                    if (masked) for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+                    if (opcode == 0x8) { why = "server-close"; break; }
+                    else if (opcode == 0x9) writeFrame(out, 0xA, payload);
+                    else if (opcode == 0x1) cb.onText(new String(payload, "UTF-8"));
+                    else if (opcode == 0x2) cb.onBinary(payload);
+                }
+            } catch (Throwable e) {
+                why = String.valueOf(e.getMessage());
+            } finally {
+                running = false;
+                try { if (sock != null) sock.close(); } catch (Throwable ignored) { }
+                sock = null;
+                out = null;
+                try { cb.onClose(why); } catch (Throwable ignored) { }
+            }
+        }
+
+        private static String firstLine(String h) {
+            int i = h.indexOf("\r\n");
+            return i < 0 ? h : h.substring(0, i);
+        }
+
+        private static String readHeaders(InputStream in) throws Exception {
+            ByteArrayOutputStream b = new ByteArrayOutputStream(1024);
+            int p1 = 0, p2 = 0, p3 = 0, c;
+            while ((c = in.read()) >= 0) {
+                b.write(c);
+                if (b.size() > 16384) break;
+                if (p1 == '\r' && p2 == '\n' && p3 == '\r' && c == '\n') break;
+                p1 = p2; p2 = p3; p3 = c;
+            }
+            return new String(b.toByteArray(), "ISO-8859-1");
+        }
+
+        private static void readFully(InputStream in, byte[] buf, int len) throws Exception {
+            int off = 0;
+            while (off < len) {
+                int n = in.read(buf, off, len - off);
+                if (n < 0) throw new java.io.EOFException("eof");
+                off += n;
+            }
+        }
+
+        private static void writeFrame(OutputStream out, int opcode, byte[] payload) {
+            try {
+                int len = payload == null ? 0 : payload.length;
+                ByteArrayOutputStream b = new ByteArrayOutputStream(len + 14);
+                b.write(0x80 | (opcode & 0x0f));
+                if (len < 126) b.write(0x80 | len);
+                else if (len < 65536) { b.write(0x80 | 126); b.write((len >> 8) & 0xff); b.write(len & 0xff); }
+                else { b.write(0x80 | 127); for (int i = 7; i >= 0; i--) b.write((int) ((long) len >> (8 * i)) & 0xff); }
+                byte[] mask = new byte[4];
+                new SecureRandom().nextBytes(mask);
+                b.write(mask);
+                for (int i = 0; i < len; i++) b.write(payload[i] ^ mask[i & 3]);
+                out.write(b.toByteArray());
+                out.flush();
+            } catch (Throwable ignored) { }
+        }
+
+        private static final char[] B64C = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
+
+        static String b64(byte[] src) {
+            StringBuilder sb = new StringBuilder((src.length + 2) / 3 * 4);
+            int i = 0;
+            while (i + 3 <= src.length) {
+                int n = ((src[i] & 0xff) << 16) | ((src[i + 1] & 0xff) << 8) | (src[i + 2] & 0xff);
+                sb.append(B64C[(n >>> 18) & 63]).append(B64C[(n >>> 12) & 63]).append(B64C[(n >>> 6) & 63]).append(B64C[n & 63]);
+                i += 3;
+            }
+            int rem = src.length - i;
+            if (rem == 1) {
+                int n = (src[i] & 0xff) << 16;
+                sb.append(B64C[(n >>> 18) & 63]).append(B64C[(n >>> 12) & 63]).append("==");
+            } else if (rem == 2) {
+                int n = ((src[i] & 0xff) << 16) | ((src[i + 1] & 0xff) << 8);
+                sb.append(B64C[(n >>> 18) & 63]).append(B64C[(n >>> 12) & 63]).append(B64C[(n >>> 6) & 63]).append('=');
+            }
+            return sb.toString();
+        }
+    }
+
+    static byte[] b64Decode(String s) {
+        if (s == null) return null;
+        StringBuilder clean = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '=' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/') clean.append(c);
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(clean.length() * 3 / 4 + 3);
+        int buf = 0, bits = 0;
+        for (int i = 0; i < clean.length(); i++) {
+            char c = clean.charAt(i);
+            if (c == '=') break;
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+') v = 62;
+            else v = 63;
+            buf = (buf << 6) | v; bits += 6;
+            if (bits >= 8) { bits -= 8; out.write((buf >>> bits) & 0xff); }
+        }
+        return out.toByteArray();
+    }
+
+    // =========================================================================
+    //                          MediaCodec 解码器
+    // =========================================================================
+    static final class Decoder {
+        private final Surface surface;
+        private MediaCodec codec;
+        private String mime = "";
+        private int width, height;
+        private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        private volatile boolean released = false;
+        private volatile boolean needKey = true;
+        private volatile long frames = 0, drops = 0, rendered = 0;
+        private volatile long renderedT0 = 0;
+
+        Decoder(Surface s) { this.surface = s; }
+
+        synchronized void onInit(String kind, byte[] description, int w, int h) {
+            if (released) return;
+            boolean hevc = "hevc".equalsIgnoreCase(kind);
+            String wantMime = hevc ? "video/hevc" : "video/avc";
+            // 同一格式且尺寸没变：保持现有解码器，只重置关键帧守卫
+            if (codec != null && wantMime.equals(mime) && w == width && h == height) {
+                needKey = true;
+                try { codec.flush(); } catch (Throwable ignored) { }
+                return;
+            }
+            releaseCodec();
+            width = Math.max(16, w);
+            height = Math.max(16, h);
+            mime = wantMime;
+            try {
+                MediaFormat fmt = MediaFormat.createVideoFormat(wantMime, width, height);
+                if (description != null && description.length > 0) {
+                    if (hevc) {
+                        // HEVC：MediaCodec 要 Annex-B 的 VPS/SPS/PPS（不是 hvcC 记录）
+                        ByteArrayOutputStream vps = new ByteArrayOutputStream();
+                        ByteArrayOutputStream sps = new ByteArrayOutputStream();
+                        ByteArrayOutputStream pps = new ByteArrayOutputStream();
+                        extractHvcC(description, vps, sps, pps);
+                        ByteArrayOutputStream a = new ByteArrayOutputStream();
+                        annexB(a, vps.toByteArray());
+                        annexB(a, sps.toByteArray());
+                        ByteArrayOutputStream c = new ByteArrayOutputStream();
+                        annexB(c, pps.toByteArray());
+                        if (a.size() > 0) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(a.toByteArray()));
+                        if (c.size() > 0) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(c.toByteArray()));
+                    } else {
+                        // H.264：avcC 记录整段放 csd-0，帧保持 AVCC 长度前缀即可
+                        fmt.setByteBuffer("csd-0", ByteBuffer.wrap(description));
+                    }
+                }
+                codec = MediaCodec.createDecoderByType(wantMime);
+                codec.configure(fmt, surface, null, 0);
+                codec.start();
+                needKey = true;
+                try {
+                    codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+                        @Override public void onFrameRendered(MediaCodec c, long ptsUs, long nanoTime) {
+                            rendered++;
+                            if (renderedT0 == 0) renderedT0 = System.nanoTime();
+                        }
+                    }, new Handler(Looper.getMainLooper()));
+                } catch (Throwable ignored) { }
+                Log.i(TAG, "decoder start " + wantMime + " " + width + "x" + height
+                        + " csd=" + (description == null ? 0 : description.length));
+            } catch (Throwable e) {
+                Log.e(TAG, "configure failed: " + e);
+                codec = null;
+            }
+        }
+
+        void onFrame(byte[] data, long ptsUs, boolean key) {
+            MediaCodec c = codec;
+            if (c == null || released || data == null || data.length == 0) { drops++; return; }
+            if (needKey) {
+                if (!key) { drops++; return; }
+                needKey = false;
+            }
+            try {
+                int idx = c.dequeueInputBuffer(2000);
+                if (idx < 0) { drops++; return; }
+                ByteBuffer in = c.getInputBuffer(idx);
+                if (in == null) { drops++; return; }
+                in.clear();
+                byte[] payload = "video/hevc".equals(mime) ? avccToAnnexB(data) : data;
+                if (payload.length > in.capacity()) { drops++; return; }
+                in.put(payload);
+                c.queueInputBuffer(idx, 0, payload.length, ptsUs, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                frames++;
+                drain(c);
+            } catch (Throwable ignored) {
+                drops++;
+            }
+        }
+
+        private void drain(MediaCodec c) {
+            try {
+                for (;;) {
+                    int out = c.dequeueOutputBuffer(info, 0);
+                    if (out >= 0) { c.releaseOutputBuffer(out, true); continue; }
+                    if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
+                    return;
+                }
+            } catch (Throwable ignored) { }
+        }
+
+        String stats() {
+            long r = rendered, t0 = renderedT0;
+            String rf = "-";
+            if (r > 1 && t0 > 0) {
+                double sec = (System.nanoTime() - t0) / 1e9;
+                if (sec > 0.2) rf = String.format("%.1f", r / sec);
+            }
+            return width + "x" + height + "  上屏 " + rf + "fps  解 " + frames + " 丢 " + drops;
+        }
+
+        synchronized void release() {
+            released = true;
+            releaseCodec();
+        }
+
+        private void releaseCodec() {
+            MediaCodec c = codec;
+            codec = null;
+            if (c != null) {
+                try { c.stop(); } catch (Throwable ignored) { }
+                try { c.release(); } catch (Throwable ignored) { }
+            }
+        }
+
+        // AVCC（4 字节长度前缀）→ Annex-B（00 00 00 01 起始码）
+        static byte[] avccToAnnexB(byte[] d) {
+            if (d == null || d.length < 5) return d == null ? new byte[0] : d;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(d.length + 16);
+            int i = 0;
+            while (i + 4 <= d.length) {
+                int len = ((d[i] & 0xFF) << 24) | ((d[i + 1] & 0xFF) << 16) | ((d[i + 2] & 0xFF) << 8) | (d[i + 3] & 0xFF);
+                i += 4;
+                if (len <= 0 || i + len > d.length) { out.reset(); break; }
+                out.write(0); out.write(0); out.write(0); out.write(1);
+                out.write(d, i, len);
+                i += len;
+            }
+            return out.size() == 0 ? d : out.toByteArray();
+        }
+
+        static void annexB(ByteArrayOutputStream out, byte[] nal) {
+            if (nal == null || nal.length == 0) return;
+            out.write(0); out.write(0); out.write(0); out.write(1);
+            out.write(nal, 0, nal.length);
+        }
+
+        // hvcC 记录里的 VPS(32)/SPS(33)/PPS(34)，数组段从 offset 22 开始
+        static void extractHvcC(byte[] hvcC, ByteArrayOutputStream vps, ByteArrayOutputStream sps, ByteArrayOutputStream pps) {
+            try {
+                int p = 22;
+                int nArrays = hvcC[p] & 0xFF; p++;
+                for (int a = 0; a < nArrays && p + 3 <= hvcC.length; a++) {
+                    int type = hvcC[p] & 0x3F; p++;
+                    int n = ((hvcC[p] & 0xFF) << 8) | (hvcC[p + 1] & 0xFF); p += 2;
+                    for (int k = 0; k < n && p + 2 <= hvcC.length; k++) {
+                        int len = ((hvcC[p] & 0xFF) << 8) | (hvcC[p + 1] & 0xFF); p += 2;
+                        if (len <= 0 || p + len > hvcC.length) return;
+                        if (type == 32) vps.write(hvcC, p, len);
+                        else if (type == 33) sps.write(hvcC, p, len);
+                        else if (type == 34) pps.write(hvcC, p, len);
+                        p += len;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+}

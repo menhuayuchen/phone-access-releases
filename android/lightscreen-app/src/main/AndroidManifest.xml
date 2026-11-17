@@ -47,6 +47,17 @@
             </intent-filter>
         </activity>
 
+        <!-- 2026-11-18：壳层原生播放器（灰度）—— MediaCodec 硬解 → SurfaceView 零拷贝上屏。
+             用它替换 WebView 那 75~85fps 的呈现路径（真机实测原生能到 118fps）。
+             灰度策略：默认仍是 MainActivity（WebView）；只有显式拉起本 Activity 才走原生，
+             出问题直接不拉它就等于回退，不需要改代码。 -->
+        <activity
+            android:name=".NativePlayerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode|density"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
         <!-- 常驻服务：保持连接不被冻结。
              2026-11-14（P4 压测）：加 stopWithTask="true" —— 用户**从最近任务划掉 App 就是关闭**，
              服务和进程必须跟着退；原来是 START_STICKY，划掉后服务被系统重建、页面继续收流，
