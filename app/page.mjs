@@ -4770,8 +4770,11 @@ async function startH264() {
         restartH264();
         return;
       }
+      // 2026-11-17：服务端正在重启（/health 也连不上）时，这**不说明**高清通道有问题，
+      // 不能计入「高清多次连不上」，否则一次部署就把所有设备打进低频画面。
+      if (window.__paSrvDown === 1) { setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 1500); return; }
       h264.bootTries = (h264.bootTries || 0) + 1;
-      if (h264.bootTries <= 2) { restartH264(); return; }   // 先重试高清，别直接掉低频
+      if (h264.bootTries <= 3) { restartH264(); return; }   // 先重试高清，别直接掉低频
       setNote('高清模式多次连不上，已切到低频画面', 6000);
       startMjpeg();
     }
@@ -5649,7 +5652,33 @@ function stopLongRing(ok) {
 }
 
 
+// 2026-11-17（输入延迟）：常驻输入 WebSocket。任何画面模式（清晰 WS / WebRTC264 / 低频画面）都用它发输入，
+// 不再走每批一次 /input POST。断了自动重连；重连期间回落到 h264.ws，再不行才走 HTTP。
+var paInWs = null, paInWsRetry = 0;
+function startInputWs() {
+  try {
+    if (paInWs && (paInWs.readyState === 0 || paInWs.readyState === 1)) return;
+    var proto = (location.protocol === 'https:') ? 'wss:' : 'ws:';
+    var s = new WebSocket(proto + '//' + location.host + '/ws-input?k=' + encodeURIComponent(KEY));
+    paInWs = s;
+    s.onopen = function () { paInWsRetry = 0; try { window.__paInWs = 1; } catch (e) { } };
+    s.onclose = function () {
+      try { window.__paInWs = 0; } catch (e) { }
+      var d = Math.min(5000, 400 * Math.pow(1.6, paInWsRetry++));
+      setTimeout(startInputWs, d);
+    };
+    s.onerror = function () { };
+  } catch (e) { }
+}
+
+// 2026-11-17：**页面一加载就连输入通道**，与画面模式无关（低频画面/WebRTC264 也必须走 WS 输入）。
+try { setTimeout(function () { try { startInputWs(); } catch (e) { } }, 0); } catch (e) { }
+
 async function postEvents(evs) {
+  // ① 常驻输入通道（最快：一帧 WS，无请求头、无队头阻塞）
+  try {
+    if (paInWs && paInWs.readyState === 1) { paInWs.send(JSON.stringify({ t: 'in', ev: evs })); return; }
+  } catch (e) { }
   // 2026-11-17（输入延迟阶段 0）：**优先复用已经在跑的视频 WebSocket（/ws-h264）**。
   // 现在每个输入批次是一次 /input POST：手机上白白多一次 HTTP 请求往返 + 请求头，
   // 走 tailnet/弱网时还要吃 TCP 慢启动与队头阻塞。这条 WS 本来就是为视频建好的、一直开着，
@@ -6561,6 +6590,24 @@ async function pollStats() {
       qualityPending = 0;
       setTimeout(() => location.reload(), 800);
     }
+    // 2026-11-17（兜底自愈）：服务端重启 / 网络恢复后，如果现在停在兜底通道（低频画面 / 省流量），
+    // 自动切回首选高清通道；同时清掉内存里的"HEVC 失败"判定 —— 那次失败多半只是服务端在重启，
+    // 不清的话设备会一直卡在 5fps 的低频画面，直到用户手动刷新（实测就是这样）。
+    if (wasDown) {
+      try {
+        window.__paSrvDown = 0;
+        const inFallback = (state.mode === 'mjpeg') || !!state.lowBw;
+        if (inFallback) {
+          try { window.__paWsHevcFailed = 0; window.__paWsHevcTriedH264 = 0; } catch (e) { }
+          try { h264.bootTries = 0; h264.errs = 0; } catch (e) { }
+          console.log('srv 恢复：从兜底模式切回高清');
+          try { btnCrisp.click(); } catch (e) { try { startH264(); } catch (e2) { } }
+        } else {
+          try { h264.bootTries = 0; } catch (e) { }
+        }
+      } catch (e) { }
+    }
+    try { window.__paSrvDown = 0; } catch (e) { }
     // 往返延迟（含服务端处理，局域网 2~5ms，Tailscale 中继 200~500ms）
     rttHist.push(performance.now() - t0);
     if (rttHist.length > 5) rttHist.shift();
@@ -6668,6 +6715,7 @@ async function pollStats() {
   } catch (e) {
     hud.textContent = '';
     // /health 连续拿不到：多半是服务端在重启，6 秒后自己把流重开一次
+    try { window.__paSrvDown = 1; } catch (e0) { }   // 2026-11-17：标记"服务端不可达"，高清失败判断要用
     if (++failPolls >= 3 && state.mode === 'mjpeg' && !stopped) { failPolls = 0; startMjpeg(); }
   }
 }
@@ -11616,7 +11664,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.34';
+export const PAGE_VER = '2026-11-16.37';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

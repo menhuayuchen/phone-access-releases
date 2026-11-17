@@ -1375,6 +1375,8 @@ function h264AttachNative(proc) {
         inited = true;
         console.log('h264: [native] 双路 init ' + j.streams.map((s) => s.stream + ':' + s.width + 'x' + s.height).join(' + '));
         for (const ws of h264.clients) { try { h264SendInit(ws); } catch { } }
+        // 编码器起来后立刻同步一次「第二路要不要编」——连接时 proc 还没起来，那次同步是空转
+        try { h264.s2Demand = null; setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 100); } catch { }
         return;
       }
       h264.dualMode = false;
@@ -3350,6 +3352,48 @@ function attachH264Ws(server, key) {
 }
 
 
+// 2026-11-17（输入延迟）：**常驻输入 WebSocket**。
+// 背景：原来只有清晰模式（WS 视频）才顺手复用 /ws-h264 发输入；一旦回落到 WebRTC264 或低频画面，
+// 每个输入批次都变成一次 /input POST —— 手机上要付一次完整的 HTTP 往返 + 请求头，
+// 弱网还要吃 TCP 队头阻塞，手感就是"不跟手"。这条通道专门跑输入，任何画面模式都常开。
+const inputWss = new WebSocketServer({ noServer: true });
+let __inputWsConnBound = false;
+function attachInputWs(server, key) {
+  server.on('upgrade', (req, socket, head) => {
+    let url;
+    try { url = new URL(req.url, 'http://x'); } catch { try { socket.destroy(); } catch { } return; }
+    if (url.pathname !== '/ws-input') return;
+    if (!sourceAllowed(req) || !authorized(req, url)) {
+      try { socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'); } catch { }
+      socket.destroy();
+      return;
+    }
+    try { socket.setNoDelay(true); } catch { }
+    inputWss.handleUpgrade(req, socket, head, (ws) => { try { ws._socket.setNoDelay(true); } catch { } inputWss.emit('connection', ws, req); });
+  });
+  if (__inputWsConnBound) return;
+  __inputWsConnBound = true;
+  inputWss.on('connection', (ws) => {
+    console.log('input: ws connected');
+    try { ws.send(JSON.stringify({ t: 'ready' })); } catch { }
+    ws.on('message', (data) => {
+      try {
+        const m = JSON.parse(String(data));
+        if (!m) return;
+        // 心跳/测速：原样回一个 pong（页面据此量 WS 往返）
+        if (m.t === 'ping') { try { ws.send(JSON.stringify({ t: 'pong', n: m.n | 0 })); } catch { } return; }
+        const evs = Array.isArray(m.ev) ? m.ev : (m.t ? [m] : []);
+        if (!evs.length) return;
+        const __b = ++INPUT_BATCH;
+        for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); }
+        INPUT_STATS.ws += evs.length;
+      } catch { }
+    });
+    ws.on('close', () => { console.log('input: ws closed'); });
+    ws.on('error', () => { });
+  });
+}
+
 // ---- 注入被前台高权限窗口挡住（UIPI）时的自愈 ----
 // input.exe 自己会先试 SwitchToThisWindow；在某些进程上下文里这招会被前台锁拒，所以再从
 // PowerShell 侧补一枪（实测 PowerShell 调的 SwitchToThisWindow 能稳定把前台踢回桌面）。
@@ -3800,7 +3844,9 @@ function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) 
     if (url.pathname !== '/ws-audio') {
       // /rtc 由 rtc.mjs 处理，/ws-h264 由 attachH264Ws 处理，/ws-exp 由 attachExpWs 处理；
       // 其余路径在这里销毁。
-      if (url.pathname !== '/rtc' && url.pathname !== '/ws-h264' && url.pathname !== '/ws-exp') { try { socket.destroy(); } catch { } }
+      // 2026-11-17：/ws-input（常驻输入通道）也必须在白名单里，否则会被这里当「未知路径」销毁，
+      // 表现就是输入 WS 一连就断、兜底模式（WebRTC264 / 低频画面）永远退回 HTTP POST。
+      if (url.pathname !== '/rtc' && url.pathname !== '/ws-h264' && url.pathname !== '/ws-exp' && url.pathname !== '/ws-input') { try { socket.destroy(); } catch { } }
       return;
     }
     if (!sourceAllowed(req)) {
@@ -9410,6 +9456,7 @@ function wireServer(s) {
   });
   start264();
   attachH264Ws(s, KEY);
+  attachInputWs(s, KEY);   // 2026-11-17：常驻输入通道（与画面模式无关）
   attachH264Rtc(s, KEY);
   // 实验版 E1：必须在 attachAudioWs **之前**注册 —— 它的 upgrade 处理器会销毁
   // 不在白名单里的 socket，注册晚了光标通道会被自己人掐掉。
