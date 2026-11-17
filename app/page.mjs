@@ -2598,7 +2598,20 @@ async function startRtc264() {
     if (!R.streamAt || Date.now() - R.streamAt > 20000 || R.pickedCodec !== wantCodecNow) {
       const wantF = Number((function () { try { return localStorage.getItem('hqFps'); } catch (e) { return 0; } })() || R.inFps || 0);
       const wantK = Number((function () { try { return localStorage.getItem('hqKbps'); } catch (e) { return 0; } })() || 0);
-      const pk = await (await fetch('/h264-stream-pick', {
+      // 2026-11-18：pick 之前先等 HEVC 探针跑完（最多 900ms）—— 否则刚打开页面时
+  // __hevcCap 还没结果，pick 会按 'h264' 上报，直接被分到第二路。
+  try {
+    if (!(window.__hevcCap && window.__hevcCap.done)) {
+      await new Promise(function (resolve) {
+        var t0 = Date.now();
+        (function tick() {
+          if ((window.__hevcCap && window.__hevcCap.done) || Date.now() - t0 >= 900) return resolve();
+          setTimeout(tick, 40);
+        })();
+      });
+    }
+  } catch (e) { }
+  const pk = await (await fetch('/h264-stream-pick', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           fps: wantF || 0, kbps: wantK || 0, client: paClientId(),
@@ -8190,11 +8203,35 @@ bindImg(img);
               kbps: wantK >= 2000 ? wantK : Number(j.kbps),
               client: paClientId(),
               // 2026-11-12：同 startRtc264，codec 能力随 stream-pick 一起报给服务端
-              codec: (h264.codec === 'hevc') ? 'hevc' : 'h264',
+              // 2026-11-18（用户反馈：一直进第二路 1280x800）：这里原来报的是 **编码器当前格式**
+      // （h264.codec），而它要等 WS 连上之后才由服务端告知 —— pick 时几乎总是默认的 'h264'，
+      // 于是每台设备都被判成"只收 H.264"、一律分到第二路。平板偶尔能进主路纯属时序巧合。
+      // 现在改成报**本机解码能力**（HEVC 探针结果）。
+      codec: (function () {
+        try {
+          if (window.__paNoHevc) return 'h264';
+          var c = window.__hevcCap || {};
+          if (c.wc || c.hw || c.main10) return 'hevc';
+        } catch (e) { }
+        return (h264.codec === 'hevc') ? 'hevc' : 'h264';
+      })(),
               // 2026-11-16（P0-1）：终端解码能力（服务端据此算每设备上限/第二路档位）
               devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null
             };
-            const pk = await (await fetch('/h264-stream-pick', {
+            // 2026-11-18：pick 之前先等 HEVC 探针跑完（最多 900ms）—— 否则刚打开页面时
+  // __hevcCap 还没结果，pick 会按 'h264' 上报，直接被分到第二路。
+  try {
+    if (!(window.__hevcCap && window.__hevcCap.done)) {
+      await new Promise(function (resolve) {
+        var t0 = Date.now();
+        (function tick() {
+          if ((window.__hevcCap && window.__hevcCap.done) || Date.now() - t0 >= 900) return resolve();
+          setTimeout(tick, 40);
+        })();
+      });
+    }
+  } catch (e) { }
+  const pk = await (await fetch('/h264-stream-pick', {
               method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(pickBody)
             })).json();
             if (pk && pk.ok) {
@@ -11993,7 +12030,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.75';
+export const PAGE_VER = '2026-11-18.76';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
