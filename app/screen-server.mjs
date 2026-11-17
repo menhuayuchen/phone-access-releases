@@ -1122,6 +1122,8 @@ function h264AbrTick() {
   try {
     if (!h264.proc || !h264.proc.__native) return;
     if (!h264AnyViewer()) { h264AbrReset(); return; }
+    // 用户刚手动改过档 -> 让位 120 秒，ABR 这期间不跟用户抢（见画质请求处的 abrHoldUntil）
+    if (h264.abrHoldUntil && Date.now() < h264.abrHoldUntil) return;
     const now = Date.now();
     const target = Math.max(3000, Number(H264_KBPS) || 0);
     if (!ABR.at) { ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = target; ABR.kbps = target; return; }
@@ -8259,6 +8261,17 @@ async function handler(req, res) {
           + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
       } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
+      // 2026-11-17（用户反馈：码率像被锁死）：手动档要能压住 ABR。
+      // 以前：手动把码率改成 20000 后，ABR 若还记着之前降到的 9800，下一轮又把编码器写回 9800，
+      // 用户看到的就是「我明明调上去了，过一会儿自己又掉回来」。
+      // 现在：任何手动（auto !== true）改档都立即重置 ABR，并给它 120 秒让位期；
+      // 让位期过后 ABR 仍可为保帧率往下调，但永远不会超过用户设的目标值。
+      try {
+        if (m.auto !== true) {
+          h264AbrReset();
+          h264.abrHoldUntil = Date.now() + 120000;
+        }
+      } catch { }
       // 2026-11-17（共享主流防篡改·现场实测）：**没有身份标识的请求不得降低画质**。
       // 现场日志：画质变更 1920x1200@60 client=- —— 有个匿名来源（另一个工具/会话/旧标签）把
       // 正在用的流从 2304x1440@90 反复压回 1920x1200@60。共享主流只有一条，谁都能改是设计缺陷。

@@ -1577,7 +1577,10 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
     }
   } catch (e) { }
   if (HQMODE.autoKbps) {
-    var _k = Math.max(6000, Math.min(capK, 20000));
+    // 2026-11-17（配置不锁死·用户反馈）：原来这里写死 Math.min(capK, 20000)，
+    // 等于自动档永远只能到 20Mbps —— 配置里 screen.h264.kbps=50000、服务端 caps.maxKbps=100000 全白配。
+    // 现在自动档上限 = 服务端上报的 caps.maxKbps（也就是产品配置的上限），只保留物理下限 6000。
+    var _k = Math.max(6000, Math.min(capK || 100000, 100000));
     if (_dev && Number(_dev.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_dev.kbps)));
     if (_sp && Number(_sp.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_sp.kbps)));
     HQMODE.autoStartKbps = _k;
@@ -2419,7 +2422,7 @@ try {
 } catch (e) { }
 function autoqTag() { return AUTOQ.on ? (' · 自动' + Math.round(AUTOQ.kbps / 1000) + 'M') : ''; }
 async function autoqApply(kbps) {
-  AUTOQ.kbps = Math.max(6000, Math.min(20000, Math.round(Number(kbps) || 12000)));
+  AUTOQ.kbps = Math.max(6000, Math.min(100000, Math.round(Number(kbps) || 12000)));   // 2026-11-17：跟配置走，不再写死 20M
   AUTOQ.lastApply = Date.now();
   try { localStorage.setItem('hqAutoKbps', String(AUTOQ.kbps)); } catch (e) { }
   try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody({ kbps: AUTOQ.kbps, auto: true })) }); } catch (e) { }
@@ -11944,7 +11947,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.68';
+export const PAGE_VER = '2026-11-17.69';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
