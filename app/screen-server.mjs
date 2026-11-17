@@ -7095,58 +7095,6 @@ async function handler(req, res) {
     return;
   }
 
-  if (url.pathname === '/wt-video') {
-    const html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-      + '<body style="margin:0;background:#000;color:#eee;font:14px system-ui">'
-      + '<video id="v" autoplay muted playsinline style="width:100vw;height:auto;display:block"></video>'
-      + '<div id="s" style="position:fixed;left:8px;bottom:8px;background:rgba(0,0,0,.5);padding:4px 8px;border-radius:6px"></div>'
-      + '<script>'
-      + 'const H="' + 'ftYqxxytlicCFp4MsLIlWuNaGOWxXsXZbyxsc/fwxEw=' + '";'
-      + 'const s=document.getElementById("s");let fps=0,fc=0,last=Date.now();'
-      + 'function hb(){const b=atob(H);const u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}'
-      + 'let dec=null,metaBuf="",metaTotal=0;const parts=new Map();'
-      + 'let dg=0,out=0;const canvas=document.createElement("canvas");const ctx=canvas.getContext("2d");canvas.style.cssText="width:100vw;height:auto;display:block";document.body.appendChild(canvas);'
-      + 'function startDec(m){metaTotal=m.length;metaBuf+=m;try{const j=JSON.parse(metaBuf);'
-      + 'dec=new VideoDecoder({output:(f)=>{out++;if(canvas.width!==f.displayWidth){canvas.width=f.displayWidth;canvas.height=f.displayHeight;}'
-      + 'ctx.drawImage(f,0,0);f.close();fc++;const n=Date.now();if(n-last>=1000){fps=fc*1000/(n-last);fc=0;last=n;s.textContent=(j.width||canvas.width)+"x"+(j.height||canvas.height)+" · "+fps.toFixed(1)+" fps";}},'
-      + 'error:(e)=>{s.textContent="decode err "+e.message;}});'
-      + 'const d=Uint8Array.from(atob(j.description),c=>c.charCodeAt(0));'
-      + 'dec.configure({codec:j.codec,description:d,optimizeForLatency:true});s.textContent="decoder ok dg="+dg+" out="+out;}catch(e){}}'
-      + '(async()=>{try{const wt=new WebTransport("https://"+location.hostname+":8444/video",{serverCertificateHashes:[{algorithm:"sha-256",value:hb()}]});'
-      + 'await wt.ready;s.textContent="wt ready";const rd=wt.datagrams.readable.getReader();'
-      + 'while(true){const r=await rd.read();dg++;if(r.done)break;const b=new Uint8Array(r.value);if(b.length<4)continue;'
-      + 'const magic=(b[0]<<8)|b[1];'
-      + 'if(magic===0xFFFF){const off=(b[2]<<8)|b[3];const txt=new TextDecoder().decode(b.subarray(4));'
-      + 'if(off===0){metaBuf="";}startDec(txt);continue;}'
-      + 'const id=(b[0]<<24|b[1]<<16|b[2]<<8|b[3])>>>0;const idx=(b[4]<<8)|b[5];const tot=(b[6]<<8)|b[7];const key=b[8]===1;const totalLen=(b[9]<<24|b[10]<<16|b[11]<<8|b[12])>>>0;'
-      + 'let e=parts.get(id);if(!e){e={total:tot,got:0,buf:new Uint8Array(totalLen),key};parts.set(id,e);}'
-      + 'const pay=b.subarray(14);if(idx*1100+pay.length>e.buf.length)continue;e.buf.set(pay,idx*1100);e.got++;'
-      + 'if(e.got>=e.total){parts.delete(id);if(parts.size>30)parts.clear();'
-      + 'if(dec){try{dec.decode(new EncodedVideoChunk({type:e.key?"key":"delta",timestamp:id*20,data:e.buf}));}catch(err){}}}}'
-      + '}catch(e){s.textContent="wt fail "+e.message;}})();'
-      + '</scr'+'ipt></body>';
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(html);
-    return;
-  }
-  if (url.pathname === '/wt-test') {
-    const html = '<!doctype html><meta charset="utf-8"><body style="background:#111;color:#eee;font:16px system-ui;padding:20px">'
-      + '<h3>WebTransport 测试</h3><div id="o">连接中…</div><div id="o2" style="opacity:.7;margin-top:12px"></div>'
-      + '<script>'
-      + 'const H="' + 'ftYqxxytlicCFp4MsLIlWuNaGOWxXsXZbyxsc/fwxEw=' + '";'
-      + 'function hb(){const b=atob(H);const u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;}'
-      + '(async()=>{const o=document.getElementById("o");const url="https://"+location.hostname+":8444/wt";'
-      + 'try{const wt=new WebTransport(url,{serverCertificateHashes:[{algorithm:"sha-256",value:hb()}]});await wt.ready;'
-      + 'const w=wt.datagrams.writable.getWriter();await w.write(new TextEncoder().encode("hi"));'
-      + 'const r=await wt.datagrams.readable.getReader().read();o.textContent="PASS 证书固定模式，回显 "+r.value.length+" 字节";'
-      + '}catch(e){o.textContent="FAIL 证书固定模式: "+e.message;'
-      + 'try{const wt2=new WebTransport(url);await wt2.ready;o.textContent+=" / 普通模式 OK";}catch(e2){document.getElementById("o2").textContent="普通模式也失败: "+e2.message;}}'
-      + '})();'
-      + '</scr'+'ipt></body>';
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(html);
-    return;
-  }
   // ---- B 方案：Pion 侧车信令代理（同源，避免混合内容）----------------------
   // 侧车只监听 127.0.0.1；页面 /rtc264/{offer,answer,close} 一律经这里转发。
   // offer 走 POST（每条会话一个新 sid），answer/close 带 JSON body 原样透传。
@@ -8541,7 +8489,6 @@ async function handler(req, res) {
       kf: kfStat,
       // B 方案（Pion WebRTC H.264）默认通道：页面默认走它，?rtc264=0 可强制旧 WS 通道
       rtc: { enabled: !!(CFG264.enabled && fileExists(RTC264_EXE)), port: RTC264_PORT, turn: RTC264_TURN_PORT },
-      wt: cfgH264.wt ? { enabled: cfgH264.wt.enabled !== false, port: Number(cfgH264.wt.port) || 8444, hash: String(cfgH264.wt.hash || '') } : null,
       // 2026-11-10：Node 侧 feed 缓冲满丢掉的帧数（这些帧会带 gap 标志让侧车等关键帧）
       feedDrops: rtc264FeedDrops,
       // 2026-11-11：投递节奏（ms）。Node→侧车的帧间隔，用来和手机端 cad= 对照：
