@@ -4438,7 +4438,13 @@ async function startH264() {
   try { abortStream(); } catch (e) { }
   h264.useTrack = false;
   h264.track = null; h264.writer = null; h264.pendingFrame = null;
-  if (window.MediaStreamTrackGenerator) {
+  // 2026-11-17（真机调优 A/B）：?tv=0 强制走 canvas 自绘（rAF 每拍画最新帧），
+  // 用来对照两条渲染路径的**呈现 fps**：track = 交给 Chrome 媒体管线
+  // （MediaStreamTrackGenerator → <video>，省电/低延迟，但跟不上时它自己丢帧），
+  // canvas = 我们自己在 rAF 里 drawImage（能精确控制节奏，代价是主线程绘制）。
+  // 实测动机：平板在 track 路径下"解码 87fps 但只画出 72.8fps"，怀疑是管线背压。
+  if (/[?&]tv=0(&|$)/.test(location.search)) { try { window.__paNoTrack = 1; } catch (e) { } }
+  if (window.MediaStreamTrackGenerator && !window.__paNoTrack) {
     // 直接输出到 <video>（GPU 合成，比 canvas drawImage 省电、延迟更低）
     try {
       const gen = new MediaStreamTrackGenerator({ kind: 'video' });
@@ -4507,8 +4513,16 @@ async function startH264() {
         h264.pendingFrame = null;
         if (!f) return;
         try {
-          if (cv.width !== f.displayWidth || cv.height !== f.displayHeight) { cv.width = f.displayWidth; cv.height = f.displayHeight; }
-          h264.ctx.drawImage(f, 0, 0, cv.width, cv.height);
+          // 2026-11-17（真机抓到的长期潜伏 bug）：这里原来写的是 cv，而 cv 是在上面
+          // if (!h264.useTrack) { let cv = ... } 块里用 let 声明的 —— 块级作用域，
+          // 这个 rAF 回调根本看不见它，于是每次绘制都抛 ReferenceError：**画面黑屏**，
+          // HUD 停在 "300x150 · 解码中…"（300x150 是 canvas 默认尺寸）。
+          // 任何没有 MediaStreamTrackGenerator 的浏览器（老 WebView）走的都是这条路，
+          // 也就是一直是黑屏，只是没人跑到这里过。改用 h264.canvas（跨作用域可靠）。
+          const _cv = h264.canvas;
+          if (!_cv || !h264.ctx) { try { f.close(); } catch (e0) { } return; }
+          if (_cv.width !== f.displayWidth || _cv.height !== f.displayHeight) { _cv.width = f.displayWidth; _cv.height = f.displayHeight; }
+          h264.ctx.drawImage(f, 0, 0, _cv.width, _cv.height);
           h264.frames++;
           h264.fpsN++;
           const now = Date.now();
@@ -4547,7 +4561,10 @@ async function startH264() {
   // 2026-11-17（WS+HEVC 诊断）：走 WebSocket 时不会产生 [wc264-diag]（那套是 WebRTC 的），
   // 平板上的 HEVC 到底解成什么样就完全看不见。每 30 秒上报一条精简诊断（服务端照样打
   // [wc264-diag] 行，多 ws=1 标记），用它确认"平板走的是 WS+HEVC、解码多少 fps、多少 Mbps"。
-  try { if (!window.__wsDiagTimer) window.__wsDiagTimer = setInterval(ws264Diag, 30000); } catch (e) { }
+  // 2026-11-17（真机调优）：30 秒 → 5 秒。自报只有几百字节，改成 5 秒后
+  // 服务端日志能当"实时仪表盘"用（解码/呈现 fps、码率、gap、音频欠载），
+  // 调档位时不用等半分钟才看到一行。手机上没法开控制台，这个间隔就是可观测性的下限。
+  try { if (!window.__wsDiagTimer) window.__wsDiagTimer = setInterval(ws264Diag, 5000); } catch (e) { }
   // 2026-11-17（两路）：带上自己那一路，服务端据此发对应的 init、只喂对应的帧
   const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID
     + '&stream=' + (h264.stream === 2 ? 2 : 1));
@@ -4748,6 +4765,29 @@ function wsFailReport(why) {
     }).catch(function () { });
   } catch (e) { }
 }
+// 2026-11-17（真机调优）：渲染路径偏好。服务端 /h264-quality 的 ui.track 下发后存进 localStorage，
+// 跨加载生效（手机 App 里的 URL 带不了参数，只能这样把开关传进去）。0 = canvas 自绘，1 = track→video。
+try { if (localStorage.getItem('paTrack') === '0') { window.__paNoTrack = 1; } } catch (e) { }
+// 每 5 秒对一下服务端的渲染路径开关：变了就重建视频通道（真机 A/B 用，平时不动）。
+try {
+  if (!window.__paUiTimer) window.__paUiTimer = setInterval(function () {
+    try {
+      if (state.mode !== 'h264' || !h264.ws) return;
+      fetch('/h264-quality?k=' + encodeURIComponent(KEY), { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j || !j.ui) return;
+          var want = Number(j.ui.track) ? 1 : 0;
+          var cur = window.__paNoTrack ? 0 : 1;
+          if (want === cur) return;
+          window.__paNoTrack = want ? 0 : 1;
+          try { localStorage.setItem('paTrack', String(want)); } catch (e1) { }
+          try { console.log('ui: 渲染路径 -> ' + (want ? 'track' : 'canvas')); } catch (e1) { }
+          setTimeout(function () { try { if (state.mode === 'h264') restartH264(); } catch (e2) { } }, 60);
+        }).catch(function () { });
+    } catch (e) { }
+  }, 5000);
+} catch (e) { }
 // 2026-11-17（WS+HEVC 诊断）：WebSocket 通道的周期自报。字段与 [wc264-diag] 对齐，
 // 服务端只多一个 ws=1 和 codec=；mbps 用 wsBytes 的增量算（这是**实际收到**的码率）。
 function ws264Diag() {
@@ -4771,6 +4811,13 @@ function ws264Diag() {
   hudTxt: (function () { try { return String((document.getElementById('hud') || {}).textContent || '').slice(0, 80); } catch (e) { return 'err'; } })(),
   statTxt: (function () { try { return String((document.getElementById('stat') || {}).textContent || '').slice(0, 60); } catch (e) { return 'err'; } })(),
   pv: PA_PAGE_VER, mode: state.mode, wsSt: h264.ws ? h264.ws.readyState : -1, cfg: h264.decoderCfg | 0, decN: h264.frames | 0,
+  // 2026-11-17（真机调优）：**真正画到屏上的帧率**（rVFC）+ 用的是哪条渲染路径 + gap 触发次数。
+  // 只有把"解码 fps"和"呈现 fps"分开看，才知道丢帧发生在解码还是呈现（实测平板：
+  // 解码 87 / 呈现 72.8 → 瓶颈在呈现，与分辨率无关）。手机上没法开控制台，全靠这个数。
+  // canvas 路径没有 rVFC 可测，但"每次 drawImage 就是一次上屏"，所以呈现率直接等于解码率
+  dispFps: Math.round((Number(h264.useTrack ? h264.dispFps : h264.fps) || 0) * 10) / 10,
+  useTrack: h264.useTrack ? 1 : 0,
+  gapN: h264.gapN | 0,
   // 2026-11-17（音质排障）：手机端音频缓冲水位/欠载/微调次数（手机上没法看控制台，靠这个观察）
   pcm: (function () {
     try {
@@ -4820,6 +4867,28 @@ function startMjpeg() {
   startLowBw();
   setStat('低频画面（当前浏览器不支持高清）');
 }
+// 2026-11-17（真机实测踩到）：**服务端重启 6 秒就能把设备打进"低频画面 5fps"，而且回不来。**
+// 原因：落到兜底要靠 pollStats 里的"服务端恢复（wasDown）"才会切回高清，可是 6 秒的重启里
+// /health 往往只失败一次甚至一次都不失败；那一次自愈如果刚好赶上服务端还没起全，再失败一次
+// 就再也没有第二次机会了 —— 于是永久停在 5fps，直到用户手动刷新（用户看到的"突然变糊、很卡"）。
+// 现在改成主动重试：只要还停在兜底模式、且这台设备本来就有 WebCodecs，就每 20 秒试一次回高清，
+// 最多 6 次；回到高清后计数清零（下次再掉还有 6 次机会）。
+let _fbRetryAt = 0, _fbRetryN = 0;
+setInterval(function () {
+  try {
+    if (state.mode !== 'mjpeg') { if (_fbRetryN) _fbRetryN = 0; return; }
+    if (!(window.VideoDecoder && window.EncodedVideoChunk)) return;   // 这台设备根本没有 WebCodecs，重试没意义
+    if (window.__paSrvDown === 1) return;                             // 服务端还没回来，别浪费次数
+    const now = Date.now();
+    if (now - _fbRetryAt < 20000) return;
+    if (_fbRetryN >= 6) return;
+    _fbRetryAt = now; _fbRetryN++;
+    try { window.__paWsHevcFailed = 0; window.__paWsHevcTriedH264 = 0; h264.bootTries = 0; h264.errs = 0; } catch (e) { }
+    try { console.log('低频画面重试回高清（第 ' + _fbRetryN + ' 次）'); } catch (e) { }
+    try { setNote('正在重试高清画面（第 ' + _fbRetryN + ' 次）…', 3000); } catch (e) { }
+    try { btnCrisp.click(); } catch (e) { try { startH264(); } catch (e2) { } }
+  } catch (e) { }
+}, 5000);
 // ---- 流畅模式（WebRTC）-----------------------------------------------------
 function stopRtc() {
   clearTimeout(videoWatch);
@@ -11725,7 +11794,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.53';
+export const PAGE_VER = '2026-11-17.58';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

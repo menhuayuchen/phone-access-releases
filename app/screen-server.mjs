@@ -559,6 +559,11 @@ function devProfNoteCap(cid, devCap) {
 // PLAN 里每项 = [宽度降几档, 帧率上限]。
 // 2026-11-17：像素率上限压过 fps 时，把"请求值→实际值"记下来，回包给页面提示用。
 let H264_FPS_CLAMP = null;
+// 2026-11-17（真机调优）：客户端渲染路径开关。1 = MediaStreamTrackGenerator → <video>（默认，
+// GPU 合成、省电）；0 = canvas + rAF 自绘（每拍画最新帧，能精确控节奏，代价是主线程绘制）。
+// 做成服务端开关是为了能在**真机 App 里**A/B —— 手机上的 URL 不好带参数，
+// 页面每 5 秒会拉一次 /h264-quality，读到 ui.track 变化就自己重启视频通道。
+let H264_UI_TRACK = 1;
 const DEVPROF_PLAN = [[0, 0], [0, 60], [1, 60], [1, 30], [2, 30], [3, 30], [3, 30], [3, 30], [3, 30]];
 function devProfCeiling(cid) {
   const p = DEVPROF[String(cid || '').slice(0, 40)];
@@ -7904,6 +7909,8 @@ async function handler(req, res) {
         req: { width: H264_REQ.width, fps: H264_REQ.fps, kbps: H264_REQ.kbps },
         auto: H264_AUTO,
         prof: _prof,
+        // 2026-11-17：渲染路径开关（0=canvas 自绘 / 1=track→video），页面读到变化会自己重启视频通道
+        ui: { track: H264_UI_TRACK },
         caps: { fps: fpsCap, kbps: kbpsCap, width: CAP_W, level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
       });
     }
@@ -7923,6 +7930,10 @@ async function handler(req, res) {
       };
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-17（真机调优）：渲染路径开关，POST {"uiTrack":0} 切到 canvas 自绘做 A/B。
+      // 注意必须放在 `let m = ...` **之后**（第一次写的时候放到前面，m 还没定义，
+      // 被 try/catch 静默吞掉 → 开关看起来"下发了但没生效"，白查半天）。
+      try { if (m.uiTrack != null) H264_UI_TRACK = Number(m.uiTrack) ? 1 : 0; } catch { }
       // 2026-11-16（弱设备适配 P0-1/P0-3）：
       // ① 记下这台终端上报的解码能力（devCap），算出它的档位上限并落盘；
       // ② **自动档**请求按上限压一下（自动档是系统自己的选择，压它安全）；
@@ -8224,6 +8235,7 @@ async function handler(req, res) {
       qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps || __nativeHot), capped: _capPrimary, hot: __nativeHot, fpsCapped: H264_FPS_CLAMP ? true : false, fpsCapFrom: H264_FPS_CLAMP ? H264_FPS_CLAMP.from : 0, fpsCapTo: H264_FPS_CLAMP ? H264_FPS_CLAMP.to : 0, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
         // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
         prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
+        ui: { track: H264_UI_TRACK },
         device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, since: DEVICE.at, notes: DEVICE.notes } });
     });
     return;
@@ -8404,6 +8416,11 @@ async function handler(req, res) {
           + ' stream=' + n(m.sw) + 'x' + n(m.sh)
           + ' tdb=' + String(m.tdb || '-')
           + ' fps=' + n(m.fps) + ' mbps=' + n(m.mbps) + ' buf=' + n(m.buf) + 'ms'
+          // 2026-11-17（真机调优）：disp=**真正画到屏上的帧率**（rVFC）、渲染路径（track=MediaStreamTrackGenerator→<video>
+          // / canvas=rAF 自绘）、gap=丢帧护栏触发次数、pv=设备上的页面版本。
+          // fps 与 disp 一起看才知道丢帧在解码还是呈现（实测平板解码 87 / 呈现 72.8）。
+          + ' disp=' + (Math.round((Number(m.dispFps) || 0) * 10) / 10)
+          + ' ' + (m.useTrack ? 'track' : 'canvas') + ' gap=' + n(m.gapN) + ' pv=' + String(m.pv || '-')
           // 2026-11-11：手机端刷新节奏 vs 呈现节奏。判断"解码 120 只画 60"归谁。
           + ' raf=' + n(m.raf) + 'Hz 解=' + (Math.round((Number(m.decHz) || 0) * 10) / 10)
           + ' 画=' + (Math.round((Number(m.drawnHz) || 0) * 10) / 10)
@@ -9366,7 +9383,12 @@ async function handler(req, res) {
       // 2026-11-13：CACHE 名带页面版本。以前固定 pa-shell-v3，页面更新后 Service Worker
       // 内容没变，浏览器不重装 SW，离线缓存外壳就一直是旧页面（手机设置里看到旧版本/旧布局）。
       // 现在每次页面版本变化都会触发新 SW install，并清掉旧 cache。
-      "const CACHE = 'pa-shell-" + PAGE_VER + "';",
+      // 2026-11-17（真机实测踩到的回退坑）：以前 CACHE 名带页面版本（pa-shell-版本号），
+      // 于是每发一版就多一个**空缓存**；而 install 里 `c.add('/')` 不带密钥必然 401 → 新缓存永远是空的，
+      // 设备导航 401 时 `caches.match` 跨缓存兜底 → 有可能拿到**更旧**的那份外壳，
+      // 结果"服务端已经是最新页、设备却退回更旧的页面"（实测 App 里 pv 从 .55 退回旧版本）。
+      // 现在缓存名固定，版本通过页面内容自然更新：拿到新页就覆盖同一份外壳，永远不会退回旧版本。
+      "const CACHE = 'pa-shell';",
       "self.addEventListener('install', (e) => {",
       "  self.skipWaiting();",
       "  e.waitUntil((async () => {",
@@ -9405,6 +9427,12 @@ async function handler(req, res) {
       "  } catch (x) {}",
       "  return '';",
       "}",
+      // 2026-11-17：离线兜底**优先用当前缓存**，别再跨缓存乱拿（以前可能拿到更旧的一份外壳）。
+      "async function pickShell(req) {",
+      "  try { const c = await caches.open(CACHE); const h = await c.match(req, { ignoreSearch: true }); if (h) return h; } catch (x) {}",
+      "  try { const h2 = await caches.match(req, { ignoreSearch: true }); if (h2) return h2; } catch (x) {}",
+      "  return null;",
+      "}",
       "self.addEventListener('fetch', (e) => {",
       "  const req = e.request;",
       "  if (req.mode !== 'navigate') return;   // 只接管页面本身",
@@ -9422,10 +9450,10 @@ async function handler(req, res) {
       "      if (fresh && fresh.ok) { try { const c = await caches.open(CACHE); await c.put('/', fresh.clone()); } catch (e2) {} }",
       "      // 装出来的 App 打开 / 时可能没带 k、也没 cookie（服务端 401）：用缓存的外壳兜底，",
       "      // 外壳 HTML 里内嵌了密钥，页面自己能完成鉴权。",
-      "      if (fresh && (fresh.status === 401 || fresh.status === 403)) { const cached = await caches.match(req, { ignoreSearch: true }); if (cached) return cached; }",
+      "      if (fresh && (fresh.status === 401 || fresh.status === 403)) { const cached = await pickShell(req); if (cached) return cached; }",
       "      return fresh;",
       "    } catch (err) {",
-      "      const cached = await caches.match(req, { ignoreSearch: true });",
+      "      const cached = await pickShell(req);",
       "      if (cached) return cached;",
       "      throw err;",
       "    }",
