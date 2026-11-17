@@ -515,11 +515,21 @@ function fpsForHz(hz, maxFps) {
 function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
   try {
     if (!dc || !dc.max || !(Number(dc.max.w) > 0)) return null;
+    // 2026-11-17（真机踩到的"莫名变慢"根因之一）：探测偶发不全（实测 App 上报 `max=2560x?@90 hz=0`，
+    // 帧率和刷新率都缺）时，下面的 `|| 30` 会把上限算成 30/60 并且**落盘记住**，
+    // 于是这台设备从此被压在 60fps（页面"只降不升"就再也回不去）。
+    // 现在：探测数据里 fps 和 hz **都没有** → 认为这次探测无效，直接不动既有上限。
+    if (!(Number(dc.max.f) > 0) && !(Number(dc.hz) > 0)) return null;
     const maxW = Number(pcMaxW) > 0 ? Number(pcMaxW) : CAPTURE_W;
     const maxF = Number(pcMaxF) > 0 ? Number(pcMaxF) : fpsCap;
     let w = Math.min(Number(dc.max.w) || 1280, maxW);
-    // 帧率 = min(设备解码上限, 屏幕刷新台阶, 服务端上限)
-    let f = Math.min(Number(dc.max.f) || 30, fpsForHz(dc.hz, maxF));
+    // 帧率 = min(设备解码上限, 屏幕刷新台阶, 服务端上限)；解码上限缺失时用服务端上限兜底（不要用 30）
+    const _devF = Number(dc.max.f) > 0 ? Number(dc.max.f) : maxF;
+    // 2026-11-17（真机踩到的"莫名变慢"第二个根因）：**刷新率没测到时不能拿它封顶**。
+    // `fpsForHz(0)` 会回落成 60Hz 档 → 一台能跑 90fps 的平板被记成 60fps 上限并落盘，
+    // 之后页面"只降不升"就再也回不到 90/120（实测 App 就是这样被压到 60fps 的）。
+    const _hzF = Number(dc.hz) > 0 ? fpsForHz(dc.hz, maxF) : maxF;
+    let f = Math.min(_devF, _hzF);
     w = evenDown(Math.max(640, Math.round(w)));
     // 2026-11-16（保守修正）：WebCodecs 的能力探测并非所有实现都按分辨率查硬件
     // （本机桌面浏览器 9 个候选全部 supported），所以**探测最多把宽度降到 1920**；
