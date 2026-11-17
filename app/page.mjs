@@ -1510,22 +1510,17 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
     // 2026-11-16（P0-1）：设备能力只降不升 —— 平板探到 60fps 就不能再起步 120。
     if (_dev && Number(_dev.fps) > 0 && Number(_dev.fps) < _f) _f = Math.max(30, Number(_dev.fps));
     if (_sp && Number(_sp.fps) > 0 && Number(_sp.fps) < _f) _f = Math.max(30, Number(_sp.fps));
-    // 2026-11-17（「又顺又卡」的第二个根因）：**帧率必须和屏幕刷新率整除**。
-    // 平板是 90Hz 屏，如果流是 60fps（旧档位被沿用下来的），一帧要撑 1.5 个刷新周期 →
-    // 节拍变成"1-2-1-2"，画面既不卡也不丢帧，但看着就是"又顺又卡"（经典 3:2 pulldown）。
-    // 90Hz/120Hz 屏上都成立：60fps 在 90Hz 上是 1.5，90fps 在 120Hz 上是 1.33，都会露出节奏。
-    // 所以这里发现"帧率 ÷ 刷新率不是整数档"时，直接按屏幕刷新率的标准档起步（并且不低于原来）。
-    try {
-      var _hz = Number(__devCap && __devCap.hz) || 0;
-      if (_hz >= 48 && _f > 0) {
-        var _r = _hz / _f;
-        var _near1 = Math.abs(_r - 1) < 0.09;                     // 60Hz 屏 + 60fps（含 64Hz 误测）
-        if (!_near1 && Math.abs(_r - Math.round(_r)) > 0.08) {
-          var _snap = Math.min(capF, (typeof __devCapStepHz === 'function') ? __devCapStepHz(_hz) : _f, 120);
-          if (_snap > _f) { try { console.log('hq: 帧率 ' + _f + ' 与屏幕 ' + _hz + 'Hz 不整除 → 起步改 ' + _snap + 'fps'); } catch (e1) { } _f = _snap; }
-        }
-      }
-    } catch (e2) { }
+    // 2026-11-17（真机实测，取代上一版的"追屏幕刷新率"）：
+    // 一开始我以为 90Hz 屏就该发 90fps（60fps 在 90Hz 上是 1.5 倍，节拍会 1-2-1-2）。
+    // 但用 rVFC 在平板上量出来的事实是：**这台设备的呈现上限约 76fps**，
+    // 与分辨率无关（1920x1200 / 1600x1000 / 1280x800 都是 75~76），而它解码没问题（87fps）。
+    // 于是 90fps 内容只有 85% 真的画到屏上（15% 的帧被丢），60fps 内容能画到 97%。
+    // 所以自动档不再往上追刷新率，改成**只修"被降过头"**：低于 60 时抬到设备能到的档（60 起）。
+    // 用户仍可在设置里手动选 90/120（手动优先，这里只在自动档生效）。
+    if (HQMODE.autoFps && _f > 0 && _f < 60) {
+      var _capF = Math.min(capF || 120, 120, (Number(_dev && _dev.fps) > 0 ? Number(_dev.fps) : 60));
+      if (_capF > _f) { _f = Math.max(60, _capF); try { console.log('hq: 自动档起步 ' + _f + 'fps（原 ' + _curF + '，设备可到 ' + _capF + '）'); } catch (e1) { } }
+    }
     HQMODE.autoStartFps = _f;
     // 发送宽度：第一版自动画质**只管帧率/码率，宽度沿用上次**（平板因此一直是 2560）。
     // 现在跟着设备能力一起定（只在这里下发，用户手动选宽度仍然优先）。
@@ -11730,9 +11725,14 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.52';
+export const PAGE_VER = '2026-11-17.53';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
+  // 2026-11-17（补回被截断的一行）：这个文件尾部的替换链在一次编辑里被截掉了，
+  // MANIFEST_HREF 占位符**永远没被替换** → 平板上 manifest 请求 401
+  // （实测平板控制台：Manifest fetch from https://…/__MANIFEST_HREF__ failed, code 401），
+  // 「添加到主屏幕」拿不到清单。这里用函数式替换把它接回来（避免 href 里的 $ 被当成替换模式）。
+  .replace(/__MANIFEST_HREF__/g, () => String(manifestHref || '/manifest.json'))
   // 用函数式替换 + 全局：href 里带 & 和 sig，避免 $ 之类被 replace 当成替换模式；
   // 用 /g 是因为注释里也可能出现同一个占位符（踩过一次：只换第一处，href 反而没换）。

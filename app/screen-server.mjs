@@ -1064,6 +1064,37 @@ function h264SendFrame(ws, tsUs, key, data) {
     ws.__gapAt = 0;
   } catch { }
 }
+
+// ---- 2026-11-17（真机现场抓到）：编码器**进程活着但不再出帧** ----
+// 现场证据：nvenc 进程 CPU 完全归零、`dualFrames.s1` 三秒不长、平板画面定格，
+// 而服务端因为 `h264.proc` 还在，**完全不知道**（`h264.lastFrameAt` 以前只写不读）。
+// 页面那一侧的看门狗只会"重建接收端"——编码器没帧，重建一百次也没用。
+// 这里补服务端兜底：有观众 + 进程在 + 超过 5 秒没新帧 → 杀掉它，让既有的 exit 逻辑重新拉起；
+// 连续 3 次还是不行 → 2 分钟内改用 ffmpeg（和编码器自己故障退出的降级口径一致）。
+let h264WdogStrikes = 0;
+let h264WdogLastAct = 0;
+setInterval(() => {
+  try {
+    if (!h264.proc || h264.killPending) return;
+    if (!h264AnyViewer()) return;                                  // 没人看就不管（停编码器是正常行为）
+    const startedAt = Number(h264.startedAt) || 0;
+    if (!startedAt || Date.now() - startedAt < 12000) return;       // 启动/初始化期不判（NVENC 建会话要几秒）
+    if (Date.now() - h264WdogLastAct < 15000) return;               // 刚动过手，给它 15 秒观察期
+    const base = Number(h264.lastFrameAt) || startedAt;
+    const stale = Date.now() - base;
+    if (stale < 2000) { h264WdogStrikes = 0; return; }               // 帧是新的：清零计数
+    if (stale < 5000) return;                                        // 2~5 秒：观察，不动手
+    h264WdogLastAct = Date.now();
+    h264WdogStrikes++;
+    console.log('[h264-wdog] 编码器 ' + Math.round(stale) + 'ms 没有出帧（进程在、观众在）→ 强制重启（第 ' + h264WdogStrikes + ' 次）');
+    try { h264.proc.kill(); } catch { }                             // exit 处理器会负责重拉
+    if (h264WdogStrikes >= 3) {
+      h264WdogStrikes = 0;
+      h264.nativeDownUntil = Date.now() + 120000;
+      console.log('[h264-wdog] 连续 3 次没救回来 → 2 分钟内改用 ffmpeg');
+    }
+  } catch { }
+}, 4000).unref?.();
 function processH264Buffer() {
   // 安全阀（2026-11-05）：fMP4 分片很小，正常不会堆到几 MB；一旦解析卡住，
   // Buffer.concat 会让内存 O(n²) 涨上去（实测把 node 吃到 1.5GB 后接口全超时）。
