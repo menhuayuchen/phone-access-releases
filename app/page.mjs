@@ -8069,8 +8069,8 @@ bindImg(img);
         autoBtn.textContent = anyAuto ? '自动·开' : '自动';
         autoBtn.title = anyAuto ? '当前至少有一项是自动（帧率/码率）；点一下变全手动' : '全手动：帧率和码率都用你选的档位';
       }
-      if (kSel) kSel.disabled = false;   // 2026-11-18：不再禁用（改档即转手动）
-      if (fpsSel) fpsSel.disabled = false;   // 2026-11-18：不再禁用（改档即转手动）
+      if (kSel) kSel.disabled = !!HQMODE.autoKbps;   // 码率自动 → 锁住码率下拉
+      if (fpsSel) fpsSel.disabled = !!HQMODE.autoFps;   // 帧率自动 → 锁住帧率下拉
       paintModeRow();
     };
     const modeRow = box.querySelector('#hqMode');
@@ -8103,8 +8103,8 @@ bindImg(img);
         }
         if (pinCb) pinCb.checked = !!HQMODE.pin;
         // 下拉框：哪一项是自动的就禁用（用户改不了）
-        if (fpsSel) fpsSel.disabled = false;   // 2026-11-18：不再禁用，改档即转手动
-        if (kSel) kSel.disabled = false;   // 2026-11-18：不再禁用（改档即转手动）
+        if (fpsSel) fpsSel.disabled = !!HQMODE.autoFps;   // 帧率自动 → 锁住帧率下拉
+        if (kSel) kSel.disabled = !!HQMODE.autoKbps;   // 码率自动 → 锁住码率下拉
       } catch (e) { }
     }
     try { window.__hqPaintModeRow = paintModeRow; } catch (e) { }   // 让 8 秒轮询也能刷新这一行
@@ -8322,9 +8322,11 @@ bindImg(img);
       try { paintAuto(); } catch (e) { }
       await apply();
     };
-    wSel.addEventListener('change', applyManual('w'));
-    fpsSel.addEventListener('change', applyManual('fps'));
-    kSel.addEventListener('change', applyManual('kbps'));
+    // 2026-11-18（用户定案）：自动的那一项由系统决定（下拉框锁住），手动的可自由拉；
+    // 所以这里不再"改档自动切手动"，直接提交这次的三个值即可。
+    wSel.addEventListener('change', apply);
+    fpsSel.addEventListener('change', apply);
+    kSel.addEventListener('change', apply);
   }
   function fileBind(box) {
     const pick = box.querySelector('#filePick');
@@ -11985,7 +11987,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.73';
+export const PAGE_VER = '2026-11-18.74';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
