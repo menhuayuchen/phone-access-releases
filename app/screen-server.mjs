@@ -533,6 +533,8 @@ function devProfNoteCap(cid, devCap) {
 // 而分辨率掉一档是用户一眼可见的画质损失。所以：
 //   step1 = 只把帧率封到 60（宽度不动）→ step2 = 宽度降一档 + 60 → step3 = 30fps → 再继续降宽。
 // PLAN 里每项 = [宽度降几档, 帧率上限]。
+// 2026-11-17：像素率上限压过 fps 时，把"请求值→实际值"记下来，回包给页面提示用。
+let H264_FPS_CLAMP = null;
 const DEVPROF_PLAN = [[0, 0], [0, 60], [1, 60], [1, 30], [2, 30], [3, 30], [3, 30], [3, 30], [3, 30]];
 function devProfCeiling(cid) {
   const p = DEVPROF[String(cid || '').slice(0, 40)];
@@ -7452,6 +7454,7 @@ async function handler(req, res) {
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
       nativeEncoder: h264NativeWanted(),
       inRecent: INPUT_RECENT.slice(-24), lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT,
+      fpsClamp: H264_FPS_CLAMP,
     input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws }
       }),
       '',
@@ -7607,6 +7610,8 @@ async function handler(req, res) {
       // 先记下当前生效值，最后只有**真的变了**才重启编码器。
       // 原来是无条件 kill+spawn：两台设备各调一次画质就互相打断一次，
       // 谁先谁后都在重启，画面反复黑 1~2 秒，弱网下很容易把接收端拖进重试/回落。
+      // 2026-11-17：每次请求先清掉"像素率压过 fps"的记录，避免上一次的提示串到这次
+      H264_FPS_CLAMP = null;
       const __before = {
         w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, ir: H264_IR_MS,
         mon: H264_MON, rect: JSON.stringify(H264_RECT || null), native: H264_NATIVE
@@ -7806,6 +7811,7 @@ async function handler(req, res) {
           for (const st of STEPS) { if (st <= rawMax) maxFps = st; }
           if (maxFps < H264_FPS) {
             try { console.log('[guard] 像素率超限 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' -> 降到 ' + maxFps + 'fps（原始上限 ' + rawMax + '）'); } catch (e) { }
+            try { H264_FPS_CLAMP = { from: H264_FPS, to: maxFps, px: px, budget: PIXEL_BUDGET, w: H264_W, h: H264_H, why: '像素率上限' }; } catch (e) { }
             H264_FPS = maxFps;
           }
         }
@@ -7910,7 +7916,7 @@ async function handler(req, res) {
         }
       } catch { }
       try { if (m.auto !== true) saveH264QualityState(); } catch { }
-      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps || __nativeHot), capped: _capPrimary, hot: __nativeHot, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps || __nativeHot), capped: _capPrimary, hot: __nativeHot, fpsCapped: H264_FPS_CLAMP ? true : false, fpsCapFrom: H264_FPS_CLAMP ? H264_FPS_CLAMP.from : 0, fpsCapTo: H264_FPS_CLAMP ? H264_FPS_CLAMP.to : 0, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
         // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
         prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
         device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, since: DEVICE.at, notes: DEVICE.notes } });

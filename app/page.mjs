@@ -1679,6 +1679,8 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   else if (rj && rj.ok === false) _hqSay('改档失败：' + String(rj.error || rj.message || '服务端拒绝'), '#ff6b6b');
   // 2026-11-17：超出这台设备硬解上限的档位会被服务端压回来，明确告诉用户（否则会以为点了没用）
   else if (rj && rj.capped === true) _hqSay('这台设备最高只能 ' + rj.width + ' 宽 ' + rj.fps + 'fps（硬件解码上限），已自动压回', '#ffb454');
+  // 2026-11-17：像素率上限把帧率压下来时，说清楚原因（否则用户看到下拉框自己跳回 120 会以为坏了）
+  else if (rj && rj.fpsCapped === true && rj.fpsCapTo > 0) _hqSay('这个分辨率下最高 ' + rj.fpsCapTo + 'fps（像素率上限：' + (rj.width || '') + ' 宽），已自动调整', '#ffb454');
   hqApply(await hqGet());
   if (typeof window.__hqPaintModeRow === 'function') { try { window.__hqPaintModeRow(); } catch (e) { } }
   return rj;
@@ -3217,7 +3219,9 @@ function markHevcFallback(why) {
   try { console.log('hevc: 已记回落（' + why + '），' + (HEVC_NEG_FAIL_AT ? '协商被拒，30 分钟' : (__hevcCap.hw ? '30 秒' : '10 分钟')) + '内不再尝试'); } catch (e) { }
 }
 function hevcCapReady() {
-  return !!(__hevcCap.rtp && __hevcCap.wc && __hevcCap.hw);
+  // 2026-11-17：不能要求 rtp（那是 WebRTC 的 H.265 能力）。平板实测 rtp=0 但 WS+HEVC 正常，
+  // 以前这里要 rtp → 设置里谎报"本机不支持 HEVC"、重试按钮也拒绝执行。
+  return !!(__hevcCap.wc && __hevcCap.hw);
 }
 function hevcCapText() {
   return 'rtp=' + (__hevcCap.rtp | 0) + ' wc=' + (__hevcCap.wc | 0) + ' hw=' + (__hevcCap.hw | 0) + ' done=' + (__hevcCap.done | 0);
@@ -3230,12 +3234,15 @@ window.__hevcState = function () {
     var left = 0;
     if (HEVC_NEG_FAIL_AT) left = HEVC_NEG_FAIL_MS - (now - HEVC_NEG_FAIL_AT);
     else if (HEVC_OFF_AT_MEM) left = (__hevcCap.hw ? HEVC_RETRY_MS : HEVC_OFF_MS) - (now - HEVC_OFF_AT_MEM);
-    var cur = "";
-    try { cur = (window.__rtc264 && window.__rtc264.codec) || ""; } catch (e) { }
+    var cur = "", chan = "";
+    try {
+      if (state.mode === "h264" && h264 && h264.ws) { cur = String(h264.codec || ""); chan = "ws"; }
+      else if (window.__rtc264 && window.__rtc264.codec) { cur = String(window.__rtc264.codec); chan = "rtc"; }
+    } catch (e) { }
     return {
       caps: { wc: __hevcCap.wc | 0, hw: __hevcCap.hw | 0, main10: __hevcCap.main10 | 0, rtp: __hevcCap.rtp | 0, done: __hevcCap.done | 0 },
       ready: hevcCapReady(), blocked: hevcFallbackBlocked(), negFail: !!HEVC_NEG_FAIL_AT,
-      retryInMs: left > 0 ? left : 0, codec: cur
+      retryInMs: left > 0 ? left : 0, codec: cur, chan: chan, wsFailed: (window.__paWsHevcFailed === 1), native: (window.__paNativeEncoder === true)
     };
   } catch (e) { return { caps: {}, ready: false, blocked: false, retryInMs: 0, codec: "" }; }
 };
@@ -3243,11 +3250,17 @@ window.__paHevcRetry = function () {
   try {
     if (!hevcCapReady()) return { ok: false, why: "这台设备不支持 HEVC（" + hevcCapText() + "）" };
     HEVC_OFF_AT_MEM = 0; HEVC_NEG_FAIL_AT = 0;
+    // 2026-11-17：WS 这条路的回落标记也要清（以前只清 RTC 的，WS 模式下这个按钮等于没生效）
+    try { window.__paWsHevcFailed = 0; window.__paWsHevcTriedH264 = 0; } catch (e0) { }
+    // 当前走 WS（WebCodecs）就重启 WS；走 RTC 才走 RTC
+    var onWsMode = false;
+    try { onWsMode = (state.mode === "h264" && !(window.__rtc264 && window.__rtc264.pc)); } catch (e1) { }
+    if (onWsMode) { try { restartH264(); } catch (e2) { } return { ok: true, chan: "ws" }; }
     var r = window.__rtc264;
     if (r && r.codec === "hevc" && r.pc && r.pc.connectionState === "connected") return { ok: true, already: true };
     if (typeof rtc264Retry !== "function") return { ok: false, why: "页面还没准备好，稍后再试" };
     rtc264Retry("manual-hevc-retry");
-    return { ok: true };
+    return { ok: true, chan: "rtc" };
   } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
 };
 function hevcRowBind(box) {
@@ -3260,7 +3273,8 @@ function hevcRowBind(box) {
       try {
         var s = window.__hevcState();
         var cur = s.codec === "hevc" ? "HEVC" : (s.codec === "h264" ? "H.264" : "未连接");
-        st.textContent = cur + (s.blocked ? "（HEVC 已暂停）" : "");
+        var chTxt = s.chan === "ws" ? "（WebSocket）" : (s.chan === "rtc" ? "（WebRTC）" : "");
+        st.textContent = cur + chTxt + (s.blocked ? "（HEVC 已暂停）" : "") + (s.native ? " · 零拷贝编码" : "");
         st.style.color = s.codec === "hevc" ? "#8CE58C" : (s.blocked ? "#ffb454" : "#c9ccd1");
         if (s.blocked) {
           msg.textContent = "HEVC 遇到问题后页面自动停用了它" + (s.retryInMs > 0 ? ("（约 " + Math.ceil(s.retryInMs / 1000) + " 秒后会自动再试）") : "") + "；网络恢复后可以点右边按钮立刻重试";
@@ -4399,7 +4413,7 @@ function updateWsHud() {
     const fps = Number(h264.fps) || 0;
     // 2026-11-17：标签跟着**实际 codec** 走（以前写死 H.264，WS+HEVC 时误导排障）
     const _codecTag = (String(h264.codec || '').toLowerCase() === 'hevc') ? 'HEVC' : 'H.264';
-    hud.textContent = _codecTag + ' 直连 · ' + (w && h ? (w + 'x' + h) : '连接中') + ' · '
+    hud.textContent = _codecTag + (window.__paNativeEncoder ? ' 零拷贝 · ' : ' 直连 · ') + (w && h ? (w + 'x' + h) : '连接中') + ' · '
       + (fps > 0.05 ? fps.toFixed(1) + ' fps' : '…') + (mbps > 0 ? ' · ' + mbps.toFixed(1) + ' Mbps' : '');
   } catch (e) { }
 }
@@ -4479,7 +4493,7 @@ async function startH264() {
   state.mode = 'h264';
   btnCrisp.classList.add('on');
   btnSmooth.classList.remove('on');
-  setStat('高清模式（H.264/WebCodecs）');
+  setStat('高清 · ' + (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket）');
   applyRect();
   img.classList.remove('show');
   vid.classList.remove('show');
@@ -4891,6 +4905,35 @@ async function restartRtc() {
   stopRtc();
   // 服务器重启后 rtcMode 会回到 false，重连前再打开一次，否则服务端不喂帧、只有声音。
   // 再等抓屏真的产出帧（age<3）才连，否则服务端只能给音频轨，画面会是空的。
+// 2026-11-17：流畅模式（WebRTC）的 HUD 补上分辨率/码率 —— 从 RTCPeerConnection 的
+// inbound-rtp 统计里每秒采样一次（以前只有 fps/连接数/延迟，用户看不出画质）。
+var PA_RAW_STATS = { w: 0, h: 0, fps: 0, mbps: 0, bytes: 0, t: 0, at: 0, busy: false };
+function paRawStatsTick() {
+  try {
+    var pc = window.__pc;
+    if (!pc || pc.connectionState === 'closed') return;
+    var s = PA_RAW_STATS, now = Date.now();
+    if (s.busy || now - s.at < 1000) return;
+    s.at = now; s.busy = true;
+    pc.getStats().then(function (rep) {
+      try {
+        rep.forEach(function (r) {
+          if (r.type === 'inbound-rtp' && r.kind === 'video') {
+            var b = Number(r.bytesReceived || 0);
+            if (s.bytes > 0 && b >= s.bytes && s.t > 0) {
+              var dt = (now - s.t) / 1000;
+              if (dt > 0.2) s.mbps = (b - s.bytes) * 8 / dt / 1e6;
+            }
+            s.bytes = b; s.t = now;
+            if (r.frameWidth) { s.w = r.frameWidth; s.h = r.frameHeight; }
+            if (r.framesPerSecond) s.fps = r.framesPerSecond;
+          }
+        });
+      } catch (e) { }
+      s.busy = false;
+    }).catch(function () { s.busy = false; });
+  } catch (e) { }
+}
   if (state.mode === 'raw') {
     try { await fetch('/rtc-on', { method: 'POST' }); } catch (e) {}
     await pushRtcQuality();   // 必须在建连之前：服务端建 track 时就用这个码率，之后再改不一定生效
@@ -5106,7 +5149,7 @@ btnCrisp.addEventListener('click', async () => {
   stopLowBw();                          // 高清模式下不该再挂着 200ms 的低频轮询定时器
   startH264();
   startH264AvailabilityWatch();   // 2026-11-08：常驻看门狗（虚拟机/锁屏时清晰不可用会自动切回流畅）
-  setStat('高清模式（H.264）');
+  setStat('高清 · 连接中…');
   if (state.lowBw && state.mode === 'mjpeg') startLowBw();
   if (state.audio) startPcmAudio();     // 声音统一走 PCM 通道（H.264 只传画面）
   buzz(8);
@@ -6428,6 +6471,36 @@ document.addEventListener('contextmenu', function (e) {
 //   uq=<秒数> 今日超清还剩多少秒；uq=0:x 已用完（服务端正按高清 1920 出图）；uq=na 不适用。
 let uqToastShown = false;
 function fmtUq(s) { s = Math.max(0, Math.round(Number(s) || 0)); return s >= 60 ? (Math.floor(s / 60) + ' 分钟') : (s + ' 秒'); }
+
+// 2026-11-17：流畅模式（WebRTC raw）HUD 的分辨率/码率采样（模块作用域，tick 循环要用）。
+var PA_RAW_STATS = { w: 0, h: 0, fps: 0, mbps: 0, bytes: 0, t: 0, at: 0, busy: false };
+function paRawStatsTick() {
+  try {
+    var pc = window.__pc;
+    if (!pc || pc.connectionState === 'closed') return;
+    var s = PA_RAW_STATS, now = Date.now();
+    if (s.busy || now - s.at < 1000) return;
+    s.at = now; s.busy = true;
+    pc.getStats().then(function (rep) {
+      try {
+        rep.forEach(function (r) {
+          if (r.type === 'inbound-rtp' && r.kind === 'video') {
+            var b = Number(r.bytesReceived || 0);
+            if (s.bytes > 0 && b >= s.bytes && s.t > 0) {
+              var dt = (now - s.t) / 1000;
+              if (dt > 0.2) s.mbps = (b - s.bytes) * 8 / dt / 1e6;
+            }
+            s.bytes = b; s.t = now;
+            if (r.frameWidth) { s.w = r.frameWidth; s.h = r.frameHeight; }
+            if (r.framesPerSecond) s.fps = r.framesPerSecond;
+          }
+        });
+      } catch (e) { }
+      s.busy = false;
+    }).catch(function () { s.busy = false; });
+  } catch (e) { }
+}
+
 async function pollStats() {
   try {
     const wasDown = failPolls > 0;
@@ -6527,12 +6600,13 @@ async function pollStats() {
       if (dt > 0.3) { const c = videoFrameCount(); vfcFps = (c - vfcLast) / dt; vfcLast = c; vfcAt = nowT; }
     } else { vfcAt = nowT; vfcLast = videoFrameCount(); }
     if (state.mode === 'raw') {
-      hud.textContent = 'WebRTC · ' + (vfcFps > 0 ? vfcFps.toFixed(1) + ' fps' : '—')
+      paRawStatsTick();
+      var _rs = PA_RAW_STATS;
+      hud.textContent = 'WebRTC 流畅 · ' + (_rs.w && _rs.h ? (_rs.w + '×' + _rs.h) : '—')
+        + ' · ' + (vfcFps > 0 ? vfcFps.toFixed(1) + ' fps' : '—')
+        + (_rs.mbps > 0 ? (' · ' + _rs.mbps.toFixed(1) + ' Mbps') : '')
         + (peers ? ' · ' + peers[1] + ' 连接' : '')
-          // 这是 /health 的 HTTP 往返时间，**不是视频延迟**。流畅模式的视频走 WebRTC
-          // （host 候选直连），和这条轮询链路不是同一条路，所以只标「链路」，
-          // 免得用户看到三千毫秒以为画面很卡、实际却很流畅。
-          + ' · 延迟 ' + rttMs + 'ms';
+        + ' · 延迟 ' + rttMs + 'ms';
     } else if (state.mode === 'h264' && RTC264.pc) {
       // WebRTC264 通道：HUD 显示真实的 RTC 状态（直连/中继、帧数、接收缓冲），
       // 不要再显示 WebCodecs 那套（RTC 模式下 h264.dispFps 是旧的，会误导成 20fps）
@@ -6543,8 +6617,12 @@ async function pollStats() {
       
     } else if (state.mode === 'h264') {
       
-      hud.textContent = '' + ((h264.useTrack ? (vid.videoWidth ? vid.videoWidth + '×' + vid.videoHeight : '—') : (h264.canvas && h264.canvas.width ? h264.canvas.width + '×' + h264.canvas.height : '—')))
-        + ' · ' + (h264.useTrack && h264.dispFps ? ('显示 ' + h264.dispFps.toFixed(1) + ' fps') : (h264.fps ? h264.fps.toFixed(1) + ' fps' : '解码中…'));
+      // 2026-11-17：WS 通道的 HUD 由 updateWsHud()（每秒、带分辨率/码率）写；
+      // 这里以前每轮又写一遍简化版 → 两种格式来回闪（看起来数值乱跳）。刚写过就别动。
+      if (Date.now() - (h264.hudAt || 0) >= 1500) {
+        hud.textContent = ((h264.useTrack ? (vid.videoWidth ? vid.videoWidth + '×' + vid.videoHeight : '—') : (h264.canvas && h264.canvas.width ? h264.canvas.width + '×' + h264.canvas.height : '—')))
+          + ' · ' + (h264.useTrack && h264.dispFps ? ('显示 ' + h264.dispFps.toFixed(1) + ' fps') : (h264.fps ? h264.fps.toFixed(1) + ' fps' : '解码中…'));
+      }
     } else if (state.lowBw) {
       
       // 兜底的低频画面：显示轮询参数，避免误读成视频帧率
@@ -6555,7 +6633,7 @@ async function pollStats() {
       const capFps = capMs > 0 ? (1000 / capMs).toFixed(1) : '?';
       const dN = drop ? Number(drop[1]) : 0;
       
-      hud.textContent = (out ? out[1] : '?') + ' fps'
+      hud.textContent = 'MJPEG 低频 · ' + (out ? out[1] : '?') + ' fps'
         + (inp ? '（抓屏 ' + inp[1] + '）' : '')
         + ' · 上限 ' + capFps
         + (streamW < 2560 ? ' · ' + streamW + ' 宽' : '')
@@ -11514,11 +11592,9 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.30';
+export const PAGE_VER = '2026-11-16.33';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
   // 用函数式替换 + 全局：href 里带 & 和 sig，避免 $ 之类被 replace 当成替换模式；
   // 用 /g 是因为注释里也可能出现同一个占位符（踩过一次：只换第一处，href 反而没换）。
-  .replace(/__MANIFEST_HREF__/g, () => manifestHref);
-
