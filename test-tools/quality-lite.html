@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>quality-lite - objective image-quality target</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden;font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;}
+  #frame{position:fixed;left:0;top:0;right:0;bottom:0;box-sizing:border-box;border:12px solid #ff00ff;}
+  #inner{position:absolute;left:16px;top:16px;right:16px;bottom:16px;color:#fff;}
+  .row{display:flex;}
+  #txt{padding:6px 10px 0 10px;}
+  #txt div{white-space:nowrap;}
+  .t1{font-size:13px;line-height:18px;}
+  .t2{font-size:17px;line-height:24px;}
+  .t3{font-size:26px;line-height:34px;font-weight:700;}
+  #grad{height:150px;margin:8px 0 0 0;background:linear-gradient(90deg,#000,#1a1a40,#003060,#006080,#00a0a0,#60c000,#c0c000,#c06000,#a00000,#400020,#000);}
+  #bars{display:flex;height:110px;margin-top:8px;}
+  #bars div{flex:1;}
+  #lines{display:flex;height:90px;margin-top:8px;background:#fff;}
+  #lines div{flex:1;}
+  #detail{display:flex;margin-top:8px;height:120px;}
+  #detail canvas{border:0;}
+  #info{position:absolute;right:10px;top:6px;font-size:12px;color:#8f8;}
+  #note{position:absolute;left:16px;bottom:6px;font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+<div id="frame"></div>
+<div id="inner">
+  <div id="txt">
+    <div class="t3">清晰度测试 SCREEN-QUALITY 2026-11-17</div>
+    <div class="t2">这一行如果每个字都清楚，说明文字没有被压糊：轻屏 vs UU远程</div>
+    <div class="t1">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 @#%&amp;*()_+-=[]{};:,.?!</div>
+    <div class="t1">细笔画字符：一丨丿乀亅乙乚亠冫丬丩亅亐乁 — 这些在低码率下最容易糊成一团。</div>
+    <div class="t1">小号数字：1234567890 1234567890 1234567890 1234567890 1234567890 1234567890</div>
+    <div class="t1">This is a fine-detail readability test for remote-desktop codecs at 2560x1600.</div>
+  </div>
+  <div id="grad"></div>
+  <div id="bars">
+    <div style="background:#ff0000"></div><div style="background:#00ff00"></div><div style="background:#0000ff"></div>
+    <div style="background:#ffff00"></div><div style="background:#ff00ff"></div><div style="background:#00ffff"></div>
+    <div style="background:#ffffff"></div><div style="background:#808080"></div><div style="background:#ff8000"></div>
+    <div style="background:#8000ff"></div>
+  </div>
+  <div id="lines">
+    <div style="background:repeating-linear-gradient(90deg,#000 0 1px,#fff 1px 2px)"></div>
+    <div style="background:repeating-linear-gradient(90deg,#000 0 2px,#fff 2px 4px)"></div>
+    <div style="background:repeating-linear-gradient(90deg,#000 0 3px,#fff 3px 6px)"></div>
+    <div style="background:repeating-linear-gradient(90deg,#000 0 4px,#fff 4px 8px)"></div>
+    <div style="background:repeating-linear-gradient(90deg,#000 0 6px,#fff 6px 12px)"></div>
+  </div>
+  <div id="detail"><canvas id="cv"></canvas></div>
+  <div id="note">motion: none · target: text / gradient / colour bars / thin lines / edge detail</div>
+  <div id="info">QUALITY-LITE · 2560x1600</div>
+</div>
+<script>
+  // edge/sharpness patch: black/white vertical edges of 4/8/16 px + a soft grey ramp
+  var cv = document.getElementById('cv');
+  cv.width = 1200; cv.height = 120;
+  var g = cv.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 1200, 120);
+  var x = 0;
+  [4, 8, 16, 32].forEach(function (w) {
+    for (var i = 0; i < 6; i++) {
+      g.fillStyle = (i % 2) ? '#ffffff' : '#000000';
+      g.fillRect(x, 0, w, 120);
+      x += w;
+    }
+    x += 20;
+  });
+  for (var i = 0; i < 40; i++) {
+    var v = Math.round(255 * i / 39);
+    g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')';
+    g.fillRect(760 + i * 11, 0, 11, 120);
+  }
+</script>
+</body>
+</html>
