@@ -114,6 +114,10 @@ public final class NativeDecodeSpike {
         /** 关键帧守卫：configure/flush 之后第一帧必须是关键帧（WebCodecs 上踩过同样的坑）。 */
         private volatile boolean needKey = true;
         private long frames = 0, drops = 0;
+        // 2026-11-17（壳层验证）：**真正上屏**的帧数。MediaCodec 的 OnFrameRenderedListener 是
+        // 和网页端 requestVideoFrameCallback 同一语义 —— 只有它才能回答'到底有没有突破 80fps'。
+        private volatile long rendered = 0;
+        private volatile long renderedT0 = 0;
 
         public Decoder(Surface surface) {
             this.surface = surface;
@@ -126,13 +130,47 @@ public final class NativeDecodeSpike {
             width = w; height = h;
             try {
                 MediaFormat fmt = MediaFormat.createVideoFormat(MIME_HEVC, Math.max(16, w), Math.max(16, h));
-                if (description != null && description.length > 0) {
-                    fmt.setByteBuffer("csd-0", ByteBuffer.wrap(description));   // hvcC 原样作为 csd-0
+                // 2026-11-17（真机踩到：rendered 一直 0、drops 暴涨）：
+                // Android MediaCodec 的 HEVC 解码器要的是 **Annex-B（起始码 00000001）**，
+                // 而不是 hvcC 记录 / AVCC 长度前缀。所以：
+                //   · csd-0 = 起始码 + VPS + 起始码 + SPS
+                //   · csd-1 = 起始码 + PPS
+                // 之前把整个 hvcC 记录塞进 csd-0、帧再喂 AVCC → MTK 解码器不出任何输出。
+                byte[] csd0 = null, csd1 = null;
+                if (description != null && description.length > 22) {
+                    // 解析 hvcC 里的数组段（offset 22 起），按类型收集 VPS/SPS/PPS
+                    java.io.ByteArrayOutputStream vps = new java.io.ByteArrayOutputStream();
+                    java.io.ByteArrayOutputStream sps = new java.io.ByteArrayOutputStream();
+                    java.io.ByteArrayOutputStream pps = new java.io.ByteArrayOutputStream();
+                    extractParamSets(description, vps, sps, pps);
+                    java.io.ByteArrayOutputStream a = new java.io.ByteArrayOutputStream();
+                    appendAnnexB(a, vps.toByteArray());
+                    appendAnnexB(a, sps.toByteArray());
+                    java.io.ByteArrayOutputStream c = new java.io.ByteArrayOutputStream();
+                    appendAnnexB(c, pps.toByteArray());
+                    if (a.size() > 0) csd0 = a.toByteArray();
+                    if (c.size() > 0) csd1 = c.toByteArray();
+                    try { android.util.Log.i(TAG, "csd: vps=" + vps.size() + " sps=" + sps.size() + " pps=" + pps.size()
+                            + " csd0=" + (csd0 == null ? 0 : csd0.length) + " csd1=" + (csd1 == null ? 0 : csd1.length)); } catch (Throwable ignored) { }
                 }
+                if (csd0 != null) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd0));
+                if (csd1 != null) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(csd1));
                 codec = MediaCodec.createDecoderByType(MIME_HEVC);
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
                 needKey = true;
+                // 2026-11-17（壳层验证）：注册"真正上屏"回调。这是唯一能回答
+                // "壳层硬解能不能突破 WebView 那条 ~80fps 上限" 的指标（与网页端 rVFC 同义）。
+                try {
+                    codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+                        @Override public void onFrameRendered(MediaCodec c, long ptsUs, long nanoTime) {
+                            rendered++;
+                            // 注意：回调里的 nanoTime 与 System.nanoTime() **不同源**（用它算 fps 会得到 0.0），
+                            // 所以这里统一用 System.nanoTime() 做基准。
+                            if (renderedT0 == 0) renderedT0 = System.nanoTime();
+                        }
+                    }, new android.os.Handler(android.os.Looper.getMainLooper()));
+                } catch (Throwable ignored) { }
             } catch (Throwable e) {
                 codec = null;
                 throw new RuntimeException("configure failed: " + e.getMessage(), e);
@@ -148,13 +186,15 @@ public final class NativeDecodeSpike {
                 needKey = false;
             }
             try {
-                int idx = c.dequeueInputBuffer(10000);
+                int idx = c.dequeueInputBuffer(2000);
                 if (idx < 0) { drops++; return; }
                 ByteBuffer in = c.getInputBuffer(idx);
                 if (in == null) { drops++; return; }
                 in.clear();
-                in.put(data);
-                c.queueInputBuffer(idx, 0, data.length, ptsUs,
+                // AVCC（4 字节长度前缀）→ Annex-B（起始码）。MediaCodec 的 HEVC 解码器认后者。
+                byte[] ab = avccToAnnexB(data);
+                if (ab.length > 0) in.put(ab);
+                c.queueInputBuffer(idx, 0, ab.length, ptsUs,
                         key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
                 frames++;
                 drain(c);
@@ -178,9 +218,62 @@ public final class NativeDecodeSpike {
             } catch (Throwable ignored) { }
         }
 
-        /** 统计（给页面/日志用）：解码帧数、丢弃数、当前尺寸。 */
+        // ======================= 格式转换工具 =======================
+
+        /** AVCC（连续 [长度 u32][NAL]）→ Annex-B（[00000001][NAL]）。已经是 Annex-B 就原样返回。 */
+        static byte[] avccToAnnexB(byte[] d) {
+            if (d == null || d.length < 5) return d == null ? new byte[0] : d;
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(d.length + 16);
+            int i = 0;
+            while (i + 4 <= d.length) {
+                int len = ((d[i] & 0xFF) << 24) | ((d[i + 1] & 0xFF) << 16) | ((d[i + 2] & 0xFF) << 8) | (d[i + 3] & 0xFF);
+                i += 4;
+                if (len <= 0 || len > d.length || i + len > d.length) { out.reset(); break; }
+                out.write(0); out.write(0); out.write(0); out.write(1);
+                out.write(d, i, len);
+                i += len;
+            }
+            // 解析失败/不是 AVCC（长度字段对不上）→ 认为已经是 Annex-B，原样交给解码器
+            return out.size() == 0 ? d : out.toByteArray();
+        }
+
+        static void appendAnnexB(java.io.ByteArrayOutputStream out, byte[] nal) {
+            if (nal == null || nal.length == 0) return;
+            out.write(0); out.write(0); out.write(0); out.write(1);
+            out.write(nal, 0, nal.length);
+        }
+
+        /** 从 hvcC 记录取 VPS/SPS/PPS（数组段从 offset 22 开始，每项 [类型 u8][数量 u16][长度 u16][NAL]）。 */
+        static void extractParamSets(byte[] hvcC, java.io.ByteArrayOutputStream vps,
+                                     java.io.ByteArrayOutputStream sps, java.io.ByteArrayOutputStream pps) {
+            try {
+                int p = 22;
+                int nArrays = hvcC[p] & 0xFF; p++;
+                for (int a = 0; a < nArrays && p + 3 <= hvcC.length; a++) {
+                    int type = hvcC[p] & 0x3F; p++;
+                    int n = ((hvcC[p] & 0xFF) << 8) | (hvcC[p + 1] & 0xFF); p += 2;
+                    for (int k = 0; k < n && p + 2 <= hvcC.length; k++) {
+                        int len = ((hvcC[p] & 0xFF) << 8) | (hvcC[p + 1] & 0xFF); p += 2;
+                        if (len <= 0 || p + len > hvcC.length) return;
+                        if (type == 32) vps.write(hvcC, p, len);
+                        else if (type == 33) sps.write(hvcC, p, len);
+                        else if (type == 34) pps.write(hvcC, p, len);
+                        p += len;
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+
+        /** 统计（给页面/日志用）：解码帧数、丢弃数、**真实上屏帧率**、当前尺寸。 */
         public String stats() {
-            return "frames=" + frames + " drops=" + drops + " size=" + width + "x" + height;
+            long r = rendered; long t0 = renderedT0;
+            String rf = "-";
+            if (r > 1 && t0 > 0) {
+                double sec = (System.nanoTime() - t0) / 1e9;
+                if (sec > 0.2) rf = String.format("%.1f", r / sec);
+            }
+            return "frames=" + frames + " drops=" + drops + " rendered=" + r + " renderedFps=" + rf
+                    + " size=" + width + "x" + height;
         }
 
         public synchronized void release() {

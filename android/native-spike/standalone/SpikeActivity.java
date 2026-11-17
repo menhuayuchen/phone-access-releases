@@ -36,6 +36,9 @@ public final class SpikeActivity extends Activity {
     private NativeDecodeSpike.Decoder dec;
     private long frames = 0, firstAt = 0;
     private String defaultUrl = "";
+    // 2026-11-17（自动化验证）：adb 全自动驱动 —— --es url 传地址、--ez autostart true 立即开播。
+    private boolean autoStart = false;
+    private boolean started = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -65,6 +68,7 @@ public final class SpikeActivity extends Activity {
         urlBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         try { defaultUrl = getIntent().getStringExtra("url"); } catch (Throwable ignored) { }
+        try { autoStart = getIntent().getBooleanExtra("autostart", false); } catch (Throwable ignored) { }
         if (defaultUrl != null && !defaultUrl.isEmpty()) urlBox.setText(defaultUrl);
         panel.addView(urlBox);
 
@@ -116,7 +120,14 @@ public final class SpikeActivity extends Activity {
         ui.postDelayed(new Runnable() { @Override public void run() { runProbe(); } }, 600);
 
         surface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder h) { }
+            @Override public void surfaceCreated(SurfaceHolder h) {
+                // 2026-11-17（自动化验证）：adb 启动时带 --ez autostart true，Surface 一就绪就开播，
+                // 这样压测/量帧率全都能用命令行驱动，不用手点。
+                if (autoStart && !started && defaultUrl != null && !defaultUrl.isEmpty()) {
+                    started = true;
+                    ui.postDelayed(new Runnable() { @Override public void run() { startStream(); } }, 300);
+                }
+            }
             @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
             @Override public void surfaceDestroyed(SurfaceHolder h) { stopStream(); }
         });
@@ -174,8 +185,11 @@ public final class SpikeActivity extends Activity {
                 if (src == null) return;
                 long ms = firstAt > 0 ? Math.max(1, System.currentTimeMillis() - firstAt) : 0;
                 String fps = ms > 0 ? String.format("%.1f", frames * 1000.0 / ms) : "-";
-                say("[统计] frames=" + frames + " fps=" + fps
-                        + (dec != null ? (" " + dec.stats()) : "") + "\n");
+                String line = "[统计] frames=" + frames + " fps=" + fps
+                        + (dec != null ? (" " + dec.stats()) : "");
+                say(line + "\n");
+                // 2026-11-17：同一行也打到 logcat —— 命令行就能读，不用截图。
+                try { android.util.Log.i("NativeDecodeSpike", line); } catch (Throwable ignored) { }
                 startStats();
             }
         }, 3000);
