@@ -1287,18 +1287,22 @@ let advisedSlow = false;
 const rttForce = Number(new URLSearchParams(location.search).get('rtt') || 0);
 
 function stopLowBw() {
-  if (lowTimer) { clearInterval(lowTimer); lowTimer = null; }
+  if (lowTimer) { clearTimeout(lowTimer); clearInterval(lowTimer); lowTimer = null; }
 }
 function startLowBw() {
   stopLowBw();
   if (!img.classList.contains('show')) return;
   img.src = lowBwUrl();
-  // 改动：500ms -> 200ms（2fps -> 5fps）。
-  // 原来 2fps 是「只看一眼」的极端省流量，但用来点东西几乎没法操作（用户反馈很卡）。
-  // 5fps 流量仍约为正常模式的十分之一，却能看清点击落点。
-  lowTimer = setInterval(() => {
+  // 2026-11-17（用户反馈"兜底很卡"）：改成**动态帧率**。
+  //   静止：5fps（省流量，跟以前一样）
+  //   刚有操作（2 秒内）：12fps —— 点东西时画面跟得上，落点看得清
+  // 原来固定 5fps 的问题：手指有点下去，画面要 200ms 才动，感觉"点不动"。
+  lowTimer = setTimeout(function tickLowBw() {
     if (stopped || state.mode !== 'mjpeg') return;
     img.src = lowBwUrl();
+    var active = (Date.now() - (window.__paLastInputAt || 0)) < 2000;
+    var ms = active ? 80 : LOWBW_MS;
+    lowTimer = setTimeout(tickLowBw, ms);
   }, LOWBW_MS);
 }
 // 中止当前 MJPEG 请求。注意：实测**换 <img> 元素不会**中止旧的流，旧连接会一直挂在
@@ -3282,6 +3286,12 @@ function hevcRowBind(box) {
           msg.textContent = "本机不支持 HEVC（" + JSON.stringify(s.caps) + "），只能用 H.264";
         } else if (s.codec === "hevc") {
           msg.textContent = "正在用 HEVC（更省流量、更清晰）";
+        } else if (window.__paPcEnc && window.__paPcEnc.hevc === false) {
+          // 2026-11-17：AMD/Intel 机器**没有 HEVC 编码器**（HEVC 只有 NVENC 一条路）。
+          // 以前这里说“本机支持 HEVC，点右边可切回”，用户点了永远失败。
+          msg.textContent = "这台电脑没有可用的 HEVC 编码器（只有 NVIDIA 显卡才能编 HEVC），画面固定用 H.264"
+            + (window.__paPcEnc.mfHw ? "；已启用 AMD/Intel 的硬件编码（Media Foundation）" : "（当前是 CPU 软件编码）");
+          try { btn.disabled = true; btn.style.opacity = '.45'; btn.style.cursor = 'not-allowed'; } catch (e2) { }
         } else {
           msg.textContent = "本机支持 HEVC，当前是 H.264；点右边可切回 HEVC";
         }
@@ -4428,6 +4438,10 @@ async function startH264() {
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
   // 那所有客户端都要走 WS —— 因为原生编码器一条流服务所有人，不能和 ffmpeg/RTC 并存。
   try { if (st && st.nativeEncoder === true) window.__paNativeEncoder = true; } catch (e) { }
+  // 2026-11-17：电脑侧的编码能力（HEVC 只有 NVENC 一条路；AMD/Intel 只能 H.264 硬件编码）
+  try {
+    window.__paPcEnc = { hevc: !!(st && st.hevcAvail), kind: (st && st.encKind) || '', mfHw: !!(st && st.mfHw) };
+  } catch (e) { }
   // 2026-11-17（两路）：服务端原生编码器一进程编两路（主路 + 更小更轻的第二路）。
   // 这里问一次"我该走哪一路"：吃得下主路 → 1；吃不下 → 2。连不上就算了（默认主路）。
   try {
@@ -5719,6 +5733,7 @@ function paTapDedup(ev) {
 }
 let sendQueue = [], sendTimer = null, lastMoveSent = 0;
 function queue(ev) {
+  try { window.__paLastInputAt = Date.now(); } catch (e) { }   // 低频画面据此临时提速
   if (!paTapDedup(ev)) return;   // 2026-11-17：WebView 重复派发导致的重复点击，丢掉
   sendQueue.push(ev);
   // 点击/按下/抬起/滚轮立刻发：输入延迟优先，不再等批处理
@@ -11664,7 +11679,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.37';
+export const PAGE_VER = '2026-11-16.38';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
