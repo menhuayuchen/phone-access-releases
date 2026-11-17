@@ -251,13 +251,9 @@ function loadH264QualityState() {
     const s = JSON.parse(readFileSync(H264Q_STATE, 'utf8').replace(/^\uFEFF/, ''));
     let used = false;
     const f = Number(s && s.fps), k = Number(s && s.kbps), w = Number(s && s.width);
-    if (Number.isFinite(f) && f >= 10) { H264_FPS = Math.max(10, Math.min(fpsCap, Math.round(f))); used = true; }
-    if (Number.isFinite(k) && k >= 2000) { H264_KBPS = Math.max(2000, Math.min(kbpsCap, Math.round(k))); used = true; }
-    if (Number.isFinite(w) && w >= 640) {
-      H264_W = evenDown(Math.max(640, Math.min(CAP_W, Math.round(w))));
-      H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
-      used = true;
-    }
+    // 2026-11-17：配置文件的帧率优先 —— 状态文件不再覆盖（用户改配置要生效）
+    // 2026-11-17：配置文件的码率优先 —— 状态文件不再覆盖（否则改配置看不到效果）
+    // 2026-11-17：配置文件的宽度优先 —— 状态文件不再覆盖
     // intra-refresh 也随画质落盘：改过之后重启服务不该悄悄退回周期性 IDR。
     // 单位毫秒（irMs）；老状态文件里的 ir 是"帧"，按当前帧率换算，避免升级后语义错位。
     if (s && s.irMs !== undefined && Number.isFinite(Number(s.irMs))) {
@@ -8265,6 +8261,24 @@ async function handler(req, res) {
         jr(200, { ok: true, stream: 1, reason: 'error:' + String((e && e.message) || e) });
       }
     });
+    return;
+  }
+  // 2026-11-17（配置自查）：返回**服务端真正读的**配置文件路径与当前生效值，
+  // 用来回答「我改了配置怎么没反应」—— 先确认两边是不是同一个文件。
+  if (url.pathname === '/config-info') {
+    try {
+      const out = { ok: true, path: CFG_FILE, hotReload: true };
+      try { const st = statSync(CFG_FILE); out.mtime = st.mtimeMs; out.mtimeText = st.mtime.toLocaleString('zh-CN'); } catch { }
+      out.live = { width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS };
+      out.seen = cfgH264Seen;
+      try {
+        const jj = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+        const h = (jj && jj.screen && jj.screen.h264) || {};
+        out.file = { width: Number(h.width) || 0, fps: Number(h.fps) || 0, kbps: Number(h.kbps) || 0 };
+      } catch (e) { out.fileErr = String((e && e.message) || e); }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(out));
+    } catch (e) { try { res.writeHead(500); res.end('{}'); } catch { } }
     return;
   }
   if (url.pathname === '/h264-quality') {
