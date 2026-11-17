@@ -157,6 +157,16 @@ const input = createInput({ log: (m) => console.log('input: ' + m) });
 // 2026-11-17（输入延迟阶段 0）：输入事件的来源计数（http = 老 /input 通道，ws = 复用视频 WS 的新通道）。
 // 只做可观测性，不参与逻辑；/h264-status 里能看到 http/ws 各发了多少。
 const INPUT_STATS = { http: 0, ws: 0, since: Date.now() };
+// 2026-11-17（排查单点被当成双击）：记录最近 24 条输入事件（类型/来源/批次号），
+// 通过 /h264-status 的 inRecent 字段读出来 —— 一次点击到底收到几个 click，一目了然。
+const INPUT_RECENT = [];
+let INPUT_BATCH = 0;
+function inputNote(ev, src, batch) {
+  try {
+    INPUT_RECENT.push({ t: String((ev && ev.t) || '?'), src: src, batch: batch, b: (ev && ev.b), n: (ev && ev.n), at: Date.now() });
+    if (INPUT_RECENT.length > 24) INPUT_RECENT.shift();
+  } catch { }
+}
 const decoder = createDecoder({ onFrame: (i420, w, h) => rtc.video(i420, w, h), log: (m) => console.log(m), width: RTC_W });
 let rtcMode = false;   // 流畅模式：MJPEG 帧解码后推给 WebRTC
 let rtcActiveAt = 0;   // 最近一次有 RTC 观众/刚开启的时间（用于没人看时让抓屏休息）
@@ -1090,6 +1100,8 @@ function h264RtcSendFrame(frame) {
     off += part.length;
   }
 }
+// 2026-11-17：同 attachH264Ws 的问题 —— wireServer 跑 3 次，单例 wss 会挂 3 个 connection 处理器。
+let __h264RtcConnBound = false;
 function attachH264Rtc(server, key) {
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
@@ -1104,6 +1116,8 @@ function attachH264Rtc(server, key) {
     try { socket.setNoDelay(true); } catch { }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
+  if (__h264RtcConnBound) return;
+  __h264RtcConnBound = true;
   wss.on('connection', (ws) => {
     let pc = null;
     let channels = [];
@@ -1138,6 +1152,7 @@ function attachH264Rtc(server, key) {
       }
     });
     ws.on('error', () => { });
+    setTimeout(function () { try { console.log('[ws-conn] msgListeners=' + ws.listenerCount('message') + ' connListeners=' + h264Wss.listenerCount('connection') + ' upgradeListeners=' + server.listenerCount('upgrade')); } catch (e) { } }, 200);
   });
 }
 // 采集链的滤镜（hwdownload → 可选裁剪 → 缩放到指定宽度）。
@@ -3124,6 +3139,11 @@ function privacyDetectImage(buf) {
   return '';
 }
 
+// 2026-11-17（真机实测抓到的真 bug）：wireServer() 会被调用两次（主监听 + 局域网备用），
+// 而 h264Wss 是**全局单例** —— 于是 connection 处理器被挂两次，每个连接有两个 message 监听，
+// 每条输入消息被处理两遍 → 电脑上"单击变双击"（日志里重复的 viewer connected 也是同一个原因）。
+// 这里加幂等守卫：每个 server 各挂一份 upgrade 处理器，但 connection 只绑一次。
+let __h264WsConnBound = false;
 function attachH264Ws(server, key) {
   server.on('upgrade', (req, socket, head) => {
     let url;
@@ -3147,6 +3167,8 @@ function attachH264Ws(server, key) {
     try { socket.setNoDelay(true); } catch { }
     h264Wss.handleUpgrade(req, socket, head, (ws) => { try { ws._socket.setNoDelay(true); } catch { } h264Wss.emit('connection', ws, req); });
   });
+  if (__h264WsConnBound) return;
+  __h264WsConnBound = true;
   h264Wss.on('connection', (ws) => {
     h264.clients.add(ws);
     console.log('h264: viewer connected (' + h264.clients.size + ')');
@@ -3171,8 +3193,8 @@ function attachH264Ws(server, key) {
         if (s.indexOf('"in"') < 0) return;
         const m = JSON.parse(s);
         if (!m || m.t !== 'in') return;
-        const evs = Array.isArray(m.ev) ? m.ev : [];
-        for (const ev of evs) { try { input.send(ev); } catch (e) { } }
+        const evs = Array.isArray(m.ev) ? m.ev : [];        const __bw = ++INPUT_BATCH;
+        for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __bw); }
         INPUT_STATS.ws += evs.length;
       } catch (e) { }
     });
@@ -3568,6 +3590,8 @@ function expConfig() {
   return (liveConfig().experiments) || {};
 }
 
+// 2026-11-17：同上（wireServer 3 次 → 单例 wss 挂 3 个 connection）。
+let __expWsConnBound = false;
 function attachExpWs(server, key) {
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set();
@@ -3607,6 +3631,8 @@ function attachExpWs(server, key) {
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
 
+  if (__expWsConnBound) return;
+  __expWsConnBound = true;
   wss.on('connection', (ws) => {
     clients.add(ws);
     lastSent = '';                                // 新连接的客户端要能立刻拿到当前状态
@@ -3619,6 +3645,8 @@ function attachExpWs(server, key) {
   });
 }
 
+// 2026-11-17：同上（wireServer 3 次 → 单例 audioWss 挂 3 个 connection，音频会被处理 3 遍）。
+let __audioWsConnBound = false;
 function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) => {
     let url;
     try { url = new URL(req.url, 'http://x'); } catch { socket.destroy(); return; }
@@ -3647,6 +3675,8 @@ function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) 
     }
     audioWss.handleUpgrade(req, socket, head, (ws) => audioWss.emit('connection', ws, req));
   });
+  if (__audioWsConnBound) return;
+  __audioWsConnBound = true;
   audioWss.on('connection', (ws) => {
     audioClients.add(ws);
     console.log('screen-server: audio ws connected (' + audioClients.size + ')');
@@ -5577,7 +5607,8 @@ async function handler(req, res) {
         + ' dropped=' + droppedTotal + ' cap=' + CAP_LEVELS[capLevel] + ' in=' + currentInFps() + ' out=' + currentOutFps() + ' drop10=' + recentDrops(10, healthSid) + ' lag=' + lastLagFrames
         + ' mode=' + sourceState.mode + ' raw=' + (rawStamp ? ((Date.now() - rawStamp) / 1000).toFixed(1) : -1)
         + ' blk=' + st.blocked + ' blkage=' + st.ageMs + ' uq=' + uqField + fgField
-        + ' rtc=' + JSON.stringify(rtc.stats()) + ' input=' + JSON.stringify(inForOut));
+        + ' rtc=' + JSON.stringify(rtc.stats()) + ' input=' + JSON.stringify(inForOut)
+        + ' pv=' + PAGE_VER);
     return;
   }
 
@@ -7419,7 +7450,8 @@ async function handler(req, res) {
         enabled: H264_ENABLED, capable: H264_CAPABLE, reason: H264_REASON, encoder: H264_ENCODER, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
         viewers: h264.clients.size,
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
-      nativeEncoder: h264NativeWanted(), lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT,
+      nativeEncoder: h264NativeWanted(),
+      inRecent: INPUT_RECENT.slice(-24), lastError: h264.lastError, native: H264_NATIVE, rect: H264_RECT,
     input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws }
       }),
       '',
@@ -8057,6 +8089,7 @@ async function handler(req, res) {
           + ' canvas=' + n(m.cw) + 'x' + n(m.ch) + ' vid=' + n(m.vw) + 'x' + n(m.vh)
           // 2026-11-17：WS 路径（useTrack）下 canvas/vid 可能为 0，靠 init 宣告的 stream 尺寸取证
           + ' stream=' + n(m.sw) + 'x' + n(m.sh)
+          + ' tdb=' + String(m.tdb || '-')
           + ' fps=' + n(m.fps) + ' mbps=' + n(m.mbps) + ' buf=' + n(m.buf) + 'ms'
           // 2026-11-11：手机端刷新节奏 vs 呈现节奏。判断"解码 120 只画 60"归谁。
           + ' raf=' + n(m.raf) + 'Hz 解=' + (Math.round((Number(m.decHz) || 0) * 10) / 10)
@@ -8204,6 +8237,7 @@ async function handler(req, res) {
       viewers: h264.clients.size,
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
       nativeEncoder: h264NativeWanted(),
+      inRecent: INPUT_RECENT.slice(-24),
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
       // 单窗口采集（实验）：非 0 表示正在抓这个窗口
@@ -8510,7 +8544,8 @@ async function handler(req, res) {
       try {
         const m = JSON.parse(body || '{}');
         const evs = Array.isArray(m.events) ? m.events : (m.t ? [m] : []);
-        for (const ev of evs) { input.send(ev); }
+        const __b = ++INPUT_BATCH;
+        for (const ev of evs) { input.send(ev); inputNote(ev, 'http', __b); }
         INPUT_STATS.http += evs.length;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, sent: evs.length, ...input.stats() }));

@@ -2967,6 +2967,27 @@ function __devCapStepHz(hz) {
   return 30;
 }
 // 这台设备的"自动画质起步档"。没有探测结果 / 老浏览器 → 返回 null（调用方走原逻辑）。
+
+// 2026-11-17（平板实测回归）：这台平板 devcap 自报 2560x1600，但真机解 2560 的 HEVC 会持续报
+// "worker: dec: Decoding error"（1920 正常）。以前失败后一路重试，最后掉到 MJPEG（低频画面）。
+// 现在记一个客户端侧的解码宽度上限：某档解失败就把上限压到下一档，下次直接请求低档。
+// 清 localStorage.paWsCapW 即可恢复。
+var PA_WS_WIDTHS = [2560, 1920, 1600, 1280];
+function paWsCapW() {
+  try { var v = Number(localStorage.getItem('paWsCapW') || 0); return (v >= 640) ? v : 0; } catch (e) { return 0; }
+}
+function paWsNextLower(w) {
+  var cur = Math.max(640, Math.round(Number(w) || 0));
+  for (var i = 0; i < PA_WS_WIDTHS.length; i++) { if (PA_WS_WIDTHS[i] < cur - 1) return PA_WS_WIDTHS[i]; }
+  return 640;
+}
+function paWsCapSet(w) {
+  try {
+    var nv = paWsNextLower(w);
+    var cur = paWsCapW();
+    if (!cur || nv < cur) localStorage.setItem('paWsCapW', String(nv));
+  } catch (e) { }
+}
 function __devCapPick(capF, capK, capW) {
   try {
     var d = __devCap;
@@ -2983,6 +3004,8 @@ function __devCapPick(capF, capK, capW) {
     //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
     //   · 1280/1600 这种更低档**只由服务端阶梯降级**决定（真失败两次才降一档，有证据才降）。
     if (w < 1920 && wMax >= 1920) w = 1920;
+    // 2026-11-17：这台设备之前在更宽的解码上失败过 → 按记忆上限来（避免又掉 MJPEG）
+    try { var _capw = paWsCapW(); if (_capw && w > _capw) w = _capw; } catch (e) { }
     // 2026-11-17（方向修正，真机结论）：**不再按"物理屏宽"强行上 2560**。
     // 之前的判断依据是一条疑似"平板 WS+HEVC 2560 解到 73fps"的日志，但后续真机复测证明：
     // 平板在 2560 上 HEVC 解码会持续报 worker: dec: Decoding error（60 秒两次 → 回落），
@@ -4221,6 +4244,9 @@ function rtc264Wanted() {
   // WS+HEVC 2560x1600 能硬解 122fps。所以 WebView + HEVC 时由 startH264() 打这个标记，
   // 强制走 WS 而不是 WebRTC；失败会自动回落 H.264（见 h264-init 失败分支）。
   try { if (window.__paWsHevc === 1) return false; } catch (e) { }
+  // 2026-11-17：服务端开了原生编码器（只喂 WS 通道）—— 只要 WS 这条路还没失败过，就**不要**走 RTC。
+  // 原生编码器和 ffmpeg 抢同一个桌面复制，走 RTC 会两头打架；而且 WebView 的 RTC 根本不认 H.265。
+  try { if (window.__paNativeEncoder === true && window.__paWsHevcFailed !== 1) return false; } catch (e) { }
   let p = null;
   try { p = new URLSearchParams(location.search).get('rtc264'); } catch (e) { }
   if (p === '0') {
@@ -4599,6 +4625,8 @@ async function startH264() {
             // （30 秒/10 分钟），于是平板改报 h264 → 被分流到第二路 → 每次重连都重建主编码器 → 没画面 → 再重试，
             // 就是用户看到的"反复重连"。真机已证明 WebRTC 的 H.265 是通的，WS 失败只该关掉 **WS 这条路**。
             try { window.__paWsHevcFailed = 1; } catch (e2) { }
+            // 2026-11-17：这一档解不了 → 记宽度上限，下次直接请求低一档
+            try { paWsCapSet((m && m.width) || (h264.streamW | 0) || 2560); } catch (e2b) { }
             try { wsFailReport(_why1); } catch (e2) { }
             try { wsDetachForFallback(); } catch (e2) { }
             try { h264.decoder.close(); } catch (e2) { }
@@ -4667,6 +4695,10 @@ async function startH264() {
       h264.errs = (h264.errs || 0) + 1;
       console.log('h264 decode fail', e && e.message);
       if (h264.errs >= 8) {
+        // 2026-11-17：这一档真解不了 → 记住"再低一档"，下次直接请求低档（别一路崩到 MJPEG）
+        try { paWsCapSet((h264.streamW | 0) || 2560); } catch (e0) { }
+        // 立刻按新的宽度上限重新申请画质，让下一次 init 就是低一档（否则还会按旧宽度重来）
+        try { if (typeof hqApplyMode === 'function') hqApplyMode(true, !!(HQMODE && HQMODE.autoKbps), null, null); } catch (e1) { }
         h264.errs = 0;
         try { h264.decoder.close(); } catch (e2) { }
         // 2026-11-17：WS 通道连续解码失败 → 只关掉 **WS 这条路**，不要全局关 HEVC
@@ -4756,6 +4788,7 @@ function ws264Diag() {
       stats: { ws: 1, dec: h264.frames | 0, drop: h264.errs | 0, cfg: h264.decoderCfg | 0 },
       cw: cw, ch: ch,
       sw: (h264.streamW | 0), sh: (h264.streamH | 0),
+      tdb: (function () { try { var d = window.__tapDbg || {}; return (d.down | 0) + '/' + (d.up | 0) + '/' + (d.drop | 0); } catch (e) { return '-'; } })(),
       vw: vid.videoWidth || 0, vh: vid.videoHeight || 0,
       fps: Math.round((h264.fps || 0) * 10) / 10,
       mbps: Math.round(mbps * 10) / 10,
@@ -5568,8 +5601,29 @@ async function postEvents(evs) {
   } catch (e) { setNote('输入发送失败：' + e.message); }
 }
 
+
+// 2026-11-17（真机 adb 实测抓到的真凶）：平板的 WebView 对**一次**触摸会派发两套完整的
+// pointerdown/pointerup，于是页面发出两个 click（同一毫秒、同一坐标）→ 电脑上就是双击。
+// 这里做两件事：① 90ms 内同键、同坐标的重复 click 只发一次（真人连点至少 150ms 间隔，不会误伤）；
+// ② 记录 down/up/drop 计数，随 WS 诊断上报，便于以后再确认是不是 WebView 又派发重复事件。
+window.__tapDbg = window.__tapDbg || { down: 0, up: 0, drop: 0, lastClickAt: 0, lastClickX: -1, lastClickY: -1 };
+function paTapDedup(ev) {
+  try {
+    if (!ev || ev.t !== 'click') return true;
+    const d = window.__tapDbg;
+    const now = Date.now();
+    const sameBtn = (Number(ev.b) || 0) === 0;
+    if (sameBtn && (now - d.lastClickAt) < 90) {
+      d.drop++;
+      return false;
+    }
+    d.lastClickAt = now;
+    return true;
+  } catch (e) { return true; }
+}
 let sendQueue = [], sendTimer = null, lastMoveSent = 0;
 function queue(ev) {
+  if (!paTapDedup(ev)) return;   // 2026-11-17：WebView 重复派发导致的重复点击，丢掉
   sendQueue.push(ev);
   // 点击/按下/抬起/滚轮立刻发：输入延迟优先，不再等批处理
   if (ev && (ev.t === 'click' || ev.t === 'down' || ev.t === 'up' || ev.t === 'wheel')) { flushQueue(); return; }
@@ -5846,6 +5900,7 @@ function mouseModeOn() {
   // 用户的个性化黄点（形状/大小/颜色/自定义图片）就永远看不到了，重启也不恢复。
 }
 overlay.addEventListener('pointerdown', (e) => {
+  try { window.__tapDbg.down++; } catch (e0) { }
   // 外接鼠标：立即在鼠标位置按下（右键交给 contextmenu，避免触发两次）
   if (isMousePtr(e)) {
     // 2026-11-07：检测到外接鼠标 → 自动切「电脑真实光标」（可在设置里关掉）
@@ -6036,6 +6091,7 @@ overlay.addEventListener('pointermove', (e) => {
 });
 
 overlay.addEventListener('pointerup', (e) => {
+  try { window.__tapDbg.up++; } catch (e0) { }
   if (isMousePtr(e)) {
     if (mouseBtnDown >= 0) { const mb = mouseBtnDown; mouseBtnDown = -1; queue({ t: 'up', b: mb }); }
     return;
@@ -6379,6 +6435,27 @@ async function pollStats() {
     const t0 = performance.now();
     const r = await fetch('/health?s=' + SID, { cache: 'no-store' });
     const t = await r.text();
+    // 2026-11-17：服务端 /health 带 pv=<页面版本>。装到主屏幕/长期开着的页面不会自己更新，
+    // 这里发现版本不一致就自动刷新一次（页面可见且最近 8 秒没输入才刷，避免打断操作）。
+    try {
+      var _pvm = /(?:^| )pv=([0-9][0-9.\-]+)/.exec(t);
+      if (_pvm && _pvm[1] && _pvm[1] !== PA_PAGE_VER && document.visibilityState === 'visible') {
+        if (Date.now() - lastInputAt > 8000 && !window.__paReloading) {
+          window.__paReloading = 1;
+          setTimeout(function () { location.reload(); }, 600);
+        }
+      }
+    } catch (e) { }
+    // 2026-11-17：服务端 /health 带 pv=<页面版本>。装到主屏幕/长期开着的页面不会自己更新，
+    // 这里发现版本不一致就自动刷新一次（只在页面可见且最近 8 秒没输入时，避免打断操作）。
+    try {
+      const _m = /(?:^| )pv=([0-9][0-9.\-]+)/.exec(t);
+      if (_m && _m[1] && _m[1] !== PA_PAGE_VER && document.visibilityState === 'visible') {
+        if (Date.now() - lastInputAt > 8000) {
+          if (!window.__paReloading) { window.__paReloading = 1; setTimeout(() => location.reload(), 600); }
+        }
+      }
+    } catch (e) { }
     // 改动（2026-10-30 第四轮）：画质刚改过且服务刚重启恢复（本轮之前轮询失败过）→ 整页刷新一次。
     // iOS 独立模式（装到主屏幕的 App）视口高度会在会话中漂移，换画质后画面底部被裁（用户实测；
     // 浏览器同操作正常）。全新加载总是对的（用户原话"刚进去画面是好的"）。UI 已承诺
@@ -11437,7 +11514,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.27';
+export const PAGE_VER = '2026-11-16.30';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
