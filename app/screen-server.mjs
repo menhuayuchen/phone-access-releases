@@ -1224,6 +1224,10 @@ setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
           const j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, ''));
           j.screen = j.screen || {};
           j.screen.h264 = j.screen.h264 || {};
+          // 2026-11-18（面板审计结论）：**用户选什么就持久化什么** —— 面板就是配置。
+          // 不做"按设备探测上限钳制"：探测值是保守的（这台平板报 1920，实际能解 2304/2368），
+          // 用它钳制会让"面板选了 2304、配置写 1920"，等于又回到"面板不等于配置"。
+          // 真解不动时由**证据驱动**降档：客户端报 devFail / paWsCapSet 时才把配置改成低一档。
           j.screen.h264.width = H264_W;
           j.screen.h264.fps = H264_FPS;
           j.screen.h264.kbps = H264_KBPS;
@@ -8372,7 +8376,7 @@ async function handler(req, res) {
       try {
         if (m.auto !== true) {
           h264AbrReset();
-          try { persistQualityToConfig('设置面板'); } catch { }
+          try { persistQualityToConfig.__cid = _dpcid; persistQualityToConfig('设置面板'); } catch { }
         }
       } catch { }
       // 2026-11-17（共享主流防篡改·现场实测）：**没有身份标识的请求不得降低画质**。

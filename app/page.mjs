@@ -1653,6 +1653,21 @@ async function hqModeBoot() {
     // 2026-11-16（P0-1）：起步档要用**终端解码能力**的结果，先等探测跑完（最多 1.2 秒）。
     // 探测本身就 500ms（量刷新率）+ 若干次 isConfigSupported，正常会在 1 秒内完成。
     try { if (typeof waitDevCap === 'function') await waitDevCap(1800); } catch (e) { }
+    // 2026-11-18（配置权威）：**开机先以服务端为准**。
+    // 以前客户端把自己 localStorage 的 hqFps/hqKbps 发上去 —— 用户手改配置文件后，
+    // 客户端一连就把改动覆盖回去（"配置改了没反应"的又一条路径）。
+    // 现在开机先读服务端当前值写回 localStorage，让配置成为唯一权威。
+    try {
+      const _q0 = await hqGet();
+      if (_q0 && _q0.ok && Number(_q0.fps) > 0) {
+        HQMODE.lastFps = Number(_q0.fps);
+        if (Number(_q0.kbps) > 0) HQMODE.lastKbps = Number(_q0.kbps);
+        try {
+          localStorage.setItem('hqFps', String(HQMODE.lastFps));
+          localStorage.setItem('hqKbps', String(HQMODE.lastKbps));
+        } catch (e1) { }
+      }
+    } catch (e0) { }
     if (HQMODE.pin) {
       // 用户固定过：按固定的组合启动（可能是全自动、也可能是某几项自动）
       await hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps);
@@ -8241,7 +8256,7 @@ bindImg(img);
         const j = await (await fetch('/h264-quality', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           // C 方案：第二路的设备改画质时带 stream:2 —— 服务端只改第二路，不会打断第一台
-          body: JSON.stringify({ width: Number(wSel.value), fps: Number(fpsSel.value), kbps: Number(kSel.value), stream: Number(RTC264.stream || 1), client: paClientId() })
+          body: JSON.stringify({ width: Number(wSel.value), fps: Number(fpsSel.value), kbps: Number(kSel.value), auto: false, stream: Number(RTC264.stream || 1), client: paClientId() })
         })).json();
         if (j && j.ok) {
           try { fpsSel.value = String(j.fps); wSel.value = String(j.width); kSel.value = String(j.kbps); } catch (e) { }
@@ -10688,7 +10703,7 @@ bindImg(img);
     // 高清串流（H.264）手动设置：分辨率/帧率/码率
     body += setSection('画质与流量',
       '<div style="display:flex;gap:14px;flex-wrap:wrap;color:#c9ccd1;font-size:12.5px;align-items:center">'
-      + '<label>分辨率 <select id="hqW" class="paSel"><option value="1280">1280</option><option value="1600">1600</option><option value="1920">1920</option><option value="2560">2560（原生·需设备支持）</option></select></label>'
+      + '<label>分辨率 <select id="hqW" class="paSel"><option value="1280">1280</option><option value="1600">1600</option><option value="1920">1920</option><option value="2304">2304</option><option value="2368">2368（实测上限）</option><option value="2560">2560（很多设备解不动）</option></select></label>'
       + '<label>帧率 <select id="hqFps" class="paSel"><option value="30">30</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="240">240（需设备支持）</option></select></label>'
       + '<label>码率 <select id="hqKbps" class="paSel"><option value="8000">8 Mbps（≈3.4 GB/时）</option><option value="12000">12 Mbps（≈5.3 GB/时）</option><option value="15000">15 Mbps（≈6.7 GB/时）</option><option value="20000">20 Mbps（≈8.9 GB/时）</option><option value="30000">30 Mbps（≈13.4 GB/时）</option><option value="50000">50 Mbps（≈22.5 GB/时）</option><option value="80000">80 Mbps（≈36 GB/时）</option><option value="100000">100 Mbps（≈45 GB/时）</option></select></label>'
       + '<button id="hqAuto" title="全部自动/全部手动（等价于下面四个按钮）" style="display:none;background:#2a2d36;color:#c9ccd1;border:1px solid #3a3e4a;border-radius:9px;padding:7px 12px;font-size:12.5px;cursor:pointer">自动</button>'
@@ -11947,7 +11962,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.69';
+export const PAGE_VER = '2026-11-18.70';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
