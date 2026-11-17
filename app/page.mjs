@@ -8216,13 +8216,17 @@ bindImg(img);
       // （h264.codec），而它要等 WS 连上之后才由服务端告知 —— pick 时几乎总是默认的 'h264'，
       // 于是每台设备都被判成"只收 H.264"、一律分到第二路。平板偶尔能进主路纯属时序巧合。
       // 现在改成报**本机解码能力**（HEVC 探针结果）。
+      // 2026-11-18（重要更正）：**默认 HEVC**，只有"真的解失败过"才回落 H.264。
+      // 原因：这台手机的 isConfigSupported 对 HEVC 一律报 false，但**实测能正常解**
+      // （之前第二路 1280x800 HEVC 就是它自己在放，59fps 稳）。
+      // 用探测结果做分流 = 把好设备误判成只收 H.264；改成"先用 HEVC，失败再回落"。
       codec: (function () {
         try {
           if (window.__paNoHevc) return 'h264';
-          var c = window.__hevcCap || {};
-          if (c.wc || c.hw || c.main10) return 'hevc';
+          if (typeof hevcFallbackBlocked === 'function' && hevcFallbackBlocked()) return 'h264';
+          return 'hevc';
         } catch (e) { }
-        return (h264.codec === 'hevc') ? 'hevc' : 'h264';
+        return 'hevc';
       })(),
               // 2026-11-16（P0-1）：终端解码能力（服务端据此算每设备上限/第二路档位）
               devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null
@@ -12039,7 +12043,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.77';
+export const PAGE_VER = '2026-11-18.78';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
