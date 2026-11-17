@@ -1401,6 +1401,22 @@ var HQMODE = {
 var _hqBadgeEl = null;
 try { window.__hqm = HQMODE; } catch (e) { }   // 诊断/自动化测试用
 function _hqLs(k, d) { try { var v = localStorage.getItem(k); return (v === null) ? d : v; } catch (e) { return d; } }
+// 2026-11-17（默认档改"跟随屏幕"）：**一次性**作废旧默认值 120fps。
+// 为什么需要这一步：默认档从 120 改成"跟随屏幕刷新率"（平板 90Hz → 90fps）后，
+// 老用户 localStorage 里还存着 'hqFps=120'（那时候 120 就是默认，不是用户主动选的），
+// 不清掉的话新默认永远不会生效。
+// 只作废"没真正固定过"或"刚好等于旧默认 120"的情况；之后任何手动选择（包括 120）都照常保存、照常生效。
+// 不锁死：这里只清一次，不是每次启动都强制。
+try {
+  if (localStorage.getItem('hqDefaultV2') !== '1') {
+    var _pinned = localStorage.getItem('hqPin') === '1';
+    var _f0 = Number(localStorage.getItem('hqFps') || 0);
+    if (!_pinned || _f0 === 120) {
+      try { localStorage.removeItem('hqFps'); localStorage.removeItem('hqKbps'); localStorage.removeItem('hqPin'); } catch (e0) { }
+    }
+    localStorage.setItem('hqDefaultV2', '1');
+  }
+} catch (e) { }
 function hqModeLoad() {
   try {
     HQMODE.pin = _hqLs('hqPin', '0') === '1';
@@ -11928,7 +11944,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-17.67';
+export const PAGE_VER = '2026-11-17.68';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
