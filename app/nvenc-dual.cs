@@ -169,7 +169,6 @@ class NvEncSpike
     static SharpDX.DXGI.OutputDuplication dup;
     static SharpDX.Direct3D11.VideoDevice vdev;
     static SharpDX.Direct3D11.VideoContext vctx;
-    static SharpDX.Direct3D11.VideoProcessorEnumerator venum;
     static int srcW, srcH;
 
     static string[] s_args;
@@ -984,7 +983,6 @@ class NvEncSpike
         var proc = Process.GetCurrentProcess();
         var cpu0 = proc.TotalProcessorTime;
         bool haveScaled = false;
-        long lastTick = 0, tickCount = 0;
         int baseInterval = Math.Max(1, 1000 / Math.Max(1, encs[0].fps));
         var statsOn = Environment.GetEnvironmentVariable("NVENC_STATS") == "1";
 
@@ -1025,7 +1023,9 @@ class NvEncSpike
                     foreach (var e in encs)
                     {
                         // 每路按自己的 fps 出帧（流 2 常常是 30fps，不能跟着流 1 的 60fps 编）
-                        if (e.paused) continue;
+                        // 2026-11-17（体检修复）：暂停必须等这条流**至少编出一帧**之后再生效 ——
+                        // 两条流都没出齐参数集时，合并 init 发不出去，客户端会一帧都收不到。
+                        if (e.paused && e.frames > 0) continue;
                         int intervalE = Math.Max(1, 1000 / Math.Max(1, e.fps));
                         // 只按自己的节奏出帧：有变化也等间隔（否则 30fps 的第二路会跟着 60fps 的采集节奏狂编）
                         bool dueE = (nowMs - e.lastEncodeAt) >= (intervalE - 2);

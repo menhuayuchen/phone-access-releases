@@ -1522,77 +1522,6 @@ function _hqSay(t, c) {
     if (el) { el.textContent = String(t || ''); el.style.color = c || '#868c96'; }
   } catch (e) { }
 }
-function hqBadgeEnsure() {
-  if (_hqBadgeEl) return;
-  try {
-    var d = document.createElement('div');
-    d.id = 'hqBadge';
-    d.style.cssText = 'position:fixed;left:10px;bottom:14px;z-index:30;max-width:62vw;padding:5px 11px;border-radius:999px;'
-      + 'background:rgba(20,22,28,.72);color:#c9ccd1;font-size:11.5px;line-height:1.35;'
-      + 'border:1px solid rgba(255,255,255,.12);cursor:pointer;user-select:none;white-space:nowrap;'
-      + 'overflow:hidden;text-overflow:ellipsis;backdrop-filter:blur(6px)';
-    d.onclick = function () { try { var g = document.getElementById('paGear'); if (g) g.click(); } catch (e) { } };
-    document.body.appendChild(d);
-    _hqBadgeEl = d;
-  } catch (e) { }
-}
-async function hqSetMode(mode, fps, kbps) {
-  if (mode === 'auto') {
-    HQMODE.mode = 'auto';
-    try { localStorage.setItem('hqPin', '0'); } catch (e) { }
-    var j = await hqGet();
-    var jc = (j && j.caps) || {}, jcc = jc.caps || {};
-    var capF = Number(jcc.maxFps || jc.fps) || 120;
-    var capK = Number(jcc.maxKbps || jc.kbps) || 20000;
-    var capW = Number(jcc.maxWidth) || 0;
-    var f = Math.max(30, Math.min(capF, 120));          // 自动默认值：我们实测最稳的 120fps
-    var k = Math.max(6000, Math.min(capK, 20000));      // 20Mbps，之后由丢包自适应
-    // 2026-11-16（P0-1/P0-3）：按这台设备的解码能力 + 服务端记住的档位压起步值（只降不升）。
-    var _dev2 = (typeof __devCapPick === 'function') ? __devCapPick(capF, capK, capW) : null;
-    var _sp2 = HQMODE.srvProf;
-    var w = 0;
-    if (_dev2) {
-      if (Number(_dev2.fps) > 0 && Number(_dev2.fps) < f) f = Math.max(30, Number(_dev2.fps));
-      if (Number(_dev2.kbps) > 0 && Number(_dev2.kbps) < k) k = Math.max(6000, Number(_dev2.kbps));
-      w = Number(_dev2.w) || 0;
-    }
-    if (_sp2 && Number(_sp2.fps) > 0 && Number(_sp2.fps) < f) f = Math.max(30, Number(_sp2.fps));
-    if (_sp2 && Number(_sp2.kbps) > 0 && Number(_sp2.kbps) < k) k = Math.max(6000, Number(_sp2.kbps));
-    if (_sp2 && Number(_sp2.w) > 0 && (!w || Number(_sp2.w) < w)) w = Number(_sp2.w);
-    HQMODE.autoStartFps = f; HQMODE.autoStartKbps = k;
-    if (w > 0) HQMODE.autoStartW = Math.round(w);
-    try { if (typeof AUTOQ === 'object' && AUTOQ) { AUTOQ.on = true; AUTOQ.kbps = k; } } catch (e) { }
-    try { localStorage.setItem('hqAuto', '1'); } catch (e) { }
-    try {
-      var _b2 = _qBody({ fps: f, kbps: k, auto: true });
-      if (w > 0) _b2.width = Math.round(w);
-      await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_b2) });
-    } catch (e) { }
-    hqApply(await hqGet());
-    return;
-  }
-  HQMODE.mode = 'manual';
-  var ff = Math.max(30, Math.min(240, Math.round(Number(fps) || HQMODE.lastFps || 120)));
-  var kk = Math.max(6000, Math.min(100000, Math.round(Number(kbps) || HQMODE.lastKbps || 20000)));
-  HQMODE.lastFps = ff; HQMODE.lastKbps = kk;
-  try {
-    localStorage.setItem('hqFps', String(ff));
-    localStorage.setItem('hqKbps', String(kk));
-  } catch (e) { }
-  try { if (typeof AUTOQ === 'object' && AUTOQ) { AUTOQ.on = false; } } catch (e) { }
-  try { localStorage.setItem('hqAuto', '0'); } catch (e) { }
-  var cid = '';
-  try { cid = (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { }
-  var rj = null;
-  try {
-    rj = await (await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fps: ff, kbps: kk, client: cid }) })).json();
-  } catch (e) { }
-  // 2026-11-12（透明化）：多设备共享主路时服务端会拒绝"非主人"改档。
-  // 以前页面什么都不提示（点了像没反应）；现在把服务端的原话显示出来。
-  if (rj && rj.shared === true) _hqSay(rj.message || '当前与他人共享主路画质，这台设备的档位不会影响别人', '#ffb454');
-  else if (rj && rj.ok === false) _hqSay('改档失败：' + String(rj.error || rj.message || '服务端拒绝'), '#ff6b6b');
-  hqApply(await hqGet());
-}
 // 2026-11-12（按参数自动）：把"自动"拆成两个维度，用户可选：
 //   hqApplyMode(true,  true )  全自动（帧率 + 码率都由系统调）
 //   hqApplyMode(true,  false)  帧率自动、码率手选
@@ -4446,7 +4375,6 @@ async function startH264() {
   // 这里问一次"我该走哪一路"：吃得下主路 → 1；吃不下 → 2。连不上就算了（默认主路）。
   try {
     if (st && st.dual) {
-      h264.pickDual = true;
       const _dc = (typeof __devCapPick === 'function') ? __devCapPick(120, 20000, 0) : null;
       const _pk = await (await fetch('/h264-stream-pick', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -4944,37 +4872,6 @@ async function rtcLossAdapt() {
 }
 async function restartRtc() {
   stopRtc();
-  // 服务器重启后 rtcMode 会回到 false，重连前再打开一次，否则服务端不喂帧、只有声音。
-  // 再等抓屏真的产出帧（age<3）才连，否则服务端只能给音频轨，画面会是空的。
-// 2026-11-17：流畅模式（WebRTC）的 HUD 补上分辨率/码率 —— 从 RTCPeerConnection 的
-// inbound-rtp 统计里每秒采样一次（以前只有 fps/连接数/延迟，用户看不出画质）。
-var PA_RAW_STATS = { w: 0, h: 0, fps: 0, mbps: 0, bytes: 0, t: 0, at: 0, busy: false };
-function paRawStatsTick() {
-  try {
-    var pc = window.__pc;
-    if (!pc || pc.connectionState === 'closed') return;
-    var s = PA_RAW_STATS, now = Date.now();
-    if (s.busy || now - s.at < 1000) return;
-    s.at = now; s.busy = true;
-    pc.getStats().then(function (rep) {
-      try {
-        rep.forEach(function (r) {
-          if (r.type === 'inbound-rtp' && r.kind === 'video') {
-            var b = Number(r.bytesReceived || 0);
-            if (s.bytes > 0 && b >= s.bytes && s.t > 0) {
-              var dt = (now - s.t) / 1000;
-              if (dt > 0.2) s.mbps = (b - s.bytes) * 8 / dt / 1e6;
-            }
-            s.bytes = b; s.t = now;
-            if (r.frameWidth) { s.w = r.frameWidth; s.h = r.frameHeight; }
-            if (r.framesPerSecond) s.fps = r.framesPerSecond;
-          }
-        });
-      } catch (e) { }
-      s.busy = false;
-    }).catch(function () { s.busy = false; });
-  } catch (e) { }
-}
   if (state.mode === 'raw') {
     try { await fetch('/rtc-on', { method: 'POST' }); } catch (e) {}
     await pushRtcQuality();   // 必须在建连之前：服务端建 track 时就用这个码率，之后再改不一定生效
@@ -5668,18 +5565,26 @@ function stopLongRing(ok) {
 
 // 2026-11-17（输入延迟）：常驻输入 WebSocket。任何画面模式（清晰 WS / WebRTC264 / 低频画面）都用它发输入，
 // 不再走每批一次 /input POST。断了自动重连；重连期间回落到 h264.ws，再不行才走 HTTP。
-var paInWs = null, paInWsRetry = 0;
+var paInWs = null, paInWsRetry = 0, paInWsTimer = 0;
 function startInputWs() {
   try {
+    // 2026-11-17（体检修复）：重连定时器必须能取消 —— 否则服务端抖动时每次 onclose 都会排一个重连，
+    // 叠加起来会出现好几个并存的 socket（每条都占服务端资源，还会互相把 __paInWs 状态改乱）。
+    if (paInWsTimer) { try { clearTimeout(paInWsTimer); } catch (e) { } paInWsTimer = 0; }
     if (paInWs && (paInWs.readyState === 0 || paInWs.readyState === 1)) return;
     var proto = (location.protocol === 'https:') ? 'wss:' : 'ws:';
     var s = new WebSocket(proto + '//' + location.host + '/ws-input?k=' + encodeURIComponent(KEY));
     paInWs = s;
-    s.onopen = function () { paInWsRetry = 0; try { window.__paInWs = 1; } catch (e) { } };
+    s.onopen = function () {
+      if (paInWs !== s) return;                 // 老 socket 的迟到事件，忽略
+      paInWsRetry = 0;
+      try { window.__paInWs = 1; } catch (e) { }
+    };
     s.onclose = function () {
+      if (paInWs !== s) return;                 // 同上
       try { window.__paInWs = 0; } catch (e) { }
       var d = Math.min(5000, 400 * Math.pow(1.6, paInWsRetry++));
-      setTimeout(startInputWs, d);
+      paInWsTimer = setTimeout(startInputWs, d);
     };
     s.onerror = function () { };
   } catch (e) { }
@@ -11679,7 +11584,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-16.38';
+export const PAGE_VER = '2026-11-16.40';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

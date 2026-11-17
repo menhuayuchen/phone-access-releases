@@ -1297,6 +1297,11 @@ function h264ResetCounters() {
   h264.bytes = 0;
   h264.tsUs = 0;
   h264.frames = 0;
+  // 2026-11-17（体检）：双路的每流计数也要一起复位，否则重启后旧数字会一直累加（排障时误导）
+  h264.frames1 = 0;
+  h264.frames2 = 0;
+  h264.dualInit = null;
+  h264.dualMode = false;
 }
 
 // ============================================================================
@@ -1309,6 +1314,8 @@ function h264ResetCounters() {
 const NATIVE_ENC_EXE = join(HERE, 'bin', 'nvenc.exe');
 function h264NativeWanted() {
   if (!H264_ENABLED) return false;
+  // 2026-11-17（体检）：连续起不来就冷却 2 分钟，避免和 ffmpeg 抢同一块桌面复制反复抖动
+  try { if (h264.nativeDownUntil && Date.now() < h264.nativeDownUntil) return false; } catch { }
   if (H264_CODEC !== 'hevc') return false;
   if (H264_ENCODER !== 'nvenc') return false;
   if (!fileExists(NATIVE_ENC_EXE)) return false;
@@ -1471,8 +1478,31 @@ function h264AttachNative(proc) {
     for (const ln of lines) { if (ln.trim()) console.log('h264: [native] ' + ln.trim().slice(0, 200)); }
   });
   proc.on('exit', (code) => {
-    if (h264.proc === proc) { h264.proc = null; h264.killPending = false; }
-    console.log('h264: [native] exit code=' + code);
+    const wasCurrent = (h264.proc === proc);
+    if (wasCurrent) { h264.proc = null; h264.killPending = false; }
+    const aliveMs = Date.now() - (h264.startedAt || 0);
+    console.log('h264: [native] exit code=' + code + (wasCurrent ? ('（存活 ' + Math.round(aliveMs) + 'ms）') : '（已脱钩，忽略）'));
+    if (!wasCurrent) return;            // 主动停/被替换：不重试
+    // 2026-11-17（体检）：原生编码器也会因为**瞬时** GPU 资源起不来（实测 MapInputResource rc=8，
+    // 上一个编码器刚被杀、显存没回收）。以前这里直接退出 → 页面 5 秒没画面 → 掉兜底。
+    // 现在：有限重试；连续失败则 2 分钟内改用 ffmpeg，避免反复黑屏。
+    if (code === 3) {                   // 编码器自己要求重启（分辨率变了）
+      setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 300);
+      return;
+    }
+    if (!h264AnyViewer()) return;
+    if (aliveMs > 5000) h264.nativeRetry = 0;      // 正常跑过一段时间 → 重新计数
+    h264.nativeRetry = (h264.nativeRetry | 0) + 1;
+    if (h264.nativeRetry <= 3) {
+      const delay = 600 * h264.nativeRetry;
+      console.log('h264: [native] 故障退出，' + delay + 'ms 后重试（第 ' + h264.nativeRetry + ' 次）');
+      setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, delay);
+      return;
+    }
+    h264.nativeRetry = 0;
+    h264.nativeDownUntil = Date.now() + 120000;
+    console.log('h264: [native] 连续 ' + 4 + ' 次失败 → 2 分钟内改用 ffmpeg');
+    setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 500);
   });
 }
 
@@ -2670,25 +2700,6 @@ async function screenWake(why) {
   sleepStateSet(false);
   console.log('[sleep] 恢复亮屏（' + (why || '手动') + '）背光=' + (bl && bl.brightness));
   return { ok: true, sleeping: false, brightness: (bl && bl.brightness) };
-}
-
-function s2Running() { return !!S2.side; }
-function s2Key(p) { return p ? (p.w + 'x' + p.fps + '@' + p.kbps) : ''; }
-function s2Http(path, method, body, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({
-      host: '127.0.0.1', port: S2_PORT, path, method: method || 'GET',
-      headers: body ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } : {}
-    }, (res) => {
-      let d = '';
-      res.on('data', (c) => { d += c; if (d.length > 65536) { try { req.destroy(); } catch { } } });
-      res.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch { resolve({}); } });
-    });
-    req.on('error', reject);
-    req.setTimeout(timeoutMs || 2500, () => { try { req.destroy(); } catch { } reject(new Error('timeout')); });
-    if (body) req.write(body);
-    req.end();
-  });
 }
 
 function s2StartSidecar() {
