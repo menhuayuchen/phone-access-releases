@@ -1622,6 +1622,13 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
     // 否则手动帧率的设备永远停在服务端上次的宽度（平板 = 1920，放大 1.29 倍，画质差距修不掉）。
     if (Number(HQMODE.autoStartW) > 0) body.width = Math.round(HQMODE.autoStartW);
   } catch (e) { }
+  // 2026-11-18：forcew 是**显式实验开关** —— 在所有夹取之后再覆盖一次 body.width。
+  // 实测：caps(target.width) / device-profiles(_sp) / 页面记忆 三层会把它一路压回 1920，
+  // 只改其中一层会退到下一层。这里放在"发出前最后一刻"，保证实验开关真的能用。
+  try {
+    var _fwv0 = Number(new URLSearchParams(location.search).get('forcew') || 0);
+    if (_fwv0 >= 640) body.width = Math.round(Math.min(_fwv0, PA_MAX_W));
+  } catch (e) { }
   // 2026-11-17（真机实验）：?forcew=2560 时把意图也告诉服务端，
   // 否则服务端会按"设备能力上限"把 2560 压回 1920，实验就做不成。
   try {
@@ -2983,23 +2990,62 @@ function __devCapStepHz(hz) {
 // 即这块 SoC 的真实上限是 2368x1480。原来阶梯从 2560 直接跳到 1920，中间这档不在选项里，
 // 2560 一旦失败就被永久压在 1920 —— 平板把 1920 放大 1.29 倍显示，这正是和 UU 画质差距的主因
 // （报告实测 PSNR 12.62 vs 24.06、1px 细线 5.81 vs 16.81dB，是典型的"放大插值"损失，不是编码损失）。
-var PA_WS_WIDTHS = [1920, 1600, 1280];
+// 2026-11-18（收敛闭环·第1步 · 谨慎版）：**上限与降档阶梯分离**。
+// 原来用 PA_WS_WIDTHS[0] 同时当"最大值"，于是阶梯里塞不进比它更高的档；
+// 而上面注释早就实测过这块 SoC 的真实上限是 2368，阶梯却只有 1920/1600/1280 —— 2368 从来没加进去。
+// 注意：上限取 **2368** 而不是 2560 —— 上面注释已实测"2560/2432 会持续 Decoding error"，
+// 2560 是已知的解码陷阱。等有设备真的验证过 2560 再改这一行（改一处即可）。
+var PA_MAX_W = 2368;                                                   // 硬上限（实测安全值，不在这里收紧设备能力）
+var PA_WS_WIDTHS = [2560, 2368, 2304, 2048, 1920, 1600, 1440, 1280];   // 从高到低的降档阶梯
 // 2026-11-17：记忆键加版本号。老的 paWsCapW=1920 是当年"2560 解码失败"留下的，
 // 那个结论现在已被推翻（真失败的是 2560；2368 是好的），旧值必须作废一次，否则永远上不去。
 var PA_WS_CAP_KEY = 'paWsCapW2';
 function paWsCapW() {
-  try { var v = Number(localStorage.getItem(PA_WS_CAP_KEY) || 0); return (v >= 640) ? v : 0; } catch (e) { return 0; }
+  try {
+    var v = Number(localStorage.getItem(PA_WS_CAP_KEY) || 0);
+    if (!(v >= 640)) return 0;
+    // 2026-11-18（收敛闭环·关键）：记忆必须能**自我恢复**，否则一次失败就把设备永久压在低档
+    // ——这正是"明明能跑更高却一直上不去"的根源。
+    // 规则（保守）：30 分钟没有新的失败、且累计失败 < 3 次 → 抬回**一档**（逐档恢复，不一次跳到顶）。
+    // 只在"读取时"惰性抬，**不打断正在观看的画面**（下次生效）。
+    var rec = null;
+    try { rec = JSON.parse(localStorage.getItem(PA_WS_CAP_KEY + '.meta') || 'null'); } catch (e) { rec = null; }
+    if (rec && Number(rec.fails) < 3 && (Date.now() - Number(rec.at || 0)) > 30 * 60 * 1000) {
+      var up = paWsNextHigher(v);
+      if (up > v) {
+        try {
+          localStorage.setItem(PA_WS_CAP_KEY, String(up));
+          localStorage.removeItem(PA_WS_CAP_KEY + '.meta');   // 抬过就不再重复抬，等下次真失败再记
+        } catch (e1) { }
+        return up;
+      }
+    }
+    return v;
+  } catch (e) { return 0; }
 }
 function paWsNextLower(w) {
   var cur = Math.max(640, Math.round(Number(w) || 0));
   for (var i = 0; i < PA_WS_WIDTHS.length; i++) { if (PA_WS_WIDTHS[i] < cur - 1) return PA_WS_WIDTHS[i]; }
   return 640;
 }
+// 2026-11-18：向上取一档（给"记忆自我恢复"用）。**逐档恢复**，不一次跳到顶，避免撞上解不动的档。
+function paWsNextHigher(w) {
+  var cur = Math.max(640, Math.round(Number(w) || 0));
+  for (var i = PA_WS_WIDTHS.length - 1; i >= 0; i--) { if (PA_WS_WIDTHS[i] > cur + 1) return PA_WS_WIDTHS[i]; }
+  return cur;
+}
 function paWsCapSet(w) {
   try {
     var nv = paWsNextLower(w);
     var cur = paWsCapW();
-    if (!cur || nv < cur) localStorage.setItem('paWsCapW', String(nv));
+    var next = (!cur || nv < cur) ? nv : cur;
+    // 2026-11-18：修掉读写键不一致（读在 PA_WS_CAP_KEY='paWsCapW2'，写却是硬编码 'paWsCapW'）。
+    // 修的同时必须记 meta（失败次数/时间），否则 paWsCapW() 的自我恢复就无从判断。
+    localStorage.setItem(PA_WS_CAP_KEY, String(next));
+    var rec = null;
+    try { rec = JSON.parse(localStorage.getItem(PA_WS_CAP_KEY + '.meta') || 'null'); } catch (e) { rec = null; }
+    var fails = ((rec && rec.fails) || 0) + 1;
+    localStorage.setItem(PA_WS_CAP_KEY + '.meta', JSON.stringify({ fails: fails, at: Date.now(), w: next }));
   } catch (e) { }
 }
 function __devCapPick(capF, capK, capW) {
@@ -3019,7 +3065,8 @@ function __devCapPick(capF, capK, capW) {
     // WebCodecs 的 isConfigSupported 会把 2560 报成 supported（它不按真实解码能力判），
     // 真按它走就是"试一次 2560 → 解码失败 → 降档"的恶性循环，所以这里按实测上限封顶。
     // 想继续实验 2560 用 ?forcew=2560（显式、可回滚）。
-    try { if (w > PA_WS_WIDTHS[0]) w = PA_WS_WIDTHS[0]; } catch (e) { }
+    // 2026-11-18：上限改用 PA_MAX_W（与降档阶梯分离）——否则阶梯顶部会把更高的真实能力挡在外面。
+    try { if (w > PA_MAX_W) w = PA_MAX_W; } catch (e) { }
     // 2026-11-16（保守修正，重要）：WebCodecs 的 isConfigSupported **不是所有实现都按分辨率
     // 查硬件能力**（本机桌面浏览器 9 个候选全部 supported）。所以探测结果最多把宽度降到 1920：
     //   · 误判成低清（把好设备压下去）比"少降一点"更伤，1920 是产品里的"高清"档，画质可接受；
@@ -3039,7 +3086,10 @@ function __devCapPick(capF, capK, capW) {
     // "2560 到底能不能解"，验证通过再把探测策略改掉；不带参数时行为完全不变。
     try {
       var _fw = Number(new URLSearchParams(location.search).get('forcew') || 0);
-      if (_fw >= 640 && _fw > w) w = Math.min(_fw, wMax);
+      // 2026-11-18：forcew 是**显式实验开关**，允许突破 wMax。
+      // 原因：wMax 来自服务端 target/caps（会给 1920），forcew 会先被它夹住 → 实验做不成
+      //（实测现象：服务端已接受 width=2368，页面却始终只发 1920）。服务端对带 forceW 的请求已跳过档位上限。
+      if (_fw >= 640 && _fw > w) w = Math.min(_fw, PA_MAX_W);
     } catch (e) { }
     var f = Math.min(Number(mx.f) || 30, __devCapStepHz(d.hz), Number(capF) || 120);
     // 2026-11-17（画质换帧率）：宽度 >= 2300 时按设备自报能力把帧率一起收掉。
@@ -12069,7 +12119,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.82';
+export const PAGE_VER = '2026-11-18.83';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
