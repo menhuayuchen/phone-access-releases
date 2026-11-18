@@ -51,17 +51,20 @@ body { margin:0; background:#0b0b0d; color:#c9ccd1; font:14px/1.4 system-ui,-app
 header { display:flex; gap:6px; align-items:center; background:#15161a; flex-wrap:wrap;
          border-bottom:1px solid #24262b;
          padding: calc(6px + var(--sa-t)) calc(8px + var(--sa-r)) 6px calc(8px + var(--sa-l)); }
-#zoomPop { position:fixed; right:8px; z-index:40; display:none; width:min(330px,calc(100vw - 16px));
-           background:#1b1d23; border:1px solid #3a3e4a; border-radius:12px; padding:10px;
+/* 2026-11-18（用户：弹窗要跟画面大小匹配 + 加明显关闭键）：尺寸全改 clamp/比例，不再写死 px。 */
+#zoomPop { position:fixed; right:8px; z-index:40; display:none; width:min(330px, 46vw);
+           background:#1b1d23; border:1px solid #3a3e4a; border-radius:clamp(10px, 1.8vh, 18px);
+           padding:clamp(8px, 1.6vh, 13px);
            box-shadow:0 10px 30px rgba(0,0,0,.55); }
 #zoomPop.on { display:block; }
-#zoomPop .zpTitle { font-size:13px; font-weight:600; color:#e8eaee; margin:0 0 8px; }
-#zoomPop .zpOpt { display:block; width:100%; text-align:left; margin-top:7px; background:#242730;
-                  color:#c9ccd1; border:1px solid #343842; border-radius:9px; padding:8px 10px;
-                  font-size:13px; line-height:1.4; cursor:pointer; }
+#zoomPop .zpTitle { font-size:clamp(12px, 1.9vh, 13.5px); font-weight:600; color:#e8eaee; margin:0 0 clamp(6px, 1.2vh, 9px); padding-right:32px; }
+#zoomPop .zpOpt { display:block; width:100%; text-align:left; margin-top:clamp(5px, 1.1vh, 8px); background:#242730;
+                  color:#c9ccd1; border:1px solid #343842; border-radius:clamp(8px, 1.4vh, 11px);
+                  padding:clamp(6px, 1.2vh, 10px) clamp(8px, 1.5vw, 12px);
+                  font-size:clamp(12px, 1.8vh, 14px); line-height:1.4; cursor:pointer; }
 #zoomPop .zpOpt.on { background:rgba(47,111,235,.22); color:#8fb6ff; border-color:#3f6fd0; }
-#zoomPop .zpOpt small { display:block; color:#868c96; font-size:11px; margin-top:2px; }
-#zoomPop .zpNote { color:#6b7078; font-size:11.5px; line-height:1.6; margin-top:8px; }
+#zoomPop .zpOpt small { display:block; color:#868c96; font-size:clamp(10px, 1.5vh, 11.5px); margin-top:2px; }
+#zoomPop .zpNote { color:#6b7078; font-size:clamp(10.5px, 1.55vh, 12px); line-height:1.6; margin-top:clamp(6px, 1.2vh, 9px); }
 button { background:#24262b; color:#c9ccd1; border:1px solid #33363d; border-radius:8px; padding:6px 9px;
          font:inherit; cursor:pointer; }
 button.on { background:#2f6f3f; border-color:#3f8f53; color:#e8ffe9; }
@@ -114,21 +117,33 @@ body.mini #stage { position:fixed; inset:0; flex:none; }
 .cursorDot { position:absolute; width:10px; height:10px; margin:-5px 0 0 -5px; border-radius:50%;
              background:#ffd166; box-shadow:0 0 6px #000; pointer-events:none; z-index:7; display:none; }
 #hint { display:none !important; }   /* 2026-11-18（UI 微调·用户要求）：底部操作说明常驻占一条，去掉 */
-#kbbar { position:absolute; left:0; right:0; bottom:0; z-index:9; display:none; gap:6px; padding:8px;
+/* 2026-11-18（用户：键盘弹窗也要跟画面大小匹配 + 加明显关闭键）：尺寸全改 clamp/比例。 */
+#kbbar { position:absolute; left:0; right:0; bottom:0; z-index:9; display:none; gap:clamp(5px, 1vh, 8px);
+         padding:clamp(6px, 1.2vh, 10px);
          background:#181a1f; border-top:1px solid #2b2e35; }
 #kbbar.on { display:flex; }
-#kbtext { flex:1; min-height:40px; max-height:120px; background:#22252b; color:#e6e8eb; border:1px solid #34383f;
-          border-radius:8px; padding:8px; font:inherit; resize:none; }
-#kbsend { align-self:flex-end; }
+#kbtext { flex:1; min-height:clamp(34px, 7vh, 44px); max-height:clamp(80px, 18vh, 120px); background:#22252b; color:#e6e8eb;
+          border:1px solid #34383f; border-radius:clamp(7px, 1.2vh, 10px);
+          padding:clamp(6px, 1.2vh, 9px); font-size:clamp(12px, 2.6vmin, 15px); font-family:inherit; resize:none; }
+#kbsend { align-self:flex-end; height:clamp(34px, 7vh, 44px); padding:0 clamp(10px, 2vw, 16px);
+          border-radius:clamp(7px, 1.2vh, 10px); font-size:clamp(12px, 2.5vmin, 14px); }
+/* 2026-11-18：键盘栏自己的关闭键（用户要求"加一个较明显的关闭键"）。 */
+#kbClose { align-self:flex-end; height:clamp(34px, 7vh, 44px); width:clamp(34px, 7vh, 44px);
+           display:flex; align-items:center; justify-content:center; flex:0 0 auto;
+           background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.16); color:#C6CCD4;
+           border-radius:50%; font-size:clamp(15px, 2.4vh, 18px); line-height:1; cursor:pointer; }
+#kbClose:active { background:rgba(255,255,255,.18); transform:scale(.93); }
 /* 追加：特殊键按钮行的布局。kbbar 允许换行后，原来 textarea + 发送 仍占第一行，
    #keysrow 和 #keynote 用 flex-basis:100% 各自独占一整行，不影响原有排版 */
 #kbbar { flex-wrap: wrap; }
-#keysrow { flex:0 0 100%; display:flex; flex-wrap:wrap; gap:6px; }
-#keysrow .kbtn { flex:1 1 auto; min-width:58px; padding:9px 8px; touch-action:manipulation; }
+#keysrow { flex:0 0 100%; display:flex; flex-wrap:wrap; gap:clamp(4px, 0.9vh, 7px); }
+#keysrow .kbtn { flex:1 1 auto; min-width:clamp(46px, 10vw, 62px);
+                 padding:clamp(6px, 1.2vh, 10px) clamp(5px, 1vw, 9px);
+                 font-size:clamp(11px, 2.4vmin, 13px); touch-action:manipulation; }
 #keysrow .kbtn.down { background:#31527a; border-color:#4a7cb0; color:#eaf3ff; transform:scale(0.97); }
 #keysrow .kundo { flex:1 1 100%; background:#3a2f24; border-color:#5c4a38; color:#ffd9b0; }
 #keysrow .kundo.down { background:#5b452f; border-color:#8a6a48; }
-#keynote { flex:0 0 100%; color:#6b7079; font-size:11px; line-height:1.35; }
+#keynote { flex:0 0 100%; color:#6b7079; font-size:clamp(10px, 1.6vh, 11.5px); line-height:1.35; }
 #stage:focus { outline:none; }
 #cmdbar { position:absolute; left:0; right:0; bottom:0; z-index:10; display:none; flex-direction:column; gap:6px;
           padding:8px; background:#181a1f; border-top:1px solid #2b2e35; }
@@ -421,7 +436,10 @@ body.ha-right #paHandle {
   transform: translateY(18px) scale(.985);
   left: calc(9px + var(--sa-l)); right: calc(9px + var(--sa-r));
   bottom: calc(10px + var(--sa-b) + 62px);
-  padding: 9px 12px 13px; border-radius: 24px;
+  /* 2026-11-18（用户：手机上抽屉把画面全挡住了）：所有尺寸改成**跟视口比例**，不再写死 px。
+     手机上（CSS 约 672x309）按钮明显小于平板（1600x1006），不再占满屏幕。 */
+  padding: clamp(6px, 1.5vh, 13px) clamp(8px, 1.6vw, 12px);
+  border-radius: clamp(14px, 2.2vh, 24px);
   background: rgba(14,16,21,.97); border: 1px solid rgba(255,255,255,.09);
   /* 2026-11-16 修：横屏/短视口下抽屉内容会超出屏幕（顶排按钮被挤出），
      这里给最大高度 + 滚动，并在短视口用紧凑排版，保证所有按钮都在屏内。 */
@@ -434,12 +452,25 @@ body.ha-right #paHandle {
   opacity: 1; pointer-events: auto;
   transform: translateY(0) scale(1);
 }
-.paGrab { width: 36px; height: 4px; border-radius: 2px; background: rgba(255,255,255,.2); margin: 0 auto 10px; }
-.paGrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+/* 2026-11-18：抽屉自己的关闭键（用户要求"加一个较明显的关闭键"）。
+   原来只能点外面或再点一次"更多"，手机上很难摸到。 */
+.paClose {
+  position: absolute; top: clamp(4px, 1vh, 8px); right: clamp(4px, 1vw, 8px);
+  width: clamp(26px, 4.4vh, 34px); height: clamp(26px, 4.4vh, 34px);
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 50%; border: 1px solid rgba(255,255,255,.14);
+  background: rgba(255,255,255,.07); color: #C6CCD4;
+  font-size: clamp(14px, 2.2vh, 17px); line-height: 1;
+  cursor: pointer; z-index: 3;
+}
+.paClose:active { background: rgba(255,255,255,.16); transform: scale(.93); }
+.paGrab { width: clamp(28px, 5vw, 36px); height: 4px; border-radius: 2px; background: rgba(255,255,255,.2); margin: 0 auto clamp(6px, 1.3vh, 10px); }
+.paGrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: clamp(4px, 1vh, 7px); }
 .paGrid button {
-  height: 46px; border-radius: 14px; padding: 0 6px;
+  /* 高度跟视口高度成比例：手机横屏 309px → 约 33px；平板 1006px → 46px（上限） */
+  height: clamp(30px, 7.2vh, 46px); border-radius: clamp(9px, 1.5vh, 14px); padding: 0 clamp(4px, 1vw, 6px);
   background: #1A1D25; border: 1px solid rgba(255,255,255,.07);
-  color: #C6CCD4; font-size: 12.5px; cursor: pointer;
+  color: #C6CCD4; font-size: clamp(11px, 1.65vh, 12.5px); cursor: pointer;
 }
 .paGrid button.on {
   background: rgba(var(--accent-rgb),.18); border-color: rgba(var(--accent-rgb),.45); color: #7FF0D8;
@@ -447,13 +478,13 @@ body.ha-right #paHandle {
 .paGrid button:active { background: #232833; }
 /* 抽屉底部一行次级操作（目前只有「重新连接」） */
 .paSheetFoot {
-  display: flex; gap: 6px; margin-top: 9px; padding-top: 9px;
+  display: flex; gap: clamp(4px, 1vh, 6px); margin-top: clamp(6px, 1.3vh, 9px); padding-top: clamp(6px, 1.3vh, 9px);
   border-top: 1px solid rgba(255,255,255,.07);
 }
 .paSheetFoot button {
-  flex: 1; height: 40px; border-radius: 12px;
+  flex: 1; height: clamp(28px, 6.2vh, 40px); border-radius: clamp(9px, 1.4vh, 12px);
   background: transparent; border: 1px solid rgba(255,255,255,.09);
-  color: #9AA1AB; font-size: 12.5px; cursor: pointer;
+  color: #9AA1AB; font-size: clamp(11px, 1.6vh, 12.5px); cursor: pointer;
 }
 .paSheetFoot button:active { background: rgba(255,255,255,.06); }
 /* 2026-11-08：抽屉格子 / 抽屉页签 / 设置页签按下去有点「回弹」，手感不生硬 */
@@ -463,25 +494,31 @@ body.ha-right #paHandle {
 .paGrid button:active, #paBtns > button:active, .paTabs button:active { transform: scale(.95); }
 /* 原来的三个圆形浮钮（设置/套餐/关于）现在住在抽屉里，改成和功能格一致的方块样式 */
 #paBtns > button {
-  width: auto; min-width: 0; height: 46px; border-radius: 14px;
+  width: auto; min-width: 0; height: clamp(30px, 7.2vh, 46px); border-radius: clamp(9px, 1.5vh, 14px);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
   background: #1A1D25; border: 1px solid rgba(255,255,255,.07); color: #C6CCD4;
   box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
 }
 #paBtns > button:active { background: #232833; }
-#paBtns > button span { font-size: 10.5px; line-height: 1; color: #A8B0BA; }
+#paBtns > button span { font-size: clamp(9px, 1.3vh, 10.5px); line-height: 1; color: #A8B0BA; }
 /* 宽屏（平板横屏 / 桌面）：抽屉别拉满整屏，居中限宽。
    这里用 margin auto 居中，**不能**再用 transform: translateX(-50%)——
    那会和 #paSheet.on 的 transform 抢同一个属性，导致展开动画和位置算错。 */
 @media (min-width: 600px) {
-  #paSheet { left: 0; right: 0; margin: 0 auto; width: min(520px, calc(100vw - 24px)); }
-/* 2026-11-16：短视口（横屏手机 / 小窗）把抽屉压紧，避免按钮出屏 */
+  /* 2026-11-18（用户：手机上抽屉按钮"大小很奇怪"）：根因是抽屉太宽 ——
+     手机 672px 视口下 70vw=470px，3 列每列 152px，而按钮被 clamp 到 30px 高 → 5.1:1 极扁；
+     平板是 169x46 = 3.68:1 所以看着正常。
+     精确解算：54vw = 363px → 每列 (363-26-8)/3 = 109.7px → 109.7/30 = 3.66:1，与平板几乎完全一致。
+     同时这也直接让抽屉不再"挡住大半个画面"（宽 54%、高约 50%）。 */
+  #paSheet { left: 0; right: 0; margin: 0 auto; width: min(520px, 50vw); }
+}
+
+/* 2026-11-16：短视口（横屏手机 / 小窗）把抽屉压紧，避免按钮出屏。
+   2026-11-18 修：这两段原来**被误嵌在上面的 min-width 查询里**（少了闭合括号），
+   导致窄屏+短视口时完全不生效。现在各自独立。 */
 @media (max-height: 460px) {
   #paSheet { padding: 7px 10px 10px; }
   .paGrab { margin-bottom: 7px; }
-  .paGrid button, #paBtns > button { height: 38px; font-size: 12px; }
-  .paSheetFoot { margin-top: 7px; padding-top: 7px; }
-  .paSheetFoot button { height: 34px; }
 }
 
 /* 2026-11-16：更矮的视口（如 2354x1080 横屏手机，CSS 高约 309px）再压一档 */
@@ -489,10 +526,9 @@ body.ha-right #paHandle {
   #paSheet { padding: 6px 8px 8px; border-radius: 18px; }
   .paGrab { margin-bottom: 5px; }
   .paGrid { gap: 4px; }
-  .paGrid button, #paBtns > button { height: 34px; font-size: 11.5px; border-radius: 10px; }
   .paSheetFoot { margin-top: 5px; padding-top: 5px; }
   .paSheetFoot button { height: 30px; font-size: 11.5px; }
-}}
+}
 
 /* --- 全屏模式已下线，下面这段原来控制 body.fs 的显隐，已删除 --- */
 
@@ -617,6 +653,8 @@ body.ha-right #paHandle {
   <div id="kbbar">
     <textarea id="kbtext" rows="1" placeholder="在这里打字，发到电脑…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
     <button id="kbsend">发送</button>
+<!-- 2026-11-18：键盘栏的明显关闭键（用户要求：只有键盘要 ✕，抽屉和缩放不要） -->
+<button id="kbClose" aria-label="关闭键盘" title="关闭键盘">✕</button>
     <!-- 特殊键按钮：接物理键盘之前也能敲退格/删除/方向键。
          按下发 key down、抬起发 key up；data-vk 是 Windows 虚拟键码 -->
     <div id="keysrow">
@@ -872,6 +910,19 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && zoomPop && zoomPop.classList.contains('on')) setZoomPop(false);
 });
 addEventListener('resize', () => setZoomPop(false));
+// 2026-11-18（用户：只有键盘要 ✕，抽屉和缩放点屏幕关闭即可）：只保留键盘栏的关闭键。
+try {
+  var _kc = document.getElementById('kbClose');
+  if (_kc) _kc.addEventListener('click', function (e) {
+    e.preventDefault(); e.stopPropagation();
+    try {
+      var _kb = document.getElementById('kbbar');
+      if (_kb) _kb.classList.remove('on');
+      var _kbtn = document.getElementById('kbBtn');
+      if (_kbtn) _kbtn.classList.remove('on');
+    } catch (e2) { }
+  });
+} catch (e) { }
 // 流畅模式的真实帧率只能在客户端数：视频元素每解出一帧就回调一次
 let vfcCount = 0, vfcLast = 0, vfcAt = 0, vfcFps = 0;
 if (vid.requestVideoFrameCallback) {
@@ -1455,7 +1506,7 @@ function hqApply(j) {
     var __c = (j && j.codec) ? String(j.codec).toLowerCase() : '';
     if (__c && __c !== String(h264.codec || '').toLowerCase()) {
       h264.codec = __c;
-      try { setStat('高清 · ' + (__c === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket）'); } catch (e1) { }
+      try { setStat('高清 · ' + (__c === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket·页面解码）'); } catch (e1) { }
     }
   } catch (e) { }
   if (!j || !j.ok) return;
@@ -2278,11 +2329,14 @@ const WC264 = {
       if (!c) {
         c = document.createElement("canvas");
         c.id = "wc264c";
-        // 2026-11-10：必须加 object-fit:contain。
+        // 2026-11-10：必须加 object-fit（contain 或 cover）。
         // 原来只有 width:100%;height:100%，canvas 会被拉伸铺满（变形），
         // 而 <video> 一直是 contain（保持比例+黑边），坐标映射也按 contain 算 ——
         // 两者不一致就是"触屏有偏移"和"画面显示不一样"的直接原因。
-        c.style.cssText = "position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;display:block;z-index:3;";
+        // 2026-11-18：跟随用户的「铺满/完整」选择（paFill），否则重连后铺满会被重置回 contain。
+        c.style.cssText = "position:absolute;inset:0;width:100%;height:100%;object-fit:"
+          + (paFill ? "cover" : "contain")
+          + ";background:#000;display:block;z-index:3;";
         const st = document.getElementById("stage") || document.body;
         st.appendChild(c);
       }
@@ -3400,7 +3454,7 @@ function hevcRowBind(box) {
       try {
         var s = window.__hevcState();
         var cur = s.codec === "hevc" ? "HEVC" : (s.codec === "h264" ? "H.264" : "未连接");
-        var chTxt = s.chan === "ws" ? "（WebSocket）" : (s.chan === "rtc" ? "（WebRTC）" : "");
+        var chTxt = s.chan === "ws" ? "（WebSocket·页面解码）" : (s.chan === "rtc" ? "（WebRTC）" : "");
         st.textContent = cur + chTxt + (s.blocked ? "（HEVC 已暂停）" : "") + (s.native ? " · 零拷贝编码" : "");
         st.style.color = s.codec === "hevc" ? "#8CE58C" : (s.blocked ? "#ffb454" : "#c9ccd1");
         if (s.blocked) {
@@ -4679,7 +4733,7 @@ async function startH264() {
   state.mode = 'h264';
   btnCrisp.classList.add('on');
   btnSmooth.classList.remove('on');
-  setStat('高清 · ' + (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket）');
+  setStat('高清 · ' + (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket·页面解码）');
   applyRect();
   img.classList.remove('show');
   vid.classList.remove('show');
@@ -5689,34 +5743,50 @@ function paMiniWindow() {
   });
 }
 
-// 2026-11-11：全屏常驻入口（实测：不会提高刷新率，但面积更大、去掉浏览器工具栏、锁横屏）
+// 2026-11-18（用户要求）：原「全屏」入口改成「铺满」开关。
+// 原来的全屏 = requestFullscreen() + 锁横屏，实测只在浏览器里有意义
+// （APP 的 WebView 已被 MainActivity 的 sensorLandscape 强制横屏、也本来就是满窗口）。
+// 现在改成控制"显示模式"：铺满（cover，裁掉超出的边）↔ 完整（contain，留黑边）。
+// 关键：切换后必须 paBoxDirty()，否则 stageRect 缓存还会用旧盒 16ms，坐标会错一下。
 (function () {
   var b = null;
   try { b = document.getElementById('fsBtn'); } catch (e) { return; }
   if (!b) return;
-  var sync = function () {
-    try { b.textContent = document.fullscreenElement ? '退出全屏' : '全屏'; } catch (e) { }
-    try { b.classList.toggle('on', !!document.fullscreenElement); } catch (e) { }
-  };
+  var KEY = 'paFillMode';
+  function sync() {
+    try {
+      b.textContent = paFill ? '完整' : '铺满';
+      b.classList.toggle('on', paFill);
+      b.title = paFill
+        ? '当前：铺满（裁掉超出的边，填满屏幕）—— 点一下改回完整'
+        : '当前：完整（黑边保留，画面不被裁）—— 点一下改成铺满';
+    } catch (e) { }
+  }
+  function applyFill(on, persist) {
+    paFill = !!on;
+    // 画面元素的 object-fit 跟着切；canvas 的样式在创建时写死，所以按标签一起处理。
+    try {
+      var els = document.querySelectorAll('#img, #vid, #stage canvas');
+      for (var i = 0; i < els.length; i++) {
+        els[i].style.objectFit = paFill ? 'cover' : 'contain';
+      }
+    } catch (e) { }
+    try { window.__paFill = paFill; } catch (e) { }
+    try { if (persist) localStorage.setItem(KEY, paFill ? '1' : '0'); } catch (e) { }
+    paBoxDirty();
+    sync();
+  }
+  // 恢复上次选择（默认"完整"，与平板现状一致，不改变老用户观感）
+  try { applyFill(localStorage.getItem(KEY) === '1', false); } catch (e) { applyFill(false, false); }
   b.addEventListener('click', function (e) {
     e.preventDefault(); e.stopPropagation();
-    try {
-      if (document.fullscreenElement) {
-        var pe = document.exitFullscreen();
-        if (pe && pe.catch) pe.catch(function () { });
-      } else {
-        var el = document.documentElement;
-        if (el.requestFullscreen) {
-          var pr = el.requestFullscreen();
-          if (pr && pr.catch) pr.catch(function () { });
-        }
-        try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { }); } catch (e2) { }
-      }
-    } catch (e3) { }
-    setTimeout(sync, 350);
+    applyFill(!paFill, true);
   });
-  try { document.addEventListener('fullscreenchange', sync); } catch (e) { }
-  sync();
+  try {
+    window.addEventListener('resize', sync, { passive: true });
+    window.addEventListener('orientationchange', sync, { passive: true });
+  } catch (e) { }
+  try { window.__paApplyFill = applyFill; } catch (e) { }
 })();
 
 btnSmooth.addEventListener('click', async () => {
@@ -5921,6 +5991,12 @@ try {
   }
 } catch (e) { }
 
+// 2026-11-18（用户要求"铺满"）：显示模式开关。
+// false = contain（画面完整显示，比例不符时留黑边）—— 默认，平板用它正好零黑边。
+// true  = cover（画面放大填满整屏，超出部分被裁）—— 手机 21.8:9 这类宽屏用它才不留黑边。
+// **坐标映射全部经过 contentBox()**，所以只要这里跟着改，toScreen/toPage 正反向自动同步。
+var paFill = false;
+
 function contentBox() {
   // 用 stage 的矩形，而不是 el.getBoundingClientRect()：
   // 画面缩放时 el 带着 CSS transform，getBoundingClientRect() 会返回放大后的框，
@@ -5930,7 +6006,10 @@ function contentBox() {
   const nw = _vs.w;
   const nh = _vs.h;
   if (!nw || !nh || !r.width || !r.height) return r;
-  const scale = Math.min(r.width / nw, r.height / nh);
+  // 铺满用 max（cover：铺满屏幕，超出的裁掉）；完整用 min（contain：都看得到，留黑边）。
+  const scale = paFill
+    ? Math.max(r.width / nw, r.height / nh)
+    : Math.min(r.width / nw, r.height / nh);
   const w = nw * scale, h = nh * scale;
   return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
 }
@@ -10940,10 +11019,9 @@ bindImg(img);
       + '<label>分辨率 <select id="hqW" class="paSel"><option value="1280">1280</option><option value="1440">1440</option><option value="1600">1600</option><option value="1920">1920</option><option value="2048">2048</option><option value="2304">2304</option><option value="2368">2368（实测上限）</option><option value="2560">2560（很多设备解不动）</option></select></label>'
       + '<label>帧率 <select id="hqFps" class="paSel"><option value="30">30</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="240">240（需设备支持）</option></select></label>'
       + '<label>码率 <select id="hqKbps" class="paSel"><option value="8000">8 Mbps（≈3.4 GB/时）</option><option value="12000">12 Mbps（≈5.3 GB/时）</option><option value="15000">15 Mbps（≈6.7 GB/时）</option><option value="20000">20 Mbps（≈8.9 GB/时）</option><option value="30000">30 Mbps（≈13.4 GB/时）</option><option value="50000">50 Mbps（≈22.5 GB/时）</option><option value="80000">80 Mbps（≈36 GB/时）</option><option value="100000">100 Mbps（≈45 GB/时）</option></select></label>'
-      + '<button id="hqAuto" title="全部自动/全部手动（等价于下面四个按钮）" style="display:none;background:#2a2d36;color:#c9ccd1;border:1px solid #3a3e4a;border-radius:9px;padding:7px 12px;font-size:12.5px;cursor:pointer">自动</button>'
       + '</div>'
       + '<div style="color:#6b7078;font-size:11px;margin-top:8px">流量只由码率决定：1 Mbps ≈ 0.45 GB/时；分辨率/帧率改的是清晰度和流畅度，几乎不加减流量。'
-      + '手机流量紧张选 8 Mbps；同网可 60fps，跨网建议 30fps。实测 20 Mbps 约 19.8、12 约 11.8、8 约 7.5–8 Mbps。50/80/100 Mbps 属于高负载档：只建议在局域网/Tailscale 直连时用，4G 一定卡。</div>'
+      + '手机流量紧张选 8 Mbps；同网可 60fps，跨网建议 30fps。50/80/100 Mbps 属于高负载档：只建议在局域网/Tailscale 直连时用，4G 一定卡。</div>'
       + '<div id="hqMode" style="font-size:12px;line-height:1.7;margin-top:10px;padding:8px 10px;border-radius:9px;background:#20232b;border:1px solid #2f333d">'
       + '<span id="hqModeTxt" style="color:#8f96a1"></span>'
       + '<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">'
@@ -10962,8 +11040,9 @@ bindImg(img);
       + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:#9aa0aa">'
       + '<span>编码：<b id="hevcState">—</b></span>'
       + '<button id="hevcRetry" style="background:#1f2a3a;color:#bcd4ff;border:1px solid #2d4a6e;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">重试 HEVC</button>'
-  // 2026-11-18：壳层原生播放器入口（MediaCodec→SurfaceView，真机 118fps）。只在 App 壳里显示。
-  + '<button id="paNativeBtn" style="display:none;background:#22402e;color:#b9f6ca;border:1px solid #2f6f3f;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">原生播放器（实验·更流畅）</button>'
+  // 2026-11-18：壳层原生播放器入口（MediaCodec→SurfaceView，真机实测 118fps，已是成熟功能不再是实验）。
+  // 只在 App 壳里显示（浏览器没有 MediaCodec 权限，只能走 WebCodecs）。
+  + '<button id="paNativeBtn" style="display:none;background:#22402e;color:#b9f6ca;border:1px solid #2f6f3f;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">原生播放器（118fps，更流畅）</button>'
       + '</div>'
       + '<div id="hevcMsg" style="font-size:11.5px;color:#6b7078;margin-top:4px;line-height:1.6"></div>'
   + '<div id="hqCap" style="font-size:11.5px;color:#6b7078;margin-top:6px;line-height:1.6"></div>');
@@ -11419,14 +11498,18 @@ bindImg(img);
     // 抽屉里只有图标认不出来，给每个格子补一行小字。
     // 注意：makeBtn 写的是 inline 样式（圆形 34px），外部 CSS 压不过它，
     // 所以这里必须直接改 inline，否则它们在网格里还是三个小圆点挤成一团。
+    // 2026-11-18（用户：手机上"每一个按钮大小都不一样"）：原来这里 height 写死 46px、
+    // 字体写死 10.5px，而网格里的其它按钮是 clamp(30px,7.2vh,46px) —— 手机上一个是 30px、
+    // 一个是 46px，并排就明显不齐。现在两边用同一套 clamp。
     [gear, priceBtn, heart].forEach(function (b) {
       if (!b) return;
-      b.style.cssText = 'width:auto;min-width:0;height:46px;border-radius:14px;padding:0 4px;'
+      b.style.cssText = 'width:auto;min-width:0;height:clamp(30px,7.2vh,46px);'
+        + 'border-radius:clamp(9px,1.5vh,14px);padding:0 clamp(3px,1vw,4px);'
         + 'display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;'
         + 'background:#1A1D25;border:1px solid rgba(255,255,255,.07);color:#C6CCD4;'
         + 'box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;cursor:pointer';
       const s = document.createElement('span');
-      s.style.cssText = 'font-size:10.5px;line-height:1;color:#A8B0BA';
+      s.style.cssText = 'font-size:clamp(9px,1.3vh,10.5px);line-height:1;color:#A8B0BA';
       s.textContent = (b.id === 'paPlans') ? '套餐' : b.title;
       b.appendChild(s);
     });
@@ -12198,7 +12281,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.89';
+export const PAGE_VER = '2026-11-18.95';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

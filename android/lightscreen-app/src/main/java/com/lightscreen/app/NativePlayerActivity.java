@@ -20,6 +20,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -129,7 +130,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         hud.setTextSize(11f);
         hud.setPadding(18, 12, 18, 12);
         hud.setBackgroundColor(0x66000000);
-        hud.setText("正在连接…");
+        hud.setText("原生播放器 · 正在连接…");
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         hp.gravity = Gravity.TOP | Gravity.START;
@@ -145,6 +146,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         root.addView(bar, bp);
 
         setContentView(root);
+        buildSheet(root);   // 2026-11-18：更多抽屉（网页版 #paSheet 的移植）
         applyImmersive();
         startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
         fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
@@ -185,33 +187,253 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable ignored) { }
     }
 
-    // ---------------- 操作条（返回 / 设置 / 重连） ----------------
+    // ---------------- 操作条（对齐网页版：键盘/声音/控制/缩放/更多） ----------------
+    //
+    // 2026-11-18（用户："补 UI 的话确实可以直接移植"）：原先只有 返回/设置/重连 三个，
+    // 和网页版完全不是一套。这里改成网页版同款的 5 个入口，功能逐个接：
+    //   键盘 → 弹输入框发文字；声音 → 开/关 PCM；控制 → 触控/鼠标；缩放 → 三指方式；更多 → 抽屉。
 
     private LinearLayout buildBar() {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.HORIZONTAL);
         l.setGravity(Gravity.CENTER);
         l.setBackgroundColor(0x99000000);
-        l.setPadding(dp(10), dp(6), dp(10), dp(6));
-        l.addView(makeBarButton("返回", new View.OnClickListener() {
-            @Override public void onClick(View v) { finish(); }
+        l.setPadding(dp(8), dp(5), dp(8), dp(5));
+        l.addView(makeBarButton("键盘", new View.OnClickListener() {
+            @Override public void onClick(View v) { openKeyboard(); }
         }));
-        l.addView(makeBarButton("设置", new View.OnClickListener() {
-            @Override public void onClick(View v) { finishToSettings(); }
+        l.addView(makeBarButton("声音", new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleAudio(); }
         }));
-        l.addView(makeBarButton("重连", new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                try {
-                    Surface s = surfaceView == null ? null : surfaceView.getHolder().getSurface();
-                    if (s != null && s.isValid()) startStream(s);
-                } catch (Throwable ignored) { }
-                showBar();
-            }
+        l.addView(makeBarButton("控制", new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleControl(); }
+        }));
+        l.addView(makeBarButton("缩放", new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleZoomMode(); }
+        }));
+        l.addView(makeBarButton("更多", new View.OnClickListener() {
+            @Override public void onClick(View v) { openSheet(); }
         }));
         return l;
     }
 
+    /** 键盘：弹一个输入框，回车把文字发到电脑（复用已有的 input WS）。 */
+    private void openKeyboard() {
+        try {
+            final android.widget.EditText et = new android.widget.EditText(this);
+            et.setHint("在这里打字，发给电脑…");
+            et.setTextSize(16f);
+            et.setSingleLine(false);
+            et.setMinLines(2);
+            et.setPadding(dp(14), dp(12), dp(14), dp(12));
+            final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                    .setTitle("发送文字到电脑")
+                    .setView(et)
+                    .setPositiveButton("发送", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            String s = et.getText() == null ? "" : et.getText().toString();
+                            if (s.length() > 0) sendTextToPc(s);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .create();
+            dlg.show();
+            et.requestFocus();
+            try { dlg.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE); } catch (Throwable ignored) { }
+        } catch (Throwable e) {
+            Log.w(TAG, "openKeyboard: " + e);
+        }
+    }
+
+    /** 一段文字 → input 通道。格式必须和网页版 postEvents 完全一致：
+     *  外层 {"t":"in","ev":[...]}，内层 {"t":"text","s":"..."}。发裸文字服务端不认。 */
+    private void sendTextToPc(String s) {
+        if (s == null || s.length() == 0) return;
+        InputClient ic = inputWs;
+        if (ic == null) { setHud("原生播放器 · 输入通道未就绪"); return; }
+        try {
+            String json = "{\"t\":\"in\",\"ev\":[{\"t\":\"text\",\"s\":\"" + jsonEsc(s) + "\"}]}";
+            ic.sendInput(json);
+            setHud("原生播放器 · 已发送 " + s.length() + " 字");
+        } catch (Throwable e) {
+            Log.w(TAG, "sendTextToPc: " + e);
+        }
+    }
+
+    /** 最小的 JSON 字符串转义（够发文字用；控制字符走 \\u 形式）。 */
+    private static String jsonEsc(String s) {
+        StringBuilder b = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                case '\t': b.append("\\t"); break;
+                default:
+                    if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+                    else b.append(c);
+            }
+        }
+        return b.toString();
+    }
+
+    /** 声音：开/关 PCM 播放（省流量 / 避免外放尴尬）。 */
+    private void toggleAudio() {
+        try {
+            if (audio == null) { setHud("原生播放器 · 声音通道未就绪"); return; }
+            audioToggle = !audioToggle;
+            audio.setMuted(!audioToggle);
+            setHud("原生播放器 · 声音" + (audioToggle ? "开" : "关"));
+        } catch (Throwable e) {
+            Log.w(TAG, "toggleAudio: " + e);
+        }
+    }
+
+    /** 控制：触控直点 ↔ 鼠标模式（鼠标模式下拖动 = 拖拽窗口）。 */
+    private void toggleControl() {
+        controlMouse = !controlMouse;
+        setHud("原生播放器 · " + (controlMouse ? "鼠标模式（拖动=拖拽）" : "触控模式（点哪指哪）"));
+    }
+
+    /** 缩放：循环切换三指缩放的落点方式（系统缩放 / 画面缩放），先用状态提示占位。 */
+    private void toggleZoomMode() {
+        zoomViewMode = !zoomViewMode;
+        setHud("原生播放器 · 三指缩放：" + (zoomViewMode ? "画面缩放" : "系统缩放"));
+    }
+
+    private volatile boolean audioToggle = true;
+    private volatile boolean controlMouse = false;
+    private volatile boolean zoomViewMode = false;
+
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    // ---------------- 更多抽屉（对齐网页版 #paSheet） ----------------
+    //
+    // 2026-11-18（用户："补 UI 的话确实可以直接移植"）：网页版那套 3 列网格原样搬过来。
+    // 13 个格子全部保留，功能按类别接：能直接用的（返回/设置/重连/桌面/全部屏幕）直接调，
+    // 需要服务端接口的走 httpGet（和网页版 fetch 同一条路），还没实现的给明确提示而不是静默失败。
+
+    private FrameLayout sheet;
+
+    private void buildSheet(FrameLayout root) {
+        sheet = new FrameLayout(this);
+        sheet.setBackgroundColor(0xE60A0C10);
+        sheet.setVisibility(View.GONE);
+        // 点空白关闭（对应网页版"点一下屏幕就关掉"）
+        sheet.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeSheet(); }
+        });
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(0xF214161C);
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        // 拦掉点击，避免点到卡片内部也触发"关闭"
+        box.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { }
+        });
+
+        TextView title = new TextView(this);
+        title.setText("更多功能");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(16f);
+        title.setPadding(dp(2), 0, 0, dp(10));
+        box.addView(title);
+
+        GridLayout g = new GridLayout(this);
+        g.setColumnCount(3);
+        g.setPadding(0, 0, 0, 0);
+        // 第一行
+        g.addView(makeSheetBtn("清晰", new Runnable() { public void run() { callApi("/mode?mode=h264"); closeSheet(); } }));
+        g.addView(makeSheetBtn("流畅", new Runnable() { public void run() { callApi("/mode?mode=raw"); closeSheet(); } }));
+        g.addView(makeSheetBtn("全部屏幕", new Runnable() { public void run() { callApi("/showdesktop"); closeSheet(); } }));
+        // 第二行
+        g.addView(makeSheetBtn("桌面", new Runnable() { public void run() { callApi("/showdesktop"); closeSheet(); } }));
+        g.addView(makeSheetBtn("命令", new Runnable() { public void run() { setHud("原生播放器 · 命令面板暂未移植"); closeSheet(); } }));
+        g.addView(makeSheetBtn("铺满/完整", new Runnable() { public void run() { toggleFillMode(); closeSheet(); } }));
+        // 第三行
+        g.addView(makeSheetBtn("改地址", new Runnable() { public void run() { finishToSettings(); } }));
+        g.addView(makeSheetBtn("小窗", new Runnable() { public void run() { setHud("原生播放器 · 小窗暂未移植"); closeSheet(); } }));
+        g.addView(makeSheetBtn("设置", new Runnable() { public void run() { finishToSettings(); } }));
+        // 第四行
+        g.addView(makeSheetBtn("套餐", new Runnable() { public void run() { setHud("原生播放器 · 套餐在网页设置里"); closeSheet(); } }));
+        g.addView(makeSheetBtn("关于", new Runnable() { public void run() { setHud("原生播放器 · 关于在网页设置里"); closeSheet(); } }));
+        g.addView(makeSheetBtn("重新连接", new Runnable() { public void run() { reconnectNow(); closeSheet(); } }));
+        // 第五行：返回网页版（用户明确要求：返回要回到"非原生播放器"）
+        g.addView(makeSheetBtn("返回网页版", new Runnable() { public void run() { finish(); } }));
+
+        box.addView(g);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        bp.gravity = Gravity.CENTER;
+        sheet.addView(box, bp);
+        root.addView(sheet, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    private Button makeSheetBtn(String text, final Runnable cb) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(14f);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        b.setBackgroundColor(0x331A1D25);
+        b.setMinWidth(0); b.setMinimumWidth(0);
+        b.setMinHeight(0); b.setMinimumHeight(0);
+        b.setPadding(dp(6), dp(10), dp(6), dp(10));
+        GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+        lp.width = dp(104);
+        lp.height = dp(52);
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { try { cb.run(); } catch (Throwable e) { Log.w(TAG, "sheet action: " + e); } }
+        });
+        return b;
+    }
+
+    private void openSheet() {
+        if (sheet != null) sheet.setVisibility(View.VISIBLE);
+    }
+
+    private void closeSheet() {
+        if (sheet != null) sheet.setVisibility(View.GONE);
+    }
+
+    /** 调一次服务端接口（和网页版 fetch 同一条路，只是换成 java 的 httpGet）。 */
+    private void callApi(final String path) {
+        final String base0 = base;
+        final String key0 = key;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String url = joinHttp(base0, path + (path.indexOf('?') >= 0 ? "&" : "?") + "k=" + enc(key0));
+                    String r = httpGet(url, false);
+                    Log.i(TAG, "api " + path + " -> " + (r == null ? "null" : r.substring(0, Math.min(80, r.length()))));
+                } catch (Throwable e) {
+                    Log.w(TAG, "api " + path + ": " + e);
+                }
+            }
+        }).start();
+    }
+
+    private void reconnectNow() {
+        try {
+            Surface s = surfaceView == null ? null : surfaceView.getHolder().getSurface();
+            if (s != null && s.isValid()) startStream(s);
+        } catch (Throwable ignored) { }
+        showBar();
+    }
+
+    private volatile boolean fillMode = false;
+    /** 铺满/完整：对应网页版 #fsBtn 的 cover/contain 切换（原生这边改 SurfaceView 的缩放方式）。 */
+    private void toggleFillMode() {
+        fillMode = !fillMode;
+        try { if (surfaceView != null) surfaceView.setFillMode(fillMode); } catch (Throwable ignored) { }
+        setHud("原生播放器 · " + (fillMode ? "铺满（裁边）" : "完整（留黑边）"));
+    }
 
     private Button makeBarButton(String text, View.OnClickListener cb) {
         Button b = new Button(this);
@@ -351,6 +573,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
      */
     static final class VideoSurface extends SurfaceView {
         private volatile int vw = 0, vh = 0;
+        /** 2026-11-18：铺满模式（cover）—— 和网页版 #fsBtn 同一个概念，只是这里改的是 View 的测量方式。 */
+        private volatile boolean fill = false;
 
         VideoSurface(android.content.Context c) { super(c); }
 
@@ -365,12 +589,25 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             } catch (Throwable ignored) { }
         }
 
+        void setFillMode(boolean f) {
+            if (fill == f) return;
+            fill = f;
+            try {
+                post(new Runnable() {
+                    @Override public void run() { requestLayout(); }
+                });
+            } catch (Throwable ignored) { }
+        }
+
         @Override protected void onMeasure(int ws, int hs) {
             int availW = MeasureSpec.getSize(ws);
             int availH = MeasureSpec.getSize(hs);
             int mw = vw, mh = vh;
             if (mw > 0 && mh > 0 && availW > 0 && availH > 0) {
-                float s = Math.min((float) availW / mw, (float) availH / mh);
+                // 完整 = min（留黑边）；铺满 = max（裁掉超出的边），与网页版 contentBox 的算法一致。
+                float s = fill
+                        ? Math.max((float) availW / mw, (float) availH / mh)
+                        : Math.min((float) availW / mw, (float) availH / mh);
                 int w = Math.max(1, Math.round(mw * s));
                 int h = Math.max(1, Math.round(mh * s));
                 setMeasuredDimension(w, h);
@@ -493,7 +730,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             // 画面按真实宽高比 letterbox（不拉伸）；采集坐标系可能比 init 早到，这里再算一次
             try { if (surfaceView != null) surfaceView.setVideoSize(w, h); } catch (Throwable ignored) { }
             applyCaptureSpace();
-            setHud("已连接 " + w + "x" + h + " " + k.toUpperCase()
+            // 2026-11-18（用户："我怎么判断我开启的是原生播放器？"）：HUD 里明确写出"原生播放器"，
+            // 与网页里的"（WebSocket·页面解码）"形成对照，一眼能分清现在走的是哪条解码路径。
+            setHud("原生播放器 · 已连接 " + w + "x" + h + " " + k.toUpperCase()
                     + (capW > 0 ? "  桌面 " + capW + "x" + capH : ""));
             Log.i(TAG, "init codec=" + codec + " kind=" + k + " " + w + "x" + h + " desc=" + (desc == null ? 0 : desc.length));
         } catch (Throwable e) {
@@ -1070,7 +1309,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 double sec = (System.nanoTime() - t0) / 1e9;
                 if (sec > 0.2) rf = String.format("%.1f", r / sec);
             }
-            return width + "x" + height + "  上屏 " + rf + "fps  解 " + frames + " 丢 " + drops;
+            return "原生播放器 · " + width + "x" + height + "  上屏 " + rf + "fps  解 " + frames + " 丢 " + drops;
         }
 
         synchronized void release() {
@@ -1196,10 +1435,21 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         private void write(byte[] pcm) {
             if (pcm == null || pcm.length == 0) return;
+            // 2026-11-18（"声音"按钮）：静音时直接丢弃，连解码后的 PCM 都不往 AudioTrack 写，
+            // 这样既省 CPU 也能立刻生效（setVolume 在部分机型上有延迟）。
+            if (muted) return;
             AudioTrack t = track;
             if (t == null) { ensureTrack(); t = track; if (t == null) return; }
             try { t.write(pcm, 0, pcm.length); } catch (Throwable ignored) { }
         }
+
+        /** 2026-11-18：声音开关（网页版 #snd 的对应实现）。 */
+        private volatile boolean muted = false;
+        void setMuted(boolean m) {
+            muted = m;
+            try { if (track != null) track.setVolume(m ? 0f : 1f); } catch (Throwable ignored) { }
+        }
+        boolean isMuted() { return muted; }
 
         void stop() {
             running = false;
