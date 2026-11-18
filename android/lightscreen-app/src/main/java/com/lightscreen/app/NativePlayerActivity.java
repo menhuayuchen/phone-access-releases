@@ -18,21 +18,31 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.net.URL;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * 壳层原生播放器（灰度版 v1）：MediaCodec 硬解 → SurfaceView 零拷贝上屏。
@@ -66,7 +76,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private String client = "";
     private String wantCodec = "hevc";
 
-    private SurfaceView surfaceView;
+    private VideoSurface surfaceView;
+    private LinearLayout bar;
     private TextView hud;
     private volatile Decoder decoder;
     private WsClient videoWs;
@@ -74,7 +85,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile AudioPlayer audio;
 
     private volatile int streamW = 0, streamH = 0;
+    // 2026-11-18（触屏不准 · 实测 0.75 倍）：输入注入用的是**远程桌面（采集分辨率）**坐标系，
+    // 不是推流分辨率。实测这台电脑 采集=2560x1600、流=1920x1200，按流宽算就只到 75%。
+    // serverCapW = 启动时从 /h264-quality 拿到的 maxCapture；capH 按流的宽高比反算。
+    private volatile int serverCapW = 0;
+    private volatile int capW = 0, capH = 0;
     private volatile long lastStatsAt = 0;
+    private volatile boolean swallowGesture = false;   // 本次手势只用来"叫出操作条"，不下发
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override
@@ -96,10 +113,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         if (client.length() == 0) client = "native-" + Long.toHexString(System.currentTimeMillis() & 0xffffff);
 
         FrameLayout root = new FrameLayout(this);
-        surfaceView = new SurfaceView(this);
+        root.setBackgroundColor(Color.BLACK);
+        surfaceView = new VideoSurface(this);
         surfaceView.getHolder().addCallback(this);
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // 2026-11-18（2% 拉伸）：原先是 MATCH_PARENT，于是 1920x1200 的视频被拉到 2560x1570
+        // （1.63 vs 1.60）。现在这个 SurfaceView 自己 onMeasure 成"视频宽高比 + 居中"，
+        // 多出来的地方是黑边，同时触摸坐标也就不用再考虑黑边偏移了。
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        sp.gravity = Gravity.CENTER;
+        root.addView(surfaceView, sp);
 
         hud = new TextView(this);
         hud.setTextColor(Color.parseColor("#B9F6CA"));
@@ -112,16 +135,249 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         hp.gravity = Gravity.TOP | Gravity.START;
         root.addView(hud, hp);
 
+        // 2026-11-18（"我的 UI 不见了"）：进原生播放器后没有任何控件，用户出不去也不知道在哪改画质。
+        // 加一条半透明操作条（3 秒不动自动隐藏，点屏幕再出来）。
+        bar = buildBar();
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        bp.bottomMargin = Math.round(18 * getResources().getDisplayMetrics().density);
+        root.addView(bar, bp);
+
         setContentView(root);
+        applyImmersive();
         startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
+        fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
 
         // 触摸 → 服务端输入通道
         surfaceView.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN) {
+                    // 操作条是隐藏状态：这一下只负责"把它叫出来"，整条手势都不发给电脑
+                    // （否则每次叫操作条都会顺带误点一下电脑，还可能送出一个没有 down 的 up）
+                    swallowGesture = (bar != null && bar.getVisibility() != View.VISIBLE);
+                    showBar();
+                    if (!swallowGesture) handleTouch(e);
+                    return true;
+                }
+                if (swallowGesture) {
+                    if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) swallowGesture = false;
+                    return true;
+                }
                 handleTouch(e);
                 return true;
             }
         });
+        showBar();
+    }
+
+    /** 全屏沉浸：状态栏/导航栏都收起来（视频播放器的常规做法，避免上边被顶掉一截）。 */
+    private void applyImmersive() {
+        try {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        } catch (Throwable ignored) { }
+    }
+
+    // ---------------- 操作条（返回 / 设置 / 重连） ----------------
+
+    private LinearLayout buildBar() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER);
+        l.setBackgroundColor(0x99000000);
+        l.setPadding(dp(10), dp(6), dp(10), dp(6));
+        l.addView(makeBarButton("返回", new View.OnClickListener() {
+            @Override public void onClick(View v) { finish(); }
+        }));
+        l.addView(makeBarButton("设置", new View.OnClickListener() {
+            @Override public void onClick(View v) { finishToSettings(); }
+        }));
+        l.addView(makeBarButton("重连", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    Surface s = surfaceView == null ? null : surfaceView.getHolder().getSurface();
+                    if (s != null && s.isValid()) startStream(s);
+                } catch (Throwable ignored) { }
+                showBar();
+            }
+        }));
+        return l;
+    }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private Button makeBarButton(String text, View.OnClickListener cb) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(15f);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        b.setBackgroundColor(0x33FFFFFF);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(22), dp(8), dp(22), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(6), 0, dp(6), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(cb);
+        return b;
+    }
+
+    private final Runnable hideBar = new Runnable() {
+        @Override public void run() {
+            if (bar != null) bar.setVisibility(View.GONE);
+            if (hud != null) hud.setVisibility(View.GONE);
+        }
+    };
+
+    private void showBar() {
+        if (bar != null) bar.setVisibility(View.VISIBLE);
+        if (hud != null) hud.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideBar);
+        ui.postDelayed(hideBar, 3000);
+    }
+
+    /** "设置"：带着结果回 WebView，由 MainActivity 点一下页面右上角的齿轮（画质/设置都在那儿）。 */
+    private void finishToSettings() {
+        try { setResult(RESULT_OK, new android.content.Intent().putExtra("action", "settings")); } catch (Throwable ignored) { }
+        finish();
+    }
+
+    // ---------------- 采集分辨率（触屏坐标的正确参照系） ----------------
+
+    /**
+     * 2026-11-18（触屏不准，比例 0.75）：服务端 input.exe 的 move 是**绝对桌面坐标**，
+     * 而页面那边（toScreen）用的参照系是"采集矩形"（显示器/窗口的物理矩形）。
+     * 我们只拿到流尺寸时算出来的坐标只有正确值的 75%（1920/2560）。
+     * 这里问服务端要一次 maxCapture（物理采集宽），采集高按流的宽高比反算。
+     */
+    private void fetchCaptureSpace() {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                String url = joinHttp(base, "/h264-quality?k=" + enc(key) + "&client=" + enc(client));
+                String body = null;
+                String err = "";
+                try {
+                    body = httpGet(url, false);
+                } catch (Throwable e1) {
+                    err = String.valueOf(e1.getMessage());
+                    // 局域网自签证书：第一次握手必失败。只对私有地址放宽一次，
+                    // 而且这条请求只是"读采集宽"，不带任何可写指令（画质变更走 POST，不在这里）。
+                    try {
+                        if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) {
+                            body = httpGet(url, true);
+                            err = "";
+                        }
+                    } catch (Throwable e2) {
+                        err = err + " / " + String.valueOf(e2.getMessage());
+                    }
+                }
+                int w = 0;
+                if (body != null) w = jInt(body, "maxCapture");
+                if (w > 0) {
+                    serverCapW = w;
+                    applyCaptureSpace();
+                } else {
+                    Log.w(TAG, "采集分辨率未知（" + err + "）→ 坐标按流尺寸算，触屏会偏小");
+                }
+            }
+        }, "cap-space");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** serverCapW + 流尺寸 → 采集坐标系（capW × capH）。init 还没到就先不算，等 init 再算一次。 */
+    private void applyCaptureSpace() {
+        int cw = serverCapW;
+        int sw = streamW, sh = streamH;
+        if (cw <= 0) return;
+        int ch = (sw > 0 && sh > 0) ? Math.round(cw * (float) sh / sw) : 0;
+        capW = cw;
+        capH = ch;
+        if (ch > 0) {
+            Log.i(TAG, "采集坐标系 " + cw + "x" + ch + "（流 " + sw + "x" + sh + "）");
+        }
+    }
+
+    private static String httpGet(String url, boolean insecureTls) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(4000);
+        c.setRequestProperty("accept", "application/json");
+        if (insecureTls && c instanceof javax.net.ssl.HttpsURLConnection) {
+            javax.net.ssl.HttpsURLConnection h = (javax.net.ssl.HttpsURLConnection) c;
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[] { new AllowAllTrust() }, new SecureRandom());
+            h.setSSLSocketFactory(ctx.getSocketFactory());
+            h.setHostnameVerifier(new AllowAllHost());
+        }
+        int code = c.getResponseCode();
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        if (in != null) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+            try { in.close(); } catch (Throwable ignored) { }
+        }
+        try { c.disconnect(); } catch (Throwable ignored) { }
+        if (code != 200) throw new IllegalStateException("http " + code);
+        return new String(b.toByteArray(), "UTF-8");
+    }
+
+    static final class AllowAllTrust implements X509TrustManager {
+        @Override public void checkClientTrusted(X509Certificate[] c, String a) { }
+        @Override public void checkServerTrusted(X509Certificate[] c, String a) { }
+        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+    }
+
+    static final class AllowAllHost implements HostnameVerifier {
+        @Override public boolean verify(String h, SSLSession s) { return true; }
+    }
+
+    /**
+     * 按视频宽高比自适应的 SurfaceView（居中 letterbox）。
+     * 父容器给多大不一定用多大 —— 多出来的部分留黑边，别把 1920x1200 拉成 1.63。
+     */
+    static final class VideoSurface extends SurfaceView {
+        private volatile int vw = 0, vh = 0;
+
+        VideoSurface(android.content.Context c) { super(c); }
+
+        void setVideoSize(int w, int h) {
+            if (w <= 0 || h <= 0) return;
+            if (w == vw && h == vh) return;
+            vw = w; vh = h;
+            try {
+                post(new Runnable() {
+                    @Override public void run() { requestLayout(); }
+                });
+            } catch (Throwable ignored) { }
+        }
+
+        @Override protected void onMeasure(int ws, int hs) {
+            int availW = MeasureSpec.getSize(ws);
+            int availH = MeasureSpec.getSize(hs);
+            int mw = vw, mh = vh;
+            if (mw > 0 && mh > 0 && availW > 0 && availH > 0) {
+                float s = Math.min((float) availW / mw, (float) availH / mh);
+                int w = Math.max(1, Math.round(mw * s));
+                int h = Math.max(1, Math.round(mh * s));
+                setMeasuredDimension(w, h);
+                return;
+            }
+            super.onMeasure(ws, hs);
+        }
     }
 
     // ---------------- 常驻辅助通道（输入/音频） ----------------
@@ -234,7 +490,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             streamH = h;
             Decoder d = decoder;
             if (d != null) d.onInit(k, desc, w, h);
-            setHud("已连接 " + w + "x" + h + " " + k.toUpperCase());
+            // 画面按真实宽高比 letterbox（不拉伸）；采集坐标系可能比 init 早到，这里再算一次
+            try { if (surfaceView != null) surfaceView.setVideoSize(w, h); } catch (Throwable ignored) { }
+            applyCaptureSpace();
+            setHud("已连接 " + w + "x" + h + " " + k.toUpperCase()
+                    + (capW > 0 ? "  桌面 " + capW + "x" + capH : ""));
             Log.i(TAG, "init codec=" + codec + " kind=" + k + " " + w + "x" + h + " desc=" + (desc == null ? 0 : desc.length));
         } catch (Throwable e) {
             Log.w(TAG, "handleInit: " + e);
@@ -270,27 +530,38 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private void handleTouch(MotionEvent e) {
         int a = e.getActionMasked();
-        try { Log.i(TAG, "touch a=" + a + " x=" + (int) e.getX() + " y=" + (int) e.getY() + " view=" + (surfaceView == null ? 0 : surfaceView.getWidth()) + "x" + (surfaceView == null ? 0 : surfaceView.getHeight())); } catch (Throwable ignored) { }
+        // 2026-11-18：**先 move 再 down**。服务端的 down 是"在当前光标位置按下"，
+        // 原来的顺序（先 down 后 move）等于"在上一个位置按下、拖到新位置再松开"，
+        // 轻则落点不准，重则把单击变成拖拽。页面那边（overlay pointerdown）也是先 move 再 down。
+        int mx = mapX(e.getX()), my = mapY(e.getY());
         if (a == MotionEvent.ACTION_DOWN) {
+            try {
+                Log.i(TAG, "touch view=" + (int) e.getX() + "," + (int) e.getY()
+                        + " 屏=" + (surfaceView == null ? 0 : surfaceView.getWidth()) + "x"
+                        + (surfaceView == null ? 0 : surfaceView.getHeight())
+                        + " → 桌面=" + mx + "," + my + "（采集 " + capW + "x" + capH + "）");
+            } catch (Throwable ignored) { }
+            sendEvJson("{\"t\":\"move\",\"x\":" + mx + ",\"y\":" + my + "}");
             sendEvJson("{\"t\":\"down\",\"b\":0}");
         } else if (a == MotionEvent.ACTION_MOVE) {
-            sendEvJson("{\"t\":\"move\",\"x\":" + mapX(e.getX()) + ",\"y\":" + mapY(e.getY()) + "}");
+            sendEvJson("{\"t\":\"move\",\"x\":" + mx + ",\"y\":" + my + "}");
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-            sendEvJson("{\"t\":\"move\",\"x\":" + mapX(e.getX()) + ",\"y\":" + mapY(e.getY()) + "}");
+            sendEvJson("{\"t\":\"move\",\"x\":" + mx + ",\"y\":" + my + "}");
             sendEvJson("{\"t\":\"up\",\"b\":0}");
         }
     }
 
+    // 视图坐标 → **采集（远程桌面）坐标**。参照系必须是采集分辨率，不是流分辨率（见 fetchCaptureSpace）。
     private int mapX(float x) {
         float vw = surfaceView == null ? 1 : Math.max(1, surfaceView.getWidth());
-        int w = streamW > 0 ? streamW : 1920;
+        int w = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
         int v = (int) (x / vw * w);
         return Math.max(0, Math.min(w - 1, v));
     }
 
     private int mapY(float y) {
         float vh = surfaceView == null ? 1 : Math.max(1, surfaceView.getHeight());
-        int h = streamH > 0 ? streamH : 1200;
+        int h = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
         int v = (int) (y / vh * h);
         return Math.max(0, Math.min(h - 1, v));
     }
@@ -345,6 +616,40 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         String b = str(base);
         if (b.endsWith("/")) b = b.substring(0, b.length() - 1);
         return b + path;
+    }
+
+    /** 同一个 base 拼成 HTTP(S) 地址（ws://host:port → http://host:port，wss → https）。 */
+    static String joinHttp(String wsBase, String path) {
+        String b = str(wsBase);
+        if (b.startsWith("wss://")) b = "https://" + b.substring(6);
+        else if (b.startsWith("ws://")) b = "http://" + b.substring(5);
+        if (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        return b + path;
+    }
+
+    static String hostOf(String wsBase) {
+        try {
+            String h = URI.create(str(wsBase)).getHost();
+            return h == null ? "" : h;
+        } catch (Throwable e) { return ""; }
+    }
+
+    /** 私有地址判定（决定要不要为自签证书放宽一次 TLS —— 只对局域网内网开放）。 */
+    static boolean isPrivateHost(String host) {
+        String s = str(host).toLowerCase();
+        if (s.equals("") ) return false;
+        if (s.equals("localhost") || s.equals("127.0.0.1") || s.endsWith(".local") || s.endsWith(".lan")) return true;
+        String[] p = s.split("\\.");
+        if (p.length == 4) {
+            try {
+                int a = Integer.parseInt(p[0]);
+                int b = Integer.parseInt(p[1]);
+                if (a == 127 || a == 10) return true;
+                if (a == 192 && b == 168) return true;
+                if (a == 172 && b >= 16 && b <= 31) return true;
+            } catch (Throwable ignored) { }
+        }
+        return false;
     }
 
     // ---- 极简 JSON 取值（只处理服务端自己的 init 报文） ----

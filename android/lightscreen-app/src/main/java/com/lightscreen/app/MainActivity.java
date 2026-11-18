@@ -558,7 +558,9 @@ public class MainActivity extends Activity {
             it.putExtra("key", key);
             it.putExtra("client", "native-" + String.valueOf(android.os.Build.MODEL).replaceAll("\\s+", ""));
             it.putExtra("codec", codec);
-            startActivity(it);
+            // 2026-11-18：用 startActivityForResult —— 原生播放器里的「设置」按钮要把用户送回
+            // 页面的设置面板（画质/码率都在那儿），靠结果码区分"只是返回"和"返回并开设置"。
+            startActivityForResult(it, REQ_NATIVE);
         } catch (Throwable e) {
             toastShort("启动原生播放器失败：" + e.getMessage());
         }
@@ -827,6 +829,8 @@ public class MainActivity extends Activity {
     // 2026-11-14：检查安卓壳更新（读官网 version.json，只比 versionCode；有新版给下载按钮）
     private static final int APP_CODE = 210;   // 与 build-apk.ps1 的 -VersionCode 保持同步
     private static final String UPDATE_JSON = "https://menhuayuchen.github.io/phone-access-releases/android/version.json";
+    // 2026-11-18：原生播放器的请求码（它的「设置」按钮要把用户送回页面的设置面板）
+    private static final int REQ_NATIVE = 0x4E41;
     private void checkAppUpdate() {
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1740,6 +1744,37 @@ public class MainActivity extends Activity {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) { handleVolumeKey(1); return true; }
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { handleVolumeKey(-1); return true; }
         return super.onKeyDown(keyCode, event);
+    }
+
+    /**
+     * 原生播放器返回：如果它点的是「设置」，顺手把页面的设置面板打开
+     * （用户在原生播放器里最想改的就是画质；不这样他得先回来再找齿轮）。
+     */
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_NATIVE) return;
+        String action = null;
+        try { action = data == null ? null : data.getStringExtra("action"); } catch (Throwable ignored) { }
+        if (!"settings".equals(action)) return;
+        openPageSettings();
+    }
+
+    private void openPageSettings() {
+        final String js = "(function(){try{var g=document.getElementById('paGear');"
+                + "if(g){g.click();return 'ok';}return 'no-gear';}catch(e){return 'err';}})()";
+        try {
+            if (web == null) { toastShort("已回主界面：右上角齿轮里改画质"); return; }
+            web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String v) {
+                    try {
+                        if (v == null || v.indexOf("ok") < 0) toastShort("已回主界面：右上角齿轮里改画质");
+                    } catch (Throwable ignored) { }
+                }
+            });
+        } catch (Throwable e) {
+            toastShort("已回主界面：右上角齿轮里改画质");
+        }
     }
 
     @Override
