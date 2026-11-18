@@ -77,6 +77,7 @@
 | 编译原生编码器 | `powershell -NoProfile -ExecutionPolicy Bypass -File release-tools\build-nvenc.ps1`（这台**没有 pwsh**） |
 | 部署 `nvenc.exe` | **先杀进程再复制**，否则文件被占用（服务端 600ms 内会重拉，要紧凑重试） |
 | node 运行时 | `%LOCALAPPDATA%\PhoneAccess\runtime\node.exe`（不在 PATH） |
+| **page.mjs 的注释里也不能用反引号** | 它的内联 JS 全在 `String.raw` 模板里，**任何反引号都会截断模板** → 服务启动即崩（2026-11-18 实测：我在注释里写了 ` `provenW` ` 直接把生产搞挂）。改完必须跑 `check-page.mjs` 并**看完整输出**（别只 tail 最后一行） |
 
 ---
 
@@ -279,6 +280,10 @@ cd D:\download\办共\phone-access-product
 
 ---
 
+
+> ⚠ **做 S0 这类注入测试前必须同时备份两份文件**：`device-profiles.json` **和** `product.config.json`。
+> 因为 `devProfNoteFail` 会"把配置宽度也同步降下来"（防下次开机先撞一次），
+> 实测只恢复前者时，配置里仍是注入的 `1600/30` → 页面一直显示 1600×1000·30fps，看起来像"没修好"。
 ## 12.1 S0 收敛闭环验证结果（2026-11-18 实测）
 
 | 用例 | 做法 | 结果 |
