@@ -605,6 +605,23 @@ function devProfNoteFail(cid, lastFrameMs) {
     console.log('[devprof] ' + String(cid).slice(0, 24) + ' 连续 2 次解码端没画面（最后一次 ' + lastFrameMs + 'ms 无帧）→ 降一档'
       + (lim ? ('：' + lim.w + 'x' + lim.h + '@' + lim.fps + ' ' + lim.kbps + 'kbps') : '') + '（页面下次拉档位时生效）');
   } catch { }
+  // 2026-11-18（交接里的已知债）：**配置里的宽度也要跟着降** —— 否则配置文件仍写着解不动的档位，
+  // 下次开机还会先撞一次（观感就是'一启动黑一下再恢复'）。只在'配置 > 新天花板'且有证据时才动。
+  try {
+    const _lim2 = devProfCeiling(cid);
+    const _cw = Number(cfgH264.width) || 0;
+    if (_lim2 && Number(_lim2.w) > 0 && _cw > Number(_lim2.w)) {
+      const _j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      _j.screen = _j.screen || {};
+      _j.screen.h264 = _j.screen.h264 || {};
+      _j.screen.h264.width = Number(_lim2.w);
+      writeFileSync(CFG_FILE, JSON.stringify(_j, null, 4), 'utf8');
+      cfgH264.width = Number(_lim2.w);
+      cfgH264Seen.width = Number(_lim2.w);
+      try { cfgMtime = statSync(CFG_FILE).mtimeMs; } catch { }
+      console.log('[devprof] 配置宽度 ' + _cw + ' 超过这台设备上限 ' + _lim2.w + ' → 已同步降到配置（下次开机不再先撞）');
+    }
+  } catch (e) { try { console.log('[devprof] 同步配置宽度失败: ' + String((e && e.message) || e)); } catch { } }
 }
 function devProfNoteOk(cid) {
   const p = DEVPROF[String(cid || '').slice(0, 40)];
