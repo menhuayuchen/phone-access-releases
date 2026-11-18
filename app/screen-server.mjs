@@ -1186,12 +1186,6 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
       const now = Date.now();
       const ceiling = Math.max(3000, Number(H264_KBPS) || 0);   // 上限 = 用户/配置设的值
       const floor = Math.max(2000, Math.round(ceiling * 0.3));  // 下限：别压成马赛克
-      if (!ABR.at) { ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = ceiling; ABR.kbps = ceiling; return; }
-      if (now - ABR.at < 5000) return;
-      const dGap = h264WsGapCount - ABR.gaps0;
-      ABR.at = now; ABR.gaps0 = h264WsGapCount;
-      // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
-      if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
       const apply = (next, why) => {
         const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
         if (v === ABR.kbps) return;
@@ -1199,6 +1193,20 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
         try { h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: H264_FPS }) + '\n'); } catch { }
         console.log('h264: [abr] ' + why + ' → 码率 ' + v + 'kbps（上限 ' + ceiling + '，不重启）');
       };
+      if (!ABR.at) {
+        ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = ceiling;
+        ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
+        // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
+        // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
+        // 用户会先撞一次卡顿才看到降档。先给 70%，稳了 15 秒后就自己爬上去。
+        apply(ceiling * 0.7, '缓启动（起步 70%，稳定后升满）');
+        return;
+      }
+      if (now - ABR.at < 5000) return;
+      const dGap = h264WsGapCount - ABR.gaps0;
+      ABR.at = now; ABR.gaps0 = h264WsGapCount;
+      // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
+      if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
       if (dGap >= 2) {
         ABR.calm = 0;
         apply(ABR.kbps * 0.65, '5 秒内 ' + dGap + ' 次跟不上');
