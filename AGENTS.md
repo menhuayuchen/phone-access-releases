@@ -86,7 +86,13 @@ cd D:\download\办共\phone-access-product
 
 # ③ 只验 GOP（不想跑全套时）
 & $node release-tools\check-gop.cjs 14           # exit 0 = 正常
+
+# ④ 改过任何 .json（尤其 product.config.json）：必须解析验证！
+& $node -e "require('./app/product.config.json')"   # 不报错才算没弄坏
 ```
+
+> ④ 是 2026-11-18 踩出来的：我在配置的 `_说明` 里写了未转义的 **中文双引号**（`"GOP 已改成 0.5 秒"`），
+> JSON 直接解析失败，而且**已经 commit 了**。JSON 字符串里只许用「」或 `\"`，改完必须解析一次。
 
 ---
 
