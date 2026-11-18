@@ -532,7 +532,11 @@ function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
     // 1280/1600 这类更低档只由阶梯降级（真失败才降）决定，避免误判把好设备压成低清。
     if (w < 1920 && maxW >= 1920) w = 1920;
     f = Math.max(30, Math.round(f));
-    const kbps = Math.max(8000, Math.min(20000, Math.round(w * f * 0.12)));
+    // 2026-11-18（用户定："自动档码率是优化时没做好，现在得改"）：
+    // 原来这里写死 `min(20000, w*f*0.12)` —— 等于**把配置架空**：配置 50M，自动档永远只给 20M。
+    // 现在：**以配置的 kbps 为准**，公式只在配置没写时兜底。
+    // 真跑不动由 ABR（每 5 秒看 gap 降码率）+ 阶梯降档负责 —— 有证据才降，不预先猜。
+    const kbps = Math.max(8000, Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : Math.round(w * f * 0.12));
     return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps: f, kbps };
   } catch { return null; }
 }
@@ -597,7 +601,8 @@ function devProfCeiling(cid) {
     for (let i = 0; i < pl[0]; i++) w = evenDown(Math.max(1280, Math.round(w * 0.8)));
   }
   if (pl[1] > 0) fps = Math.min(fps, pl[1]);
-  const kbps = Math.max(8000, Math.min(20000, Math.round(w * fps * 0.12)));
+  // 2026-11-18（同 devProfCapFromDevCap）：以配置 kbps 为准，公式只作兜底。
+  const kbps = Math.max(8000, Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : Math.round(w * fps * 0.12));
   return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps, kbps, step };
 }
 function devProfNoteFail(cid, lastFrameMs) {
