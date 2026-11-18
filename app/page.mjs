@@ -8058,6 +8058,18 @@ bindImg(img);
     const autoBtn = box.querySelector('#hqAuto');
     const msg = box.querySelector('#hqMsg');
     if (!wSel || !fpsSel || !kSel) return;
+  // 2026-11-18：原生播放器入口 —— 只有装进 App 壳（有 paAppBridge）时才显示；
+  // 点了就让壳层拦截 lightscreen://native 拉起 NativePlayerActivity。
+  try {
+    var _nb = box.querySelector('#paNativeBtn');
+    if (_nb && window.paAppBridge) {
+      _nb.style.display = '';
+      _nb.addEventListener('click', function () {
+        try { setMsg('正在打开原生播放器…'); } catch (e) { }
+        try { location.href = 'lightscreen://native?codec=hevc'; } catch (e) { }
+      });
+    }
+  } catch (e) { }
     const setMsg = (s, c) => { if (msg) { msg.textContent = s; msg.style.color = c || '#868c96'; } };
   // 2026-11-08：显示清晰模式可用性（虚拟机/远程桌面不支持时说明原因，避免点了没反应）
   // 2026-11-10（1.0.21）：同时显示**设备审查**结果 —— 硬件编码不够的机器会被自动限制画质，
@@ -10809,6 +10821,8 @@ bindImg(img);
       + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:#9aa0aa">'
       + '<span>编码：<b id="hevcState">—</b></span>'
       + '<button id="hevcRetry" style="background:#1f2a3a;color:#bcd4ff;border:1px solid #2d4a6e;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">重试 HEVC</button>'
+  // 2026-11-18：壳层原生播放器入口（MediaCodec→SurfaceView，真机 118fps）。只在 App 壳里显示。
+  + '<button id="paNativeBtn" style="display:none;background:#22402e;color:#b9f6ca;border:1px solid #2f6f3f;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">原生播放器（实验·更流畅）</button>'
       + '</div>'
       + '<div id="hevcMsg" style="font-size:11.5px;color:#6b7078;margin-top:4px;line-height:1.6"></div>'
   + '<div id="hqCap" style="font-size:11.5px;color:#6b7078;margin-top:6px;line-height:1.6"></div>');
@@ -12043,7 +12057,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.78';
+export const PAGE_VER = '2026-11-18.79';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

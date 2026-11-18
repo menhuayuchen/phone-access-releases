@@ -535,6 +535,42 @@ public class MainActivity extends Activity {
         } catch (Throwable t) { return ""; }
     }
     /**
+     * 2026-11-18：拉起壳层原生播放器（MediaCodec → SurfaceView）。
+     * base 取当前页面地址的 scheme/host/port：https → wss，http → ws。
+     */
+    private void startNativePlayer(String webUrl, android.net.Uri req) {
+        try {
+            android.net.Uri w = android.net.Uri.parse(webUrl == null ? "" : webUrl);
+            String host = w.getHost();
+            if (host == null || host.length() == 0) {
+                toastShort("还没连接到电脑，无法启动原生播放器");
+                return;
+            }
+            String scheme = "https".equalsIgnoreCase(w.getScheme()) ? "wss" : "ws";
+            int port = w.getPort();
+            String base = scheme + "://" + host + (port > 0 ? (":" + port) : "");
+            String key = keyOf(webUrl);
+            String codec = null;
+            try { codec = req == null ? null : req.getQueryParameter("codec"); } catch (Throwable ignored) { }
+            if (codec == null || codec.length() == 0) codec = "hevc";
+            android.content.Intent it = new android.content.Intent(this, NativePlayerActivity.class);
+            it.putExtra("base", base);
+            it.putExtra("key", key);
+            it.putExtra("client", "native-" + String.valueOf(android.os.Build.MODEL).replaceAll("\\s+", ""));
+            it.putExtra("codec", codec);
+            startActivity(it);
+        } catch (Throwable e) {
+            toastShort("启动原生播放器失败：" + e.getMessage());
+        }
+    }
+
+    private void toastShort(String m) {
+        try {
+            android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) { }
+    }
+
+    /**
      * 注入给网页的桥（window.paAppBridge）。
      *
      * 只暴露两个方法：
@@ -899,6 +935,15 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                // 2026-11-18：壳层原生播放器入口。页面里 location.href = 'lightscreen://native' 即可拉起。
+                // 默认仍走 WebView；这个分支只是"多一个入口"，出问题不用它就行。
+                try {
+                    android.net.Uri u = req == null ? null : req.getUrl();
+                    if (u != null && "lightscreen".equals(u.getScheme())) {
+                        startNativePlayer(view == null ? null : view.getUrl(), u);
+                        return true;
+                    }
+                } catch (Throwable ignored) { }
                 return false;   // 站内跳转都留在 App 里
             }
 

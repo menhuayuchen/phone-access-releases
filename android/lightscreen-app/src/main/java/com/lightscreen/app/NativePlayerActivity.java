@@ -2,6 +2,9 @@ package com.lightscreen.app;
 
 import android.app.Activity;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.os.Bundle;
@@ -68,6 +71,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile Decoder decoder;
     private WsClient videoWs;
     private InputClient inputWs;
+    private volatile AudioPlayer audio;
 
     private volatile int streamW = 0, streamH = 0;
     private volatile long lastStatsAt = 0;
@@ -162,6 +166,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         });
         videoWs.start();
 
+        // 2026-11-18：音频通道 —— /ws-audio 先发一条 text 声明（48k/2ch/16bit/10ms），
+        // 之后是**裸 PCM**（s16le 交织立体声，每块约 1920 字节）。
+        try {
+            audio = new AudioPlayer();
+            audio.start(joinWs(base, "/ws-audio") + "?k=" + enc(key));
+        } catch (Throwable e) { Log.w(TAG, "audio start: " + e); }
+
         String inUrl = joinWs(base, "/ws-input")
                 + "?k=" + enc(key) + "&client=" + enc(client) + "&stream=1";
         inputWs = new InputClient(inUrl);
@@ -174,6 +185,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private synchronized void stopStream() {
         try { if (videoWs != null) videoWs.stop(); } catch (Throwable ignored) { }
         try { if (inputWs != null) inputWs.stop(); } catch (Throwable ignored) { }
+        try { if (audio != null) audio.stop(); } catch (Throwable ignored) { }
+        audio = null;
         videoWs = null;
         inputWs = null;
         try { if (decoder != null) decoder.release(); } catch (Throwable ignored) { }
@@ -752,6 +765,91 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     }
                 }
             } catch (Throwable ignored) { }
+        }
+    }
+    // =========================================================================
+    //                              音频播放（/ws-audio）
+    // =========================================================================
+    // 协议：连上先收一条 text（{"type":"audio","sampleRate":48000,"channels":2,"bits":16,"chunkMs":10}），
+    //       之后是裸 PCM（s16le 交织）。直接用 AudioTrack MODE_STREAM 播；
+    //       write() 是阻塞的，所以 WS 读线程天然被音频节奏限速，不会堆积。
+    static final class AudioPlayer {
+        private WsClient ws;
+        private AudioTrack track;
+        private int sampleRate = 48000;
+        private int channels = 2;
+        private volatile boolean running;
+
+        void start(String url) {
+            running = true;
+            ws = new WsClient(url, new WsClient.Listener() {
+                @Override public void onOpen() { Log.i(TAG, "audio ws open"); }
+                @Override public void onText(String t) { parseDecl(t); }
+                @Override public void onBinary(byte[] p) { write(p); }
+                @Override public void onClose(String why) { Log.i(TAG, "audio ws close: " + why); }
+            });
+            ws.start();
+        }
+
+        private void parseDecl(String t) {
+            try {
+                if (t == null || t.indexOf("audio") < 0) return;
+                int sr = NativePlayerActivity.jInt(t, "sampleRate");
+                int ch = NativePlayerActivity.jInt(t, "channels");
+                if (sr > 8000) sampleRate = sr;
+                if (ch == 1 || ch == 2) channels = ch;
+                ensureTrack();
+            } catch (Throwable ignored) { }
+        }
+
+        private synchronized void ensureTrack() {
+            if (track != null || !running) return;
+            try {
+                int chMask = (channels == 1) ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+                AudioFormat fmt = new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(chMask)
+                        .build();
+                int min = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                // 至少 30ms（3 块 10ms），太小会欠载爆音；太大则延迟高
+                int buf = Math.max(min, sampleRate / 100 * channels * 2 * 3);
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build())
+                        .setAudioFormat(fmt)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setBufferSizeInBytes(buf)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .build();
+                track.play();
+                Log.i(TAG, "audio track " + sampleRate + "Hz ch=" + channels + " buf=" + buf);
+            } catch (Throwable e) {
+                Log.w(TAG, "audio track failed: " + e);
+                track = null;
+            }
+        }
+
+        private void write(byte[] pcm) {
+            if (pcm == null || pcm.length == 0) return;
+            AudioTrack t = track;
+            if (t == null) { ensureTrack(); t = track; if (t == null) return; }
+            try { t.write(pcm, 0, pcm.length); } catch (Throwable ignored) { }
+        }
+
+        void stop() {
+            running = false;
+            try { if (ws != null) ws.stop(); } catch (Throwable ignored) { }
+            ws = null;
+            AudioTrack t = track;
+            track = null;
+            if (t != null) {
+                try { t.pause(); } catch (Throwable ignored) { }
+                try { t.flush(); } catch (Throwable ignored) { }
+                try { t.release(); } catch (Throwable ignored) { }
+            }
         }
     }
 }
