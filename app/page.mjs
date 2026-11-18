@@ -6896,7 +6896,10 @@ async function pollStats() {
     try {
       var _pvm = /(?:^| )pv=([0-9][0-9.\-]+)/.exec(t);
       if (_pvm && _pvm[1] && _pvm[1] !== PA_PAGE_VER && document.visibilityState === 'visible') {
-        if (Date.now() - lastInputAt > 8000 && !window.__paReloading) {
+        // 2026-11-18 修：这里原来写的是裸 lastInputAt，但全文件只定义了 window.__paLastInputAt
+        // （见 queue() 开头）。ReferenceError 被下面的 catch(e){} 静默吞掉，
+        // 导致"服务端已更新、页面还是旧版就自动刷新"这条逻辑从来没生效过 —— 平板长期跑旧页面。
+        if (Date.now() - (window.__paLastInputAt || 0) > 8000 && !window.__paReloading) {
           window.__paReloading = 1;
           setTimeout(function () {
             try {
@@ -12057,7 +12060,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.79';
+export const PAGE_VER = '2026-11-18.80';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
