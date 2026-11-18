@@ -410,6 +410,37 @@ cd D:\download\办共\phone-access-product
 - **改完 DSH 安装位置/版本后，第一件事是检查 `runtime.dshPath`**，否则守护找不到 dsh.cmd。
 
 ---
+## 12.7 原生播放器交接（2026-11-18 深夜，新会话从这里开始）
+
+### 已完成（commit `53378301`）
+- **UI 已移植网页同款**：右边缘半透明把手 → 点开 5 按钮工具排（键盘/声音/控制/缩放/更多）→ 点画面收起（**不自动隐藏**，用户明确要求）。
+- **13 格"更多"抽屉**（清晰/流畅/全部屏幕/桌面/命令/铺满-完整/改地址/小窗/设置/套餐/关于/重新连接/返回网页版）。
+- **HUD 区分两条解码路径**：页面显示 `高清 · HEVC（WebSocket·页面解码）`；原生显示 `原生播放器 · 2368x1480 上屏 86fps 解 N 丢 M`。
+- 键盘输入格式对齐网页版：`{"t":"in","ev":[{"t":"text","s":"..."}]}`（发裸文字服务端不认）。
+- 声音开关（`AudioPlayer.setMuted`，静音时直接丢弃 PCM）、铺满/完整（`VideoSurface.setFillMode` 用 max/min）。
+
+### ⚠ 三个必须记住的坑（今天全踩过）
+
+1. **两份源码，构建读的是仓库外那份**：`build-apk.ps1` 的 `='D:\android-toolchain'` → 编译 `D:\android-toolchain\lightscreen-app\app\src\main`。
+   **改仓库 `android\lightscreen-app\src\main` 不会进 APK**，必须 `Copy-Item ... -Recurse -Force` 同步。今天为此白编译了 3 次。
+2. **`NativePlayerActivity` 是 `exported=false`**：`adb shell am start -n .../.NativePlayerActivity` 会被拒。
+   临时测试要改成 `true` 重编；**测完必须改回 `false`**（当前仓库源码已是 false）。
+3. **版本号会挡安装**：默认 `-VersionCode 200`，比设备上已装的 233/249 小 → `INSTALL_FAILED_VERSION_DOWNGRADE`。每次编译要显式 `-VersionCode 250+`。
+
+### 待办（用户原话："原来播放器出现过的问题，现在都出现过"）
+**新会话第一件事**：拿网页版的历史坑清单（§9 + `docs/调研-2026-11-18/E-历史坑审计.md`）**逐条对照原生播放器**，重点：
+| 网页版曾踩的坑 | 原生是否重现 | 怎么查 |
+|---|---|---|
+| 拖动时撕裂/卡顿 | **是**（用户实测） | 窗口 resize → `onInit` 尺寸变 → `releaseCodec()` 重建解码器，期间无帧 |
+| 后台不暂停 | **是** | 只有 `onDestroy`，没有 `onPause`/`onStop`，切后台继续解码耗电 |
+| 解码队列积压 | 未查 | 原生没有 `decodeQueueSize` 保护（页面版有 `overflowWaits`） |
+| 关键帧等待 | 有 `needKey` 机制 | 但 `flush` 后没限流，可能反复等 |
+| 坐标映射 | 已修（AGENTS 12.6 有记录） | `fetchCaptureSpace` 用采集分辨率 |
+| ABR/换档协商 | **完全缺失** | 原生不走页面，`/h264-quality` 轮询和 `device-profiles` 收敛闭环都不工作 |
+
+**改默认走原生播放器之前必须先解决**：把画质协商从"页面驱动"改成"服务端主导"，否则 ABR 和阶梯降档全失效。
+
+---
 ## 13. 审计记录
 
 | 日期 | 方法 | 结论 |
