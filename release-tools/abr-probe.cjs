@@ -80,16 +80,22 @@ const el = () => ((Date.now() - t0) / 1000).toFixed(0).padStart(3);
     try { ws.close(); } catch { }
     console.log('  ' + '-'.repeat(96));
     const base = samples.filter((x) => x.mark === '基线');
-    const bad = samples.filter((x) => x.mark === '卡住期');
     const back = samples.filter((x) => x.mark === '恢复期');
     const avg = (a) => (a.length ? Math.round(a.reduce((p, c) => p + c.abr, 0) / a.length) : 0);
-    const minBad = bad.length ? Math.min(...bad.map((x) => x.abr)) : 0;
-    const maxBack = back.length ? Math.max(...back.map((x) => x.abr)) : 0;
+    // 2026-11-18：判定要按**整段采样**，不能只看"卡住期"——
+    // 实测 ABR 是在"卡住结束后的第一个 5 秒窗口"才降的（gap 先出现、tick 才反应），
+    // 只卡住期会误判成"没降"。同理期末值不一定回基线（每次只 +8%/吃 1/4 差距）。
+    const all = samples.map((x) => x.abr).filter((v) => v > 0);
+    const gMin = all.length ? Math.min(...all) : 0;
+    const gMax = all.length ? Math.max(...all) : 0;
+    const baseAvg = avg(base);
     const lastBack = back.length ? back[back.length - 1].abr : 0;
-    console.log('  基线均值      = ' + avg(base) + ' kbps');
-    console.log('  卡住期最低    = ' + minBad + ' kbps    ' + (minBad < avg(base) ? '✓ 降下来了' : '✗ 没降（ABR 没反应）'));
-    console.log('  恢复期最高    = ' + maxBack + ' kbps');
-    console.log('  恢复期末值    = ' + lastBack + ' kbps    ' + (lastBack > minBad ? '✓ 爬回来了' : '✗ 没升回去'));
+    console.log('  基线均值      = ' + baseAvg + ' kbps');
+    console.log('  全程最低      = ' + gMin + ' kbps    ' + (gMin < baseAvg * 0.95
+      ? '✓ 降下来了（-' + Math.round((1 - gMin / Math.max(1, baseAvg)) * 100) + '%）' : '✗ 没降（ABR 没反应）'));
+    console.log('  全程最高      = ' + gMax + ' kbps');
+    console.log('  期末值        = ' + lastBack + ' kbps    ' + (lastBack > gMin * 1.05
+      ? '✓ 自己爬回来了（+' + Math.round((lastBack / Math.max(1, gMin) - 1) * 100) + '%）' : '✗ 没升回去'));
     // 振荡检测：恢复期出现"升了又降"的次数
     let flips = 0;
     for (let i = 2; i < back.length; i++) {
