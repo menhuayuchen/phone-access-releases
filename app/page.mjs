@@ -2340,6 +2340,17 @@ const WC264 = {
       this.resyncs = m.resyncs || ((this.resyncs || 0) + 1);
       this.lastQueue = m.queue || 0;
       try { console.log("wc264: 解码队列堆积 " + (m.queue || '?') + " 帧，已重建解码器等关键帧（第 " + this.resyncs + " 次）"); } catch (e) { }
+    } else if (m.type === "backlog") {
+      // 2026-11-18（修"重进后偶发卡住 10 秒"的真回归）：
+      // worker 从 2026-11-14 起**不再重建解码器**，改成"停喂 + 等关键帧"，并把积压次数
+      // 用 type:'backlog' 上报 —— 但页面**从来没监听这个消息**（旧代码只认 resync，
+      // 而 resync 从那天起就不会再发了）。
+      // 后果：解码器持续积压时页面拿不到任何"吃不下"的信号 → 降档判据里那条
+      // _need && _rsHot 恒为假 → 永不降档 → 反复停喂 → 画面冻结 10 秒才自己恢复。
+      this.backlogWaits = Number(m.waits) || ((this.backlogWaits || 0) + 1);
+      this.backlogAt = Date.now();
+      this.lastQueue = Number(m.queue) || 0;
+      try { console.log("wc264: 解码积压 " + (m.queue || '?') + " 帧（阈值 " + (m.max || '?') + "），停喂等关键帧（第 " + this.backlogWaits + " 次）"); } catch (e) { }
     } else if (m.type === "hello" || m.type === "tx-event" || m.type === "first-rtp" || m.type === "diag") {
       if (m.type === "diag" && this.lastErr.length < 400) { this.lastErr = (this.lastErr || "") + " {" + m.msg + "}"; }
       if (this.lastErr.length < 400) this.lastErr = (this.lastErr || "") + " [" + m.type + "]";
@@ -3758,8 +3769,17 @@ async function rtc264Stats() {
         // 实测踩到：手机切后台后 rAF 掉到 30、画出也跟着掉，于是被判成"设备吃不下"，
         // 一路降到 30fps；用户切回来时画面糊成一片，还得手动改回去。
         const _hidden = (typeof document !== 'undefined' && document.hidden === true);
-        const _need = !_hidden && _in > 0 && _avgDraw > 0 && _avgDraw < _in * 0.85;
-        const _rsHot = (_rs >= 2 && _w._rsAt && _now - _w._rsAt < 12000);
+        // 2026-11-18：去掉 「_avgDraw > 0」 这个前提 —— 它就是"卡住不降档"的另一半原因：
+        // 真卡死时画布**一帧都不画**（_avgDraw = 0），「_avgDraw > 0」 反而不成立 → 判据永远过不了。
+        // 0 帧本身就是"设备吃不下"的最强证据，必须算进去。
+        const _need = !_hidden && _in > 0 && _avgDraw < _in * 0.85;
+        // 2026-11-18（修回归）：「resyncs」 从 2026-11-14 起恒为 0（不再重建解码器），
+        // 所以原来那条 「_rs >= 2」 永远不成立 → 降档判据少了一半。
+        // 现在改用 worker 新上报的 「backlogWaits」（停喂等关键帧的次数）：
+        // 15 秒内积压 ≥2 次 = 解码器真的持续吃不下（不是一次抖动），应该降档。
+        const _bw = _w.backlogWaits | 0;
+        const _backlogHot = (_bw >= 2 && _w.backlogAt && _now - _w.backlogAt < 15000);
+        const _rsHot = _backlogHot || (_rs >= 2 && _w._rsAt && _now - _w._rsAt < 12000);
         // 启动宽限：连上后的前 15 秒出帧率天然偏低（解码器预热 + 首批关键帧），不参与判断。
         // 实测启动瞬间 worker 也会因为首批突发重建 1~2 次，两个信号凑一起会误判成"设备吃不下"。
         const _warm = _now - (R.playStart || 0) < 15000;
@@ -12178,7 +12198,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.88';
+export const PAGE_VER = '2026-11-18.89';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
