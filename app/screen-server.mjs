@@ -1246,7 +1246,8 @@ setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
           // 用它钳制会让"面板选了 2304、配置写 1920"，等于又回到"面板不等于配置"。
           // 真解不动时由**证据驱动**降档：客户端报 devFail / paWsCapSet 时才把配置改成低一档。
           j.screen.h264.width = H264_W;
-          j.screen.h264.fps = H264_FPS;
+          // 2026-11-18（现场：配置被写成 240fps → 看门狗连续失败）：屏幕最高 120Hz，240 会把编码器拖死。
+          j.screen.h264.fps = Math.min(120, Number(H264_FPS) || 90);
           j.screen.h264.kbps = H264_KBPS;
           writeFileSync(CFG_FILE, JSON.stringify(j, null, 4), 'utf8');
           // 自己写的不算"外部改动"，把基线同步掉，免得热重载重复处理
@@ -1872,7 +1873,7 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     if (aliveMs > 5000) h264.nativeRetry = 0;      // 正常跑过一段时间 → 重新计数
     h264.nativeRetry = (h264.nativeRetry | 0) + 1;
     if (h264.nativeRetry <= 3) {
-      const delay = 600 * h264.nativeRetry;
+      const delay = 3000 * h264.nativeRetry;   // 2026-11-18：给 MapInputResource 留回收时间（原 600ms 太快）
       console.log('h264: [native] 故障退出，' + delay + 'ms 后重试（第 ' + h264.nativeRetry + ' 次）');
       setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, delay);
       return;
@@ -1919,6 +1920,16 @@ function h264AttachEncoder(proc) {
     if (wasCurrent) { h264.proc = null; h264.killPending = false; }
     console.log('h264: ffmpeg exit ' + code + (wasCurrent ? '' : '（旧进程，忽略）'));
     if (!wasCurrent) return;
+    // 2026-11-18（现场：连上了但黑屏）：ffmpeg 若起来就死（exit null 或存活 < 3 秒），这条路就是坏的，
+    // 必须立刻放回原生重试 —— 否则会停在一条永远不出帧的链上。
+    try {
+      const __alive = Date.now() - (h264.startedAt || 0);
+      if (__alive < 3000) {
+        h264.nativeDownUntil = 0;
+        h264.nativeRetry = 0;
+        console.log('[h264] ffmpeg 只活了 ' + Math.round(__alive) + 'ms → 判定这条路不可用，放回原生重试');
+      }
+    } catch { }
     // 2026-11-11（B2）：两路模式熔断。这台机器如果做不了「一次采集两路编码」（驱动/编码器限制），
     // **绝不能让主路跟着死** —— 立刻退回单路，2 分钟内不再尝试，并把第二路降级回"共享主路"。
     // 不 return：让下面的秒退保护照常接管，它会重排一次 h264Start，那次就会走单路。
