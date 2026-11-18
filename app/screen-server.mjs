@@ -8304,10 +8304,14 @@ async function handler(req, res) {
           try { console.log('rtc264: [单设备] 只有这一台在连 -> 永远给主路（不吃第二路），client=' + String(m.client || '-')); } catch { }
           // 它只解 H.264 而主路是 HEVC：单设备没有别人可打扰，直接把主路切成 H.264，
           // 否则它会拿到解不了的 HEVC（黑屏）—— 这比塞进 1280x800 的第二路好得多。
+          // 2026-11-18（现场：HUD 又 HEVC 又 H.264、来回切）：**不再按客户端自报切主路编码**。
+          // 原因：客户端"只解 h264"的判断不可靠（WebCodecs 的 isConfigSupported 会误报 false，
+          // 而这台设备实测能解 HEVC 118fps）。按它切 = 主路在 HEVC/H.264 之间反复重启，
+          // 每次重启都有几秒无帧（用户看到黑屏/花屏）。
+          // 现在：主路编码**只由配置决定**（screen.h264.codec），真解不动的设备由客户端自己回落。
           try {
             if (wantH264 && H264_CODEC === 'hevc') {
-              console.log('rtc264: [单设备] 这台只解 H.264 -> 主路切 H.264（保持 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '）');
-              h264Ensure('h264', true);
+              console.log('rtc264: [单设备] 客户端自称只解 h264，但主路保持 HEVC（切编码会打断所有人）—— 若真解不动，客户端会自己回落');
             }
           } catch { }
           jr(200, {
