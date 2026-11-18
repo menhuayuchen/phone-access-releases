@@ -49,7 +49,7 @@
                 "port": 8444,
                 "hash": "ftYqxxytlicCFp4MsLIlWuNaGOWxXsXZbyxsc/fwxEw="
             },
-            "_说明": "网页端 H.264（MSE）串流：enabled=true 且 bin\\ffmpeg.exe 存在时，清晰模式走 H.264，失败自动回落 MJPEG。width=0 表示用当前发送宽度；fps/kbps 是编码参数。2026-11-08：默认 kbps 从 20000 降到 14000（Tailscale/4G 链路余量更大、卡顿更少；要更高画质可在设置里调）；GOP 已改成 0.5 秒，丢包后最多黑半秒。",
+            "_说明": "网页端 H.264（MSE）串流：enabled=true 且 bin\\ffmpeg.exe 存在时，清晰模式走 H.264，失败自动回落 MJPEG。width=0 表示用当前发送宽度；fps/kbps 是编码参数。2026-11-08：默认 kbps 从 20000 降到 14000（Tailscale/4G 链路余量更大、卡顿更少；要更高画质可在设置里调）。⚠ GOP 不由本文件控制：原生编码器的 GOP_SEC 必须 2 秒（app/nvenc-dual.cs），0.5 秒会 1MB 巨帧→队头阻塞+花屏、8 秒会最小化变慢+花屏恢复慢（均实测过）。旧注释里"GOP 已改成 0.5 秒"是 2026-11-08 的陈旧说法，已作废。",
             "enabled": true,
             "experiment": {
                 "enabled": true,

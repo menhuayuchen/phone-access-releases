@@ -75,7 +75,7 @@
 | 输入源 | **自己抓屏**：DXGI Desktop Duplication 单消费者 → VideoProcessor（每路一个分辨率）→ 两个 NVENC 会话。**必须在一个进程内**，第二进程再抓同一块桌面会 `E_ACCESSDENIED`/`ACCESS_LOST` | `app/nvenc-dual.cs:3-6` |
 | 输出格式 | stdout：**首行** `init` JSON（`{type:'h264-init',codec,W,H,description(base64 hvcC/avcC)}`；两路带 `dual:true,streams[]`），其后单路 `[ts u32BE][key u8][len u32BE][data]`、两路多一个 `[stream u8]` 前缀 | `app/nvenc-dual.cs:17-19`；解析 `app/screen-server.mjs:1724-1782` |
 | 控制面（stdin） | `{"kbps":N,"fps":M}`→流 1；加 `"s2":true`→流 2；`{"key":1}`→全流立刻 IDR；`{"key":2}`→只流 2。**换档不重启进程** | `app/nvenc-dual.cs:21-24` |
-| 编码参数 | `GOP_SEC=8`（2 秒→8 秒，关键帧开销 13%→~3%）、`VBV_DIV=4`（VBV=250ms 预算）；NVENCAPI 版本号硬写 `11`（本机 `nvEncodeAPI64.dll` 是 11.0，不是头文件的 13） | `app/nvenc-dual.cs:48-54`、`app/nvenc-dual.cs:34` |
+| 编码参数 | `GOP_SEC=2`（**必须是 2 秒**；0.5s→IDR 1MB 队头阻塞+花屏，8s→最小化变慢+花屏恢复慢，均已实测回归；见 `docs/调研-2026-11-18/E-历史坑审计.md` E1）、`VBV_DIV=4`（VBV=250ms 预算）、`maxBitRate=1.3×`、`level=0`(AUTOSELECT，写死 5.1 会让 50Mbps 报 `rc=8`）；NVENCAPI 版本号硬写 `11`（本机 `nvEncodeAPI64.dll` 是 11.0，不是头文件的 13） | `app/nvenc-dual.cs:57`、`:58`、`:426-428`、`:449`、`:34` |
 | 依赖 | 同目录 4 个 SharpDX DLL（`SharpDX / .DXGI / .Direct3D11 / .Mathematics`），缺一个就起不来 | `app/capture.cs:11`、`app/pack.ps1:558-568` |
 | 拉起方 | `screen-server.mjs`，`stdio:['pipe','pipe','pipe']` | `app/screen-server.mjs:2035` |
 | 失败表现 | ①首行不是 `h264-init` → 记 `native: 首行不是 h264-init` 并 kill，上层回退 ffmpeg ②启动抛异常 → 日志 `[native] 启动失败，回退 ffmpeg` | `app/screen-server.mjs:1737-1741`、`app/screen-server.mjs:2042-2045` |

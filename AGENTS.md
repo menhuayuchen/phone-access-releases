@@ -94,11 +94,11 @@ cd D:\download\办共\phone-access-product
 
 这三个机制都会**把临时状态变成永久状态**，是"修好了又复现"的主要来源：
 
-| 机制 | 风险 | 现有防护 |
+| 机制 | 风险 | 现有防护（时间常数按代码，别混） |
 |---|---|---|
-| `product.config.json` 被服务端写回 | 临时降档 → 被固化成永久配置（重启也回不来） | 页面回放历史偏好时带 `persist:false`（2026-11-18 修） |
-| `device-profiles.json` 每设备档位记忆 | 只向下修正，坏记忆会**永久压住**分辨率 | 已加"30 分钟无失败抬一档"的自我恢复；诊断可清 |
-| 页面 `localStorage.paWsCapW2` | 解码宽度记忆，一次失败永久降 | 同上（30 分钟无失败抬一档） |
+| `product.config.json` 被服务端写回 | 临时降档 → 被固化成永久配置（重启也回不来） | 页面回放历史偏好时带 `persist:false`（`page.mjs:1616` / `screen-server.mjs:8463`） |
+| `device-profiles.json` 每设备档位记忆 | 只向下修正，坏记忆会**永久压住**分辨率 | **服务端**：稳定 **120 秒** + 距上次降档 ≥10 分钟才抬一档（`screen-server.mjs:626-639`） |
+| 页面 `localStorage.paWsCapW2` | 解码宽度记忆，一次失败永久降 | **页面**：30 分钟无失败且失败<3 次 → 抬一档（`page.mjs:3013`）；这是**另一套**时间常数 |
 
 **判断口径**：如果某个值"改了不生效 / 改回来了又变回去"，先查这三个地方，不要直接怀疑代码。
 
@@ -127,6 +127,7 @@ cd D:\download\办共\phone-access-product
 | 自适应为何这样设计 | `docs/自适应收敛-包容性设计-2026-11-18.md` |
 | 入口/画质排查顺序 | `docs/踩坑-入口与画质-2026-11-18.md` |
 | 产品方向与排期 | `docs/路线图-追平UU-2026-11-18.md` |
+| **完整历史坑字典**（57 条仍有效 / 27 条已过时 / 11 条疑点，逐条验证过） | `docs/调研-2026-11-18/E-历史坑审计.md` ← 本文只摘了最高频的，细节查这里 |
 | `docs/架构盘点.md`、`STATUS.md` | **已过期**（写于 page.mjs 1,095 行时代），行号全部失效，只能当背景 |
 
 ---
@@ -144,6 +145,13 @@ cd D:\download\办共\phone-access-product
 | **隔离台现成可用**（`9ddb9aa2`） | `.p1-avsync\hevc-neg\`（9813 协商探针 / 9816 回放真 HEVC / 9815 探针页）。验证 HEVC 相关改动先在这里做，**别拿生产试**。 |
 | **发版双轨**（`a17dcbeb`） | 每个大版本必须**同时**出 `-selfuse.exe` 与 `-release.exe`（后者走 `release-tools\build-release.ps1` 三段 scrub，敏感字样 0 命中）。<br>另：电脑已装 Sunshine 时安装器第 11 步会卡死（静默 MSI 变维护安装）——已有三道超时防线，改安装器时别拆。 |
 | **旧版本不删**（`36359eee`） | 旧 Release 保留为存档（标题标「旧版归档」），`/releases/latest` 只指最新；有已知漏洞的版本在官网标「已停止提供下载」。 |
+| **只有一份配置是权威**（`E12`） | 全仓有 **23 份** `product.config.json` 副本（`.backups/`、`.release/`、`.selfuse/`、`dist/*`…）。**生效的只有 `%LOCALAPPDATA%\PhoneAccess\product.config.json`**。改完用 `GET /config-info?k=` 对 `file` 与 `live`。 |
+| **不要几分钟内反复重启 screen-server**（`E47`） | `capture.exe` 是**单实例命名管道**（`capture.cs:81`），旧进程的半开连接会把管道占死 → 永久无帧。卡住时正确顺序：**停 capture → `/restart-service` → `start-screen.ps1 -Quiet`**。 |
+| **重启用 `POST /restart-service`，不要 `/offline/on`**（`E46`） | `/offline/on` 会把 `screen.offline` 写成 true（用户多次发现"离线模式自己开了"）。`/restart-service` 需密钥；`/offline/on` 会把配置改坏。 |
+| **打包取的是生产目录的二进制**（`E53`） | `pack.ps1:24` 从 `%LOCALAPPDATA%\PhoneAccess` 取，**不是从 `app\`**。改完 `.cs` 的正确顺序：编译 → 部署到生产 → 打包。只放回 `app\` 不会进包。 |
+| **生产 ffmpeg 是精简版**（`E45`） | 实测只有 **21 个 filter**、**没有 `libx264`**（只有 `hevc_nvenc` / `h264_mf`）。所以"合成源 A/B 台架"跑不起来，编码参数 A/B 只能走真抓屏（`enc-ab.mjs` + `scene-motion.html`）。 |
+| **安卓坐标与事件顺序**（`E42`/`E43`） | 输入坐标必须用**采集分辨率**（`/h264-quality` 的 `maxCapture`），不是流分辨率（用流尺寸 = 0.75 倍偏移）；事件顺序必须 **`move → down → move → up`**。 |
+| **`pack.ps1` / frame 协议改一处必须双端**（`E52`） | 帧头固定 9 字节：`ts u32BE ‖ flags u8 ‖ len u32BE`。历史上单边改成 13 字节 → 解码崩溃（`received 2671 / decoded 460`），已回退，别重试。 |
 
 ---
 
@@ -161,6 +169,20 @@ cd D:\download\办共\phone-access-product
 | "延迟输 UU 41ms，要 UDP 化 / 换掉 Tailscale" | 净延迟 **28~39ms** 同量级；协议不是主因（Wi-Fi 射频唤醒才是） | 2026-11-17 三段探针重测 |
 | "局域网直连要么没有、要么应默认开" | **是内置功能、默认关是用户决策**（见第 1 节） | 一直有，是我误判 |
 | "`docs/架构盘点.md` / `STATUS.md` 描述的是现状" | **已过期**（page.mjs 1,095 行时代），行号全失效 | 代码涨了 10 倍 |
+| "`product.config.json` 里写着 GOP 已改成 0.5 秒" | **该注释是 2026-11-08 的陈旧文案**，实际 GOP=2 秒（`nvenc-dual.cs:57`）。注释已在 2026-11-18 修正 | 照抄注释会把 GOP 改回 0.5 → 1MB 巨帧 → 花屏 |
+| "改 `page.mjs` 必须管理员/UAC 重启才生效" | **不需要管理员**：`POST /restart-service`（300ms 后 exit，守护进程拉起，`screen-server.mjs:8030`）。"必须重启"仍然对 | 早期没有可用的重启接口 |
+| "改完页面用 `release-tools\check-page.mjs` 检查" | **该路径不存在**；正确是 `app\check-page-js.mjs` | 文件被移过，且只有后者能查模板内嵌脚本 |
+
+### 10.1 待决策的一个真冲突（2026-11-18 审计发现）
+
+> **自动档的码率其实仍被"设备记忆"封在 ≤20000kbps**：
+> `devProfCeiling()` 返回 `max(8000, min(20000, w*fps*0.12))`（`screen-server.mjs:590`），
+> 主路自动档会用它封顶（`:8512`）。
+> 而配置里 `screen.h264.kbps = 50000` → **"配置 50M + 自动档"实际只有 20M**。
+>
+> 这与设计意图（"自动档以配置 target 为目标"）冲突。**没找到注释说明是有意还是漏拆。**
+> 要么是"防解码端扛不住码率"的有意限制（那就该写进注释），要么是漏拆的旧闸门（那就该拆）。
+> **下次动码率相关逻辑前，先问用户这条的意图**。
 
 ---
 
