@@ -113,6 +113,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         root.addView(hud, hp);
 
         setContentView(root);
+        startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
 
         // 触摸 → 服务端输入通道
         surfaceView.setOnTouchListener(new View.OnTouchListener() {
@@ -121,6 +122,30 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 return true;
             }
         });
+    }
+
+    // ---------------- 常驻辅助通道（输入/音频） ----------------
+    private synchronized void startAux() {
+        try {
+            if (inputWs == null) {
+                String inUrl = joinWs(base, "/ws-input") + "?k=" + enc(key) + "&client=" + enc(client) + "&stream=1";
+                inputWs = new InputClient(inUrl);
+                inputWs.start();
+            }
+        } catch (Throwable e) { Log.w(TAG, "input start: " + e); }
+        try {
+            if (audio == null) {
+                audio = new AudioPlayer();
+                audio.start(joinWs(base, "/ws-audio") + "?k=" + enc(key));
+            }
+        } catch (Throwable e) { Log.w(TAG, "audio start: " + e); }
+    }
+
+    private synchronized void stopAux() {
+        try { if (inputWs != null) inputWs.stop(); } catch (Throwable ignored) { }
+        inputWs = null;
+        try { if (audio != null) audio.stop(); } catch (Throwable ignored) { }
+        audio = null;
     }
 
     // ---------------- Surface 生命周期 ----------------
@@ -166,29 +191,20 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         });
         videoWs.start();
 
-        // 2026-11-18：音频通道 —— /ws-audio 先发一条 text 声明（48k/2ch/16bit/10ms），
-        // 之后是**裸 PCM**（s16le 交织立体声，每块约 1920 字节）。
-        try {
-            audio = new AudioPlayer();
-            audio.start(joinWs(base, "/ws-audio") + "?k=" + enc(key));
-        } catch (Throwable e) { Log.w(TAG, "audio start: " + e); }
-
-        String inUrl = joinWs(base, "/ws-input")
-                + "?k=" + enc(key) + "&client=" + enc(client) + "&stream=1";
-        inputWs = new InputClient(inUrl);
-        inputWs.start();
-
+        // 2026-11-18（真机踩到）：输入/音频通道**不能**跟着视频重连重建 ——
+        // 每次 startStream 都 new 一个，旧的 socket 还活着（心跳跑在它上面），
+        // 而 inputWs 指向新实例（可能还没连上）→ 触摸事件发进了一个空壳。
+        // 现在：输入/音频在 onCreate 建一次，视频重连只碰视频。
         ui.removeCallbacks(statsTick);
         ui.postDelayed(statsTick, 1000);
     }
 
     private synchronized void stopStream() {
         try { if (videoWs != null) videoWs.stop(); } catch (Throwable ignored) { }
-        try { if (inputWs != null) inputWs.stop(); } catch (Throwable ignored) { }
-        try { if (audio != null) audio.stop(); } catch (Throwable ignored) { }
-        audio = null;
+        // 输入/音频是常驻通道，不随视频重连关闭（见 startAux 的注释）
         videoWs = null;
-        inputWs = null;
+        // 2026-11-18（真机踩到）：这里原来还有一行 inputWs = null —— 把常驻通道清掉了，
+        // 表现就是 touch 有反应但事件永远发不出去。已删除。
         try { if (decoder != null) decoder.release(); } catch (Throwable ignored) { }
         decoder = null;
         try { ui.removeCallbacks(statsTick); } catch (Throwable ignored) { }
@@ -197,6 +213,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     @Override protected void onDestroy() {
         try { ui.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
         stopStream();
+        stopAux();
         super.onDestroy();
     }
 
@@ -253,13 +270,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private void handleTouch(MotionEvent e) {
         int a = e.getActionMasked();
+        try { Log.i(TAG, "touch a=" + a + " x=" + (int) e.getX() + " y=" + (int) e.getY() + " view=" + (surfaceView == null ? 0 : surfaceView.getWidth()) + "x" + (surfaceView == null ? 0 : surfaceView.getHeight())); } catch (Throwable ignored) { }
         if (a == MotionEvent.ACTION_DOWN) {
-            sendEv("{t:'down',b:0}");
+            sendEvJson("{\"t\":\"down\",\"b\":0}");
         } else if (a == MotionEvent.ACTION_MOVE) {
-            sendEv("{t:'move',x:" + mapX(e.getX()) + ",y:" + mapY(e.getY()) + "}");
+            sendEvJson("{\"t\":\"move\",\"x\":" + mapX(e.getX()) + ",\"y\":" + mapY(e.getY()) + "}");
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-            sendEv("{t:'move',x:" + mapX(e.getX()) + ",y:" + mapY(e.getY()) + "}");
-            sendEv("{t:'up',b:0}");
+            sendEvJson("{\"t\":\"move\",\"x\":" + mapX(e.getX()) + ",\"y\":" + mapY(e.getY()) + "}");
+            sendEvJson("{\"t\":\"up\",\"b\":0}");
         }
     }
 
@@ -277,12 +295,15 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         return Math.max(0, Math.min(h - 1, v));
     }
 
-    private void sendEv(String singleQuotedJson) {
+    // 2026-11-18（真机踩到）：原来把 {t:'down',b:0} 只做"单引号→双引号"就发出去 ——
+    // **键名没引号**，服务端 JSON.parse 直接抛异常（被 catch 吞掉），所以点了没反应。
+    // 现在事件体由调用方直接给合法 JSON。
+    private void sendEvJson(String evJson) {
         InputClient c = inputWs;
         if (c == null) return;
-        // 服务端只认标准 JSON；这里把 {t:'down',b:0} 这种简写转成标准形式
-        String j = singleQuotedJson.replace('\'', '"');
-        c.sendInput("{\"t\":\"in\",\"ev\":[" + j + "]}");
+        String msg = "{\"t\":\"in\",\"ev\":[" + evJson + "]}";
+        try { Log.i(TAG, "send " + msg); } catch (Throwable ignored) { }
+        c.sendInput(msg);
     }
 
     // ---------------- HUD ----------------
@@ -359,25 +380,61 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     static final class InputClient {
         private final String url;
         private WsClient ws;
+        // 2026-11-18（真机踩到）：触摸回调跑在 UI 线程，直接写 socket 会抛
+        // NetworkOnMainThreadException（事件全部丢失、日志里只有 ws write failed）。
+        // 所以这里做一个小队列 + 专用写线程，UI 线程只 offer。
+        private final java.util.concurrent.ConcurrentLinkedQueue<String> q =
+                new java.util.concurrent.ConcurrentLinkedQueue<String>();
+        private volatile boolean running;
 
         InputClient(String url) { this.url = url; }
 
         void start() {
             ws = new WsClient(url, new WsClient.Listener() {
-                @Override public void onOpen() { Log.i(TAG, "input ws open"); }
-                @Override public void onText(String t) { }
+                @Override public void onOpen() {
+                    Log.i(TAG, "input ws open");
+                    // 2026-11-18：2 秒心跳（服务端会回 pong）。它同时是"这条通道能不能双向"的探针。
+                    Thread hb = new Thread(new Runnable() {
+                        @Override public void run() {
+                            for (int i = 0; i < 600 && ws != null; i++) {
+                                try { Thread.sleep(2000); } catch (Throwable e) { return; }
+                                try { ws.sendText("{\"t\":\"ping\",\"n\":" + i + "}"); } catch (Throwable ignored) { }
+                            }
+                        }
+                    }, "in-hb");
+                    hb.setDaemon(true);
+                    hb.start();
+                }
+                @Override public void onText(String t) { try { Log.i(TAG, "input recv " + t); } catch (Throwable ignored) { } }
                 @Override public void onBinary(byte[] p) { }
                 @Override public void onClose(String why) { Log.i(TAG, "input ws close: " + why); }
             });
             ws.start();
+            running = true;
+            Thread wr = new Thread(new Runnable() {
+                @Override public void run() {
+                    while (running) {
+                        String s2 = q.poll();
+                        if (s2 == null) {
+                            try { Thread.sleep(2); } catch (Throwable e) { return; }
+                            continue;
+                        }
+                        WsClient w = ws;
+                        if (w != null) w.sendText(s2);
+                    }
+                }
+            }, "in-writer");
+            wr.setDaemon(true);
+            wr.start();
         }
 
         void sendInput(String json) {
-            WsClient w = ws;
-            if (w != null) w.sendText(json);
+            if (json == null) return;
+            if (q.size() > 200) q.poll();   // 防积压（断线时别无限增长）
+            q.offer(json);
         }
 
-        void stop() { if (ws != null) ws.stop(); }
+        void stop() { running = false; if (ws != null) ws.stop(); }
     }
 
     // =========================================================================
@@ -420,7 +477,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         synchronized void sendText(String s) {
             try {
-                if (out == null || s == null) return;
+                if (out == null || s == null) { Log.w(TAG, "ws send skipped out=" + (out != null) + " s=" + (s != null)); return; }
                 writeFrame(out, 0x1, s.getBytes("UTF-8"));
             } catch (Throwable ignored) { }
         }
@@ -546,7 +603,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 for (int i = 0; i < len; i++) b.write(payload[i] ^ mask[i & 3]);
                 out.write(b.toByteArray());
                 out.flush();
-            } catch (Throwable ignored) { }
+            } catch (Throwable e) { Log.w(TAG, "ws write failed: " + e); }
         }
 
         private static final char[] B64C = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
