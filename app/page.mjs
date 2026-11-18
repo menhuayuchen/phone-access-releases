@@ -4527,7 +4527,11 @@ async function startH264() {
     try { _wsHevcCap = !!(typeof __hevcCap !== 'undefined' && __hevcCap.wc && __hevcCap.hw); } catch (e) { _wsHevcCap = false; }
     let _blocked = false;
     try { _blocked = (typeof hevcFallbackBlocked === 'function') ? hevcFallbackBlocked() : false; } catch (e) { _blocked = false; }
-    if (_isWv && _wsHevcCap && !_blocked && !window.__paWsHevcTriedH264) {
+    // 2026-11-18：?hevcws=1 现在也**强制绕过能力探测**。
+    // 现场：平板 Chrome 的 isConfigSupported 对 7 条 hvc1/hev1 全报 false（wc=0），
+    // 但同机的 App WebView（ua 带 wv)）走 WS+HEVC 实测正常（诊断 codec=hevc / on=1）。
+    // 所以需要一个"我就想试一次"的逃生门来实测到底能不能解；失败由 hevcToH264() 回落。
+    if (_isWv && (_wsHevcCap || _forceWsHevc) && !_blocked && !window.__paWsHevcTriedH264) {
       if (h264.codec !== 'hevc') {
         h264.codec = 'hevc';
         try { console.log('hevc: WS 通道不需要 rtp，按 wc=1/hw=1 走 HEVC'); } catch (e) { }
@@ -12065,7 +12069,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.81';
+export const PAGE_VER = '2026-11-18.82';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
