@@ -1203,14 +1203,22 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
         ABR.calm = 0;
         apply(ABR.kbps * 0.65, '5 秒内 ' + dGap + ' 次跟不上');
       } else if (dGap === 1) {
+        // 2026-11-18：单次 gap 从 ×0.85 改成 ×0.9 —— 偶发一次就砍 15% 太狠，
+        // 会让"偶尔抖一下"直接掉一档画质，而且更容易触发上面的升（振荡）。
         ABR.calm = 0;
-        apply(ABR.kbps * 0.85, '5 秒内 1 次跟不上');
+        apply(ABR.kbps * 0.9, '5 秒内 1 次跟不上（温和降）');
       } else {
         ABR.calm++;
-        // 无卡顿 → 往上爬：吃掉剩余差距的 1/3（至少 8%），3~5 个窗口到上限
-        if (ABR.kbps < ceiling) {
-          const step = Math.max(ABR.kbps * 1.08, ABR.kbps + (ceiling - ABR.kbps) / 3);
-          apply(step, '无卡顿，向上自适应（第 ' + ABR.calm + ' 个 5 秒窗口）');
+        // 2026-11-18（上下自适应 · 修振荡）：原来这里**一个窗口没 gap 就升**，
+        // 而且 `ABR.calm` 累加后立刻清零 —— 等于这个"连续平静"计数根本没当门槛用。
+        // 后果：升 8% → 下一窗口卡一下 → 降 15% → 再升 …… 用户看到的就是"画质忽高忽低"。
+        // 改成**不对称**（这是 ABR 的标准做法）：
+        //   · 降：立刻、幅度大（0.9 / 0.65）—— 保流畅优先；
+        //   · 升：必须**连续 3 个窗口（15 秒）零 gap**，且每次只吃掉剩余差距的 1/4。
+        // 这样一次网络抖动换来的是一次干净下降 + 15 秒后才慢慢爬，不会再抖。
+        if (ABR.calm >= 3 && ABR.kbps < ceiling) {
+          const step = Math.max(ABR.kbps * 1.08, ABR.kbps + (ceiling - ABR.kbps) / 4);
+          apply(step, '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应');
           ABR.calm = 0;
         }
       }
@@ -9315,6 +9323,11 @@ async function handler(req, res) {
       // 2026-11-17（又顺又卡/花屏）：WS 发送侧因为"客户端跟不上"而丢的帧数、触发"等关键帧"的次数，
       // 以及音频发送侧丢的块数。这三个数应当长期为 0；涨了就说明链路真的撑不住当前码率。
       wsDrops: h264WsDropCount, wsGaps: h264WsGapCount, audioDropChunks: audioDropChunks,
+      // 2026-11-18（上下自适应 · 让它可观测）：ABR 当前实际下发给编码器的码率。
+      // 之前 `kbps` 字段只显示"配置/请求上限"，只有翻日志才知道 ABR 降到哪 ——
+      // 排查"画质为什么忽高忽低"时看不到，这里单独暴露。
+      abrKbps: (function () { try { return Number(ABR.kbps) || 0; } catch { return 0; } })(),
+      abrCeiling: (function () { try { return Math.max(3000, Number(H264_KBPS) || 0); } catch { return 0; } })(),
       // 2026-11-10（1.0.21）：设备审查等级（good/basic/fallback）与它的画质上限
       device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
       lastError: h264.lastError
