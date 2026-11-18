@@ -52,3 +52,7 @@ stress-out/
 .audit/
 .site-redesign/
 .ui-redesign/
+
+# 2026-11-18：临时备份/截图不进版本库
+*.bak-*
+.tmp-*
