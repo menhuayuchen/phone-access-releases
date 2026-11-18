@@ -241,9 +241,11 @@ let H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
 const H264Q_STATE = join(HERE, 'h264-quality.state.json');
 function saveH264QualityState() {
   try {
-    // 存 H264_REQ（用户显式选择），不是被设备审查压过的生效值
-    const q = H264_REQ || { width: H264_W, fps: H264_FPS, kbps: H264_KBPS };
-    writeFileSync(H264Q_STATE, JSON.stringify({ width: q.width, fps: q.fps, kbps: q.kbps, irMs: H264_IR_MS, at: Date.now() }), 'utf8');
+    // 2026-11-18（清理）：**只存 irMs**。
+    // 历史上这里还存 width/fps/kbps，但 2026-11-17 起配置文件的这三项已经优先，
+    // loadH264QualityState() 也**只读 irMs** —— 留着它们只会误导（看文件的人以为还在生效，
+    // 实际改了配置却看到状态文件里是别的值，会以为"配置没生效"）。
+    writeFileSync(H264Q_STATE, JSON.stringify({ irMs: H264_IR_MS, at: Date.now() }), 'utf8');
   } catch { }
 }
 function loadH264QualityState() {
