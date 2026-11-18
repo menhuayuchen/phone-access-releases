@@ -316,27 +316,11 @@ while ($true) {
     $proxyPid = if ($enableDsh) { Get-Owner $proxyPort } else { 0 }
 
     if ($enableDsh -and -not $dshPid) {
-      # 2026-11-18（用户："我在更新 dsh 的时候别阻止我"）：
-      # 桌面版 GUI 自己会起一个 CLI 进程监听 8642（命令行含 --expose-internals）。
-      # 用户在更新/重开 GUI 时，那个 CLI 会退出、端口短暂断掉 —— 这时候**绝对不能抢**：
-      # 一抢就把端口占住，GUI 更新完启动时鉴权失败，弹"unable to start"。
-      # 判据：存在 **不带 --expose-internals** 的 DeepSeek Harness.exe = 桌面版 GUI 在跑。
-      $guiRunning = $false
-      try {
-        $gui = Get-CimInstance Win32_Process -Filter "Name='DeepSeek Harness.exe'" -ErrorAction SilentlyContinue |
-          Where-Object { $_.CommandLine -and ($_.CommandLine -notmatch '--expose-internals') }
-        $guiRunning = [bool]$gui
-      } catch { }
-      if ($guiRunning) {
-        if (-not $script:guiWaitLogged) {
-          Log 'DSH 桌面版 GUI 正在运行：不接管 8642（它更新/重启时端口本来就会断一会儿）'
-          $script:guiWaitLogged = $true
-        }
-        $notListeningRounds = 0
-        Start-Sleep -Seconds 8
-        continue
-      }
-      $script:guiWaitLogged = $false
+      # 2026-11-18 回滚说明：这里曾经加过一段"看到桌面版 GUI 在跑就不接管 8642"的保护，
+      # 起因是误判（当时以为 GUI 抢 8642 导致 Web authentication failed）。
+      # 真实根因是 product.config.local.json 把 enableDsh 覆盖成 true、且 DSH 重装后 dsh.cmd 路径变了。
+      # 而 DSH 桌面版重装后用的是**随机端口**（实测 51064），跟轻屏的 8642 根本不冲突 ——
+      # 那段保护不仅没用，还会让"轻屏自己起的 DSH web 挂了也不重启"。已删除。
       # 端口断开先别急着拉起来：应用退出/更新时端口本来就是断的。
       # 连续 $notListeningGrace 轮都不通，才认定真的挂了。
       $notListeningRounds++

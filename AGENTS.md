@@ -191,7 +191,7 @@ cd D:\download\办共\phone-access-product
 | **旧版本不删**（`36359eee`） | 旧 Release 保留为存档（标题标「旧版归档」），`/releases/latest` 只指最新；有已知漏洞的版本在官网标「已停止提供下载」。 |
 | **只有一份配置是权威**（`E12`） | 全仓有 **23 份** `product.config.json` 副本（`.backups/`、`.release/`、`.selfuse/`、`dist/*`…）。**生效的只有 `%LOCALAPPDATA%\PhoneAccess\product.config.json`**。改完用 `GET /config-info?k=` 对 `file` 与 `live`。 |
 | **本机覆盖文件会让开关"改了不生效"**（2026-11-18 实测） | `product.config.local.json` 的键会**覆盖** `product.config.json`。这次它把 `enableDsh` 覆盖成 `true`（11-04 留下的），于是守护每 2 分钟启动一个命令行版 DSH 抢 8642，桌面版 GUI 启动就报 `Web authentication failed` —— 排查时主配置明明是 `false`，白查了很久。**改任何开关前先 `Test-Path product.config.local.json`。** |
-| **守护进程不许抢 DSH 的 8642**（2026-11-18 实测） | `supervise.ps1` 原来只等 16 秒就重启 DSH。用户更新桌面版时端口断几十秒 → 守护抢先拉起命令行版 CLI 占住 8642 → GUI 更新完启动时 `Web authentication failed` → 用户以为"打不开"。<br>已改：①看到**桌面版 GUI**（`DeepSeek Harness.exe` 且命令行**不含** `--expose-internals`）在跑 → 完全不接管 8642；②宽限 2 轮 → **8 轮（约 64 秒）**。<br>另：`enableDsh=false` 时整段跳过（方案甲），所以这类问题只会在 `enableDsh=true` 时出现。 |
+| **守护进程与 DSH 端口的关系（已更正）** | 2026-11-18 我先误判成"守护抢 8642"，加了一段"看到 GUI 在跑就不接管"的保护 —— **后来证明是误判，已回滚删除**。<br>真相：①`Web authentication failed` 的根因是 `product.config.local.json` 把 `enableDsh` 覆盖成 true + DSH 重装后 `dsh.cmd` 路径失效；②新版 DSH 桌面版用**随机端口**（实测 51064），与轻屏的 8642 不冲突。<br>**保留的改动**：宽限 2 轮 → **8 轮（约 64 秒）**，这个是对的（更新时端口断几十秒属正常）。 |
 | **不要几分钟内反复重启 screen-server**（`E47`） | `capture.exe` 是**单实例命名管道**（`capture.cs:81`），旧进程的半开连接会把管道占死 → 永久无帧。卡住时正确顺序：**停 capture → `/restart-service` → `start-screen.ps1 -Quiet`**。 |
 | **重启用 `POST /restart-service`，不要 `/offline/on`**（`E46`） | `/offline/on` 会把 `screen.offline` 写成 true（用户多次发现"离线模式自己开了"）。`/restart-service` 需密钥；`/offline/on` 会把配置改坏。 |
 | **打包取的是生产目录的二进制**（`E53`） | `pack.ps1:24` 从 `%LOCALAPPDATA%\PhoneAccess` 取，**不是从 `app\`**。改完 `.cs` 的正确顺序：编译 → 部署到生产 → 打包。只放回 `app\` 不会进包。 |
@@ -387,6 +387,27 @@ cd D:\download\办共\phone-access-product
 3. 去掉 `_avgDraw > 0` 这个前提（0 帧是"吃不下"的最强证据）。
 
 **验证**：部署后重进 APP，画面正常、帧率回到 **90**（修复前卡在 60）。
+
+---
+## 12.6 事故复盘：我改配置把用户环境搞坏了（2026-11-18）
+
+**后果**：用户打不开 DSH 桌面版、手机连不上轻屏，最后只能**卸载重装 DSH** 才恢复。
+
+**我做的错事**：把 product.config.local.json 里的 `enableDsh` 从 `true` 改成 `false`。
+那个文件是用户 11-04 亲手设的"方案乙"（注释写得很清楚："让这台机器走方案乙（手机可开 DSH 控制台）"）。
+改掉之后守护不再启动 DSH web(8642)，**也不再启动 tunnel-proxy 门** → 手机完全连不上。
+
+**叠加因素**（不是我造成，但让我判断失误）：用户当天把 DSH 重装到了 `C:\Users\ccj\AppData\Local\Programs\DeepSeek Harness`（原来 `D:\deepseek` 已被删）。守护脚本搜 dsh.cmd 的顺序是「配置 → 产品自带 runtime → PATH」，**不去 Programs 找** → 即使把 enableDsh 改回 true 也会报错退出。
+
+**恢复动作**（已验证）：
+1. 从 `product.config.local.json.bak-20261118` 恢复原版（`enableDsh: true`）；
+2. 在 `product.config.json` 填 `runtime.dshPath` = 新路径的 dsh.cmd；
+3. 跑 `start-phone-access.ps1 -Quiet` → 8642 DSB web / 门 / 画面全部起来。
+
+**铁律（新增）**：
+- **改任何配置项前，先搞清楚"这个值是谁设的、为什么这么设"**。`product.config.local.json` 属于**用户本机设定**，默认**不许动**；要动必须先问。
+- **改配置后必须做端到端验证**：本机 loopback + tailnet IP **两条路都要通**，只测一条会漏掉"门没起来"。
+- **改完 DSH 安装位置/版本后，第一件事是检查 `runtime.dshPath`**，否则守护找不到 dsh.cmd。
 
 ---
 ## 13. 审计记录
