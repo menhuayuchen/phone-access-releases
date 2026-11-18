@@ -224,6 +224,23 @@ if (!H) {
       else bad('端到端 WS 首帧', `连 init 都没拿到（${res.why}）`);
     } catch (e) { skp('端到端 WS 首帧', 'ws 模块不可用：' + e.message); }
   }
+
+  // ⑪ 关键帧间隔（GOP）—— 2026-11-18 加的断言：GOP 被从 2s 改成 8s 时，
+  // "编译成功"完全看不出问题，但会同时触发"最小化变慢 + 花屏恢复慢"。所以让机器查。
+  if (SKIP_WS) skp('关键帧间隔(GOP)', '--no-ws 跳过');
+  else if (!has('gop')) skp('关键帧间隔(GOP)', '未加 --gop（改过编码参数时务必加）');
+  else {
+    try {
+      const { execFileSync } = await import('node:child_process');
+      const { fileURLToPath } = await import('node:url');
+      const here = fileURLToPath(new URL('.', import.meta.url));
+      execFileSync(process.execPath, [here + 'check-gop.cjs', '14'], { encoding: 'utf8', stdio: 'pipe' });
+      ok('关键帧间隔(GOP)', '≈2s（实测，符合预期）');
+    } catch (e) {
+      const tail = String((e.stdout || '') + (e.stderr || '')).split('\n').filter(Boolean).slice(-2).join(' | ');
+      bad('关键帧间隔(GOP)', tail || 'GOP 检查失败');
+    }
+  }
 }
 
 // ───────────────────────────── 汇总 ─────────────────────────────
