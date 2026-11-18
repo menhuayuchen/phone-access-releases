@@ -1226,7 +1226,14 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
       if (!h264AnyViewer()) { h264AbrReset(); return; }
       const now = Date.now();
       const ceiling = Math.max(3000, Number(H264_KBPS) || 0);   // 上限 = 用户/配置设的值
-      const floor = Math.max(2000, Math.round(ceiling * 0.3));  // 下限：别压成马赛克
+      // 2026-11-18（用户实测"流量下浏览器很卡、APP 端还好"→ 定位到两个原因）：
+      // ① 两端的档位记忆不同：浏览器 2368×1480(3.5M 像素) / APP 1920×1200(2.3M 像素)，
+      //    同样带宽下浏览器要多扛 52% 像素 → 更容易卡（这是"同一网络两端表现不同"的直接原因）。
+      // ② 地板太高：原来 floor = 上限×0.3（50M 就是 **15000kbps**）。实测手机切移动数据后
+      //    ABR 降到 15000 就停住，而 gap/wsDrops 仍在涨 → 15Mbps 移动网络照样扛不住。
+      // 改成 ×0.1（50M → 5000kbps ≈ 5Mbps），弱网时才真能降到"能跑"的码率。
+      // 代价：低码率下 2368 会很糊 —— 但"糊但流畅"远好于"清晰但卡死"。
+      const floor = Math.max(2000, Math.round(ceiling * 0.1));  // 下限：要能适应移动网络，但别压成马赛克
       const apply = (next, why) => {
         const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
         if (v === ABR.kbps) return;
