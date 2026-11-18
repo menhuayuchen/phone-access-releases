@@ -457,7 +457,7 @@ function deviceApplyCaps() {
 // 规则（保守）：连续 2 次"有会话但 8 秒没帧"才降一档；稳定 120 秒没新失败才升回一档。
 const DEVPROF_FILE = join(HERE, 'device-profiles.json');
 const DEVPROF_FPS_STEPS = [120, 90, 60, 30];
-const DEVPROF_W_STEPS = [2560, 1920, 1600, 1280];
+const DEVPROF_W_STEPS = [2560, 2368, 2048, 1920, 1600, 1280];
 let DEVPROF = {};
 function devProfSave() {
   try { writeFileSync(DEVPROF_FILE, JSON.stringify({ v: 1, at: Date.now(), clients: DEVPROF }), 'utf8'); } catch { }
@@ -8495,6 +8495,11 @@ async function handler(req, res) {
         },
         auto: H264_AUTO,
         prof: _prof,
+        // 2026-11-18（收敛闭环·最后一环）：**这台设备实测过的上限**（device-profiles 的 cap.w，不含阶梯降档）。
+        // 为什么必须有：服务端 devProfNoteOk 已能把上限从 1920 提到 2368（实测稳定 120 秒），
+        // 但页面 `__devCapPick()` 的宽度只来自它自己的 isConfigSupported（报 1920）→ 闭环断在这里：
+        // 自动档依旧发 1920。页面拿到这个字段后取 max(探测值, provenW) 就能用上实测值。
+        provenW: (function () { try { const _p = DEVPROF[String(_gc || '').slice(0, 40)]; return _p && _p.cap ? (Number(_p.cap.w) || 0) : 0; } catch { return 0; } })(),
         // 2026-11-17：渲染路径开关（0=canvas 自绘 / 1=track→video），页面读到变化会自己重启视频通道
         ui: { track: H264_UI_TRACK },
         caps: { fps: fpsCap, kbps: kbpsCap, width: CAP_W, level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },

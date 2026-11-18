@@ -1440,6 +1440,11 @@ async function hqGet() {
   } catch (e) { return null; }
 }
 function hqApply(j) {
+  // 2026-11-18（收敛闭环·最后一环）：记下服务端给出的"这台设备实测过的上限"。
+  // 服务端 devProfNoteOk 能在实测稳定 120 秒后把上限从 1920 提到 2368，
+  // 但页面原本只信自己的 isConfigSupported（报 1920）→ 闭环断在页面这一侧。
+  // __devCapPick() 里会取 max(探测值, 这个值)，让"实测结论"真正生效。
+  try { if (j && Number(j.provenW) > 0) window.__paProvenW = Number(j.provenW); } catch (e0) { }
   // 2026-11-18：服务端可能把编码格式从 HEVC 切成 H.264（单设备回落），
   // 而 HUD 的模式徽标只在连接时写一次 —— 这里跟着状态刷新，别再显示错的格式。
   try {
@@ -3057,6 +3062,15 @@ function __devCapPick(capF, capK, capW) {
     var mx = (typeof __devCapEffectiveMax === 'function') ? __devCapEffectiveMax() : null;
     if (!mx) mx = d.max;
     if (!mx) return null;
+    // 2026-11-18（收敛闭环·最后一环）：**服务端实测过的上限优先**。
+    // 探测（isConfigSupported）偏保守：平板报 1920，但服务端记录里实测稳定跑过 2368。
+    // 服务端 /h264-quality 回包的 provenW 就是那个实测值；取两者较大，闭环才真正闭上。
+    try {
+      var _pw = Number(window.__paProvenW) || 0;
+      if (_pw > (Number(mx.w) || 0) && _pw <= 2560) {
+        mx = { w: _pw, h: Math.round(_pw * (Number(mx.h) > 0 && Number(mx.w) > 0 ? (Number(mx.h) / Number(mx.w)) : 0.625)), f: mx.f };
+      }
+    } catch (e4) { }
     var wMax = Number(capW) || 2560;
     var w = Math.min(Number(mx.w) || 1280, wMax);
     // 2026-11-17（实测上限）：自动档不会去撞 2560。
@@ -10882,7 +10896,7 @@ bindImg(img);
     // 高清串流（H.264）手动设置：分辨率/帧率/码率
     body += setSection('画质与流量',
       '<div style="display:flex;gap:14px;flex-wrap:wrap;color:#c9ccd1;font-size:12.5px;align-items:center">'
-      + '<label>分辨率 <select id="hqW" class="paSel"><option value="1280">1280</option><option value="1600">1600</option><option value="1920">1920</option><option value="2304">2304</option><option value="2368">2368（实测上限）</option><option value="2560">2560（很多设备解不动）</option></select></label>'
+      + '<label>分辨率 <select id="hqW" class="paSel"><option value="1280">1280</option><option value="1440">1440</option><option value="1600">1600</option><option value="1920">1920</option><option value="2048">2048</option><option value="2304">2304</option><option value="2368">2368（实测上限）</option><option value="2560">2560（很多设备解不动）</option></select></label>'
       + '<label>帧率 <select id="hqFps" class="paSel"><option value="30">30</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="240">240（需设备支持）</option></select></label>'
       + '<label>码率 <select id="hqKbps" class="paSel"><option value="8000">8 Mbps（≈3.4 GB/时）</option><option value="12000">12 Mbps（≈5.3 GB/时）</option><option value="15000">15 Mbps（≈6.7 GB/时）</option><option value="20000">20 Mbps（≈8.9 GB/时）</option><option value="30000">30 Mbps（≈13.4 GB/时）</option><option value="50000">50 Mbps（≈22.5 GB/时）</option><option value="80000">80 Mbps（≈36 GB/时）</option><option value="100000">100 Mbps（≈45 GB/时）</option></select></label>'
       + '<button id="hqAuto" title="全部自动/全部手动（等价于下面四个按钮）" style="display:none;background:#2a2d36;color:#c9ccd1;border:1px solid #3a3e4a;border-radius:9px;padding:7px 12px;font-size:12.5px;cursor:pointer">自动</button>'
@@ -12143,7 +12157,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.84';
+export const PAGE_VER = '2026-11-18.85';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
