@@ -8460,9 +8460,16 @@ async function handler(req, res) {
       // 并且把这次选择**写回配置文件**（2026-11-18 用户要求：设置面板里画质那一栏能直接改配置）。
       // 注意：不再有"让位 120 秒"—— 让位会让用户设的 50M 迟迟上不去，和"自适应"矛盾。
       try {
-        if (m.auto !== true) {
+        // 2026-11-18（"总是复现"根因之一）：**只有用户此刻主动改档才落盘**。
+        // 现场事故：服务端被临时降档到 30fps/8000kbps 后，页面按 HQMODE.pin 回放历史偏好，
+        // 这个回放带了 auto=0（看起来像"手动改档"）→ 服务端把**临时降档**写进 product.config.json →
+        // 从此永久 30fps/8000kbps，重启也回不来（配置被固化）。页面启动回放时必须带 persist:false。
+        if (m.auto !== true && m.persist !== false) {
           h264AbrReset();
           try { persistQualityToConfig.__cid = _dpcid; persistQualityToConfig('设置面板'); } catch { }
+        } else if (m.auto !== true && m.persist === false) {
+          // 不落盘，但仍然要把 ABR 重置（用户意图是"就用这个档位"）
+          h264AbrReset();
         }
       } catch { }
       // 2026-11-17（共享主流防篡改·现场实测）：**没有身份标识的请求不得降低画质**。

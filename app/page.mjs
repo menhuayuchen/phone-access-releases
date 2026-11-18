@@ -1519,7 +1519,7 @@ function _hqSay(t, c) {
 //   hqApplyMode(false, true )  帧率手选、码率自动
 //   hqApplyMode(false, false)  全手动
 // 帧率自动 = 按设备能力起步（≤120）并由自适应升降；码率自动 = AUTOQ 按丢包 6~20Mbps 调。
-async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
+async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
   HQMODE.autoFps = !!autoFps;
   HQMODE.autoKbps = !!autoKbps;
   // mode 只是内部状态：只有"两项都自动"才叫 auto；把 autoFps=true + autoKbps=false
@@ -1612,6 +1612,9 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps) {
   // 2026-11-14：改画质请求一律带 client（默认"全自动"以前不带 → 被服务端守卫拒绝，自动画质永远设不上）；
   // 第二路时 _qBody 会自动补 stream:2，只改自己那一路。
   var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps });
+  // 2026-11-18（"总是复现"根因之一）：启动时回放历史偏好 ≠ 用户此刻改档。
+  // 带 persist:false 让服务端**只改运行时不写配置文件** —— 否则临时降档会被固化成永久配置。
+  try { if (noPersist) body.persist = false; } catch (e) { }
   // 2026-11-16（P0-1）：**宽度也一起下发**（原来自动画质只管帧率/码率，宽度永远沿用上一次的
   // 2560 —— 平板设 2560 后反复黑屏重连的直接原因就在这里）。
   try {
@@ -1683,7 +1686,9 @@ async function hqModeBoot() {
     } catch (e0) { }
     if (HQMODE.pin) {
       // 用户固定过：按固定的组合启动（可能是全自动、也可能是某几项自动）
-      await hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps);
+      // 2026-11-18：这里**必须** noPersist=true —— 这是"回放历史偏好"，不是"用户此刻改档"。
+      // 不加的话，服务端临时降档后的值会被当成用户选择写进 product.config.json 并永久生效。
+      await hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps, true);
     } else {
       // 默认：全自动（每次打开都回到这个状态）
       HQMODE.autoFps = true; HQMODE.autoKbps = true;
@@ -12060,7 +12065,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.80';
+export const PAGE_VER = '2026-11-18.81';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
