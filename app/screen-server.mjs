@@ -616,6 +616,13 @@ function devProfNoteFail(cid, lastFrameMs) {
   p.fails = 0; p.okSince = 0;
   p.step = Math.min(8, (Number(p.step) || 0) + 1);
   p.lastStepDownAt = Date.now();
+  // 2026-11-18（S0 验证）：如果这次失败发生在"试探性提档"期间 → 把 cap 回滚到提档前的值。
+  // 否则 cap 会永远停在设备跑不动的档位（只加 step 不改 cap，step 自愈后又会撞一次）。
+  if (p.probeUp && p.capBefore) {
+    try { console.log('[devprof] ' + String(cid).slice(0, 24) + ' 试探失败 → cap 回滚到 ' + p.capBefore.w); } catch { }
+    p.cap = { w: Number(p.capBefore.w) || 1280, h: Number(p.capBefore.h) || 800, fps: Number(p.capBefore.fps) || 30 };
+    p.probeUp = 0; p.capBefore = null; p.probeUpSince = 0;
+  }
   devProfSave();
   const lim = devProfCeiling(cid);
   try {
@@ -673,6 +680,38 @@ function devProfNoteOk(cid) {
   } catch { }
   if (!(Number(p.step) > 0)) return;
   if (!p.okSince) { p.okSince = now; return; }
+  // 2026-11-18（S0 验证发现 · 重要）：**坏 cap 不会自愈**。
+  // 实测：把 cap 注入成 1280 后，宽度被压在 1280 —— 上面那段"实测提升"的条件是
+  // `curW > capW`，而宽度正是被 capW 压着的 → **永远不成立 → 死锁**。
+  // 所以必须额外给一条"试探性提档"路径：
+  //   · step=0（没降过档，说明当前档位是稳的）+ 稳定 ≥120 秒；
+  //   · cap 提**一档**（DEVPROF_W_STEPS 里往上一个），并记下 capBefore；
+  //   · 如果之后连续 2 次失败，devProfNoteFail 会把 cap 回滚（见那里）。
+  // 这样坏记忆最多 2 分钟就开始自己往上爬，而不是永久压死。
+  try {
+    const capW2 = Number(p.cap && p.cap.w) || 0;
+    const curW2 = Number(H264_W) || 0;
+    if (capW2 > 0 && curW2 > 0 && curW2 <= capW2 && (Number(p.step) || 0) === 0 && !p.probeUp) {
+      if (!p.probeUpSince) { p.probeUpSince = now; }
+      else if (now - Number(p.probeUpSince) >= 120000) {
+        const idx = DEVPROF_W_STEPS.indexOf(capW2);
+        const nextW = idx > 0 ? DEVPROF_W_STEPS[idx - 1] : 0;
+        if (nextW && nextW > capW2) {
+          p.capBefore = { w: capW2, h: Number(p.cap.h) || 0, fps: Number(p.cap.fps) || 0 };
+          p.cap.w = nextW;
+          p.cap.h = Math.round(nextW * ((Number(CAPTURE_H) / Number(CAPTURE_W)) || 0.625));
+          p.probeUp = 1;
+          p.probeUpSince = 0;
+          p.okSince = 0;
+          devProfSave();
+          try { console.log('[devprof] ' + String(cid).slice(0, 24) + ' 试探性提档 ' + capW2 + ' → ' + nextW + '（稳定 120s；若连败 2 次会自动回滚）'); } catch { }
+        }
+        p.probeUpSince = 0;
+      }
+    } else {
+      p.probeUpSince = 0;
+    }
+  } catch { }
   if (now - p.okSince < 120000) return;
   // 2026-11-17（防振荡）：刚降过档的 10 分钟内不自动升回 —— 否则"90fps 解不动 → 降 60 → 稳定 → 升 90
   // → 又解不动"会变成每几分钟卡一次的死循环。要升就等用户重新打开页面（页面会重新探测上报）。
