@@ -43,7 +43,11 @@ img, #img, #vid { -webkit-user-drag:none; user-drag:none; }
 input, textarea, select, [contenteditable="true"], #kbtext, #cmdtext, #cmdout {
   -webkit-user-select:text; user-select:text; -webkit-touch-callout:default; }
 body { margin:0; background:#0b0b0d; color:#c9ccd1; font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;
-       display:flex; flex-direction:column; height:100dvh; overflow:hidden; overscroll-behavior:none; }
+       /* 2026-11-18（UI 微调·用户要求"去掉上下黑边"）：
+          2026-11-08 改版后**没有 <header> 了**（顶栏是 #paTop 浮动胶囊 + #paDock 底部条，见 L91 注释）。
+          真正吃掉画面高度的是老的 #hint 那条说明文字（已删）+ #stage 原来还是 flex 子项。
+          现在 #stage 改成 fixed 铺满整屏 → 2560x1600(1.6) 屏放 2368x1480(1.6) 画面正好铺满，零黑边。 */
+       display:block; height:100dvh; overflow:hidden; overscroll-behavior:none; }
 header { display:flex; gap:6px; align-items:center; background:#15161a; flex-wrap:wrap;
          border-bottom:1px solid #24262b;
          padding: calc(6px + var(--sa-t)) calc(8px + var(--sa-r)) 6px calc(8px + var(--sa-l)); }
@@ -73,7 +77,7 @@ select { background:#24262b; color:#c9ccd1; border:1px solid #33363d; border-rad
 #blk b { color:#fff }
 #blk button { margin-left:8px; background:#ffe9e9; color:#7a1f1f; border:0; border-radius:7px;
               padding:5px 9px; font:inherit; font-weight:600; }
-#stage { flex:1; position:relative; overflow:hidden; background:#000; touch-action:none; }
+#stage { position:fixed; inset:0; overflow:hidden; background:#000; touch-action:none; }
 /* 2026-11-08：原「左边缘全屏按钮 #fsBtn」的整套定位 + body.fs 全屏模式样式已删除（功能已下线）。 */
 #img, #vid { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:none; background:#000; }
 #img.show, #vid.show { display:block; }
@@ -109,7 +113,7 @@ body.mini #stage { position:fixed; inset:0; flex:none; }
 @keyframes paRingOk { to { transform:scale(1.6); opacity:0; } }
 .cursorDot { position:absolute; width:10px; height:10px; margin:-5px 0 0 -5px; border-radius:50%;
              background:#ffd166; box-shadow:0 0 6px #000; pointer-events:none; z-index:7; display:none; }
-#hint { padding:5px 10px; color:#6b7079; font-size:12px; background:#101114; }
+#hint { display:none !important; }   /* 2026-11-18（UI 微调·用户要求）：底部操作说明常驻占一条，去掉 */
 #kbbar { position:absolute; left:0; right:0; bottom:0; z-index:9; display:none; gap:6px; padding:8px;
          background:#181a1f; border-top:1px solid #2b2e35; }
 #kbbar.on { display:flex; }
@@ -12174,7 +12178,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.86';
+export const PAGE_VER = '2026-11-18.88';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
