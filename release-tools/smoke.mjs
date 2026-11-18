@@ -241,6 +241,30 @@ if (!H) {
       bad('关键帧间隔(GOP)', tail || 'GOP 检查失败');
     }
   }
+
+  // ⑫ 自适应双向（ABR 降下去能不能升回来）—— 2026-11-18 加：用户要"能上下自适应"。
+  // 这条**必须查**：只降不升会"越用越糊"，而"升得太勤"会变成画质忽高忽低（振荡）。
+  // 耗时约 50 秒，所以默认不跑，要显式 --abr。
+  // 实现用 execFileSync（和 GOP 那项同模式）—— 曾经试过 ESM `import()` 中文路径下的 CJS，
+  // 结果 fetch 直接不可达（模块上下文问题），不值得踩。
+  if (SKIP_WS) skp('自适应双向(ABR)', '--no-ws 跳过');
+  else if (!has('abr')) skp('自适应双向(ABR)', '未加 --abr（改过 ABR / 码率逻辑时务必加，约 50 秒）');
+  else {
+    try {
+      const { execFileSync } = await import('node:child_process');
+      const { fileURLToPath } = await import('node:url');
+      const here = fileURLToPath(new URL('.', import.meta.url));
+      const out = execFileSync(process.execPath,
+        [here + 'abr-probe.cjs', '--hold', '10', '--pause', '6', '--after', '28'],
+        { encoding: 'utf8', stdio: 'pipe' });
+      const m = /\[OK\][^\n]*/.exec(out);
+      ok('自适应双向(ABR)', m ? m[0].replace(/^\s*\[OK\]\s*/, '') : '双向自适应正常');
+    } catch (e) {
+      const txt = String((e.stdout || '') + (e.stderr || ''));
+      const m = /\[FAIL\][^\n]*/.exec(txt);
+      bad('自适应双向(ABR)', m ? m[0].replace(/^\s*\[FAIL\]\s*/, '') : (txt || 'ABR 探针失败').slice(-160));
+    }
+  }
 }
 
 // ───────────────────────────── 汇总 ─────────────────────────────

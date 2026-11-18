@@ -1,110 +1,155 @@
 #!/usr/bin/env node
 /**
- * ABR 上下自适应探针
+ * ABR 上下自适应探针（可独立运行，也可被 smoke.mjs 导入）
  *
- * 目的：验证"网络差 → 降码率；网络恢复 → 自己爬回来"这条闭环是否真的工作，
- * 以及**会不会振荡**（升→卡→降→升）。
+ * 目的：验证"网络差 → 降码率；网络恢复 → 自己爬回来"，以及会不会振荡（升→卡→降→升）。
  *
- * 做法：
- *   1. 连 /ws-h264 正常读 12 秒（基线，应保持在上限附近）
- *   2. 把 socket 读停 8 秒 → 服务端发送缓冲涨 → 丢帧 → gap 计数上升 → ABR 应该降
- *   3. 恢复读取 → 应该连续 3 个窗口（15 秒）干净后才慢慢往上爬
- *   全程每 2 秒打印一次当前 kbps / gap / drop，最后给出判定。
+ * 重要（2026-11-18 踩过）：`/h264-status` 的 `kbps` 是**配置/请求上限**，
+ * `abrKbps` 才是 ABR 实际下发给编码器的值。只看前者会得出"ABR 没反应"的错误结论。
  *
- * 用法：node release-tools\abr-probe.cjs [--hold 12] [--pause 8] [--after 30]
+ * 独立运行：node release-tools\abr-probe.cjs [--hold 12] [--pause 8] [--after 32]
+ * 被导入：  const { runAbrProbe } = require('./release-tools/abr-probe.cjs');
+ *           const r = await runAbrProbe({ hold: 10, pause: 6, after: 28 });
+ *           // r = { ok, baseAvg, gMin, gMax, lastBack, flips, lines }
  */
 const fs = require('fs');
 const path = require('path');
 const { createRequire } = require('module');
 
 const DIR = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'PhoneAccess') : '';
-const req = createRequire(path.join(DIR, 'package.json'));
-const WebSocket = req('ws');
-const key = fs.readFileSync(path.join(DIR, 'screen.key'), 'utf8').trim();
+const NODE_DIR = path.join(DIR, 'runtime');
 
-const arg = (name, def) => {
-  const i = process.argv.indexOf('--' + name);
-  return i > 0 ? Number(process.argv[i + 1]) : def;
-};
-const HOLD = arg('hold', 12);
-const PAUSE = arg('pause', 8);
-const AFTER = arg('after', 30);
+function req(tryDir) {
+  // 优先用生产 runtime 的 node_modules（那里有 ws），退化到项目自身的
+  const bases = [tryDir, __dirname, path.join(__dirname, '..')];
+  for (const b of bases) {
+    try { return createRequire(path.join(b, 'package.json'))('ws'); } catch { }
+  }
+  try { return require('ws'); } catch { }
+  return null;
+}
 
-const st = async () => {
-  try {
-    const j = await (await fetch('http://127.0.0.1:8660/h264-status?k=' + encodeURIComponent(key))).json();
-    // 2026-11-18：`kbps` 是配置/请求上限，`abrKbps` 才是 ABR 实际下发给编码器的值。
-    // 探针必须看后者，否则会得出"ABR 没反应"的错误结论（我第一次就踩了这个）。
-    return { abr: Number(j.abrKbps) || 0, cfg: Number(j.kbps) || 0, w: j.width, fps: j.fps, gaps: j.wsGaps, drops: j.wsDrops };
-  } catch { return null; }
-};
+async function runAbrProbe(opts = {}) {
+  const HOLD = Number(opts.hold ?? 12);
+  const PAUSE = Number(opts.pause ?? 8);
+  const AFTER = Number(opts.after ?? 32);
+  const BASE = opts.base || 'http://127.0.0.1:8660';
+  const TIMEOUT_CAP = Number(opts.cap ?? 75);          // 安全上限：绝不无限等
+  const lines = [];
+  const say = (s) => { lines.push(s); if (opts.verbose) console.log(s); };
 
-const ws = new WebSocket('ws://127.0.0.1:8660/ws-h264?k=' + encodeURIComponent(key));
-ws.binaryType = 'arraybuffer';
-let frames = 0;
-ws.on('message', () => { frames++; });
-ws.on('error', (e) => console.log('  ws error: ' + e.message));
+  const WebSocket = req(NODE_DIR);
+  if (!WebSocket) return { ok: false, reason: '找不到 ws 模块', lines };
 
-const samples = [];
-const t0 = Date.now();
-const el = () => ((Date.now() - t0) / 1000).toFixed(0).padStart(3);
+  let key = '';
+  try { key = fs.readFileSync(path.join(DIR, 'screen.key'), 'utf8').trim(); } catch { }
+  if (!key) return { ok: false, reason: '读不到 screen.key', lines };
 
-(async () => {
-  console.log('');
-  console.log('  ABR 上下自适应探针');
-  console.log('  ' + '-'.repeat(96));
-  ws.on('open', () => {
-    console.log('  已连上 /ws-h264，正常读 ' + HOLD + ' 秒...');
-    setTimeout(() => {
-      // 制造背压：真停读，让服务端发送缓冲涨上去
-      try { ws._socket.pause(); } catch { }
-      console.log('  [' + el() + 's] **停读 ' + PAUSE + ' 秒**（制造 gap，ABR 应该降码率）');
+  const st = async () => {
+    try {
+      const j = await (await fetch(BASE + '/h264-status?k=' + encodeURIComponent(key))).json();
+      return { abr: Number(j.abrKbps) || 0, cfg: Number(j.kbps) || 0, w: j.width, fps: j.fps, gaps: j.wsGaps, drops: j.wsDrops };
+    } catch { return null; }
+  };
+
+  const first = await st();
+  if (!first) return { ok: false, reason: '服务端 /h264-status 不可达', lines };
+  if (!first.abr) return { ok: false, reason: 'abrKbps 为 0（ABR 未初始化：可能没有观众 / 不是原生编码器）', lines };
+
+  const samples = [];
+  const ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/ws-h264?k=' + encodeURIComponent(key));
+  ws.binaryType = 'arraybuffer';
+  let frames = 0;
+  ws.on('message', () => { frames++; });
+  ws.on('error', () => { });
+
+  const t0 = Date.now();
+  const el = () => String(((Date.now() - t0) / 1000) | 0).padStart(3);
+
+  const done = new Promise((resolve) => {
+    let opened = false;
+    ws.on('open', () => {
+      opened = true;
       setTimeout(() => {
-        try { ws._socket.resume(); } catch { }
-        console.log('  [' + el() + 's] **恢复读取**（观察它是否自己爬回来）');
-      }, PAUSE * 1000);
-    }, HOLD * 1000);
+        try { ws._socket.pause(); } catch { }
+        say('  [' + el() + 's] **停读 ' + PAUSE + ' 秒**（制造 gap）');
+        setTimeout(() => {
+          try { ws._socket.resume(); } catch { }
+          say('  [' + el() + 's] **恢复读取**（观察是否自己爬回来）');
+        }, PAUSE * 1000);
+      }, HOLD * 1000);
+    });
+
+    const timer = setInterval(async () => {
+      const s = await st();
+      if (!s) return;
+      const t = Date.now() - t0;
+      const mark = t < HOLD * 1000 ? '基线' : (t < (HOLD + PAUSE) * 1000 ? '卡住期' : '恢复期');
+      samples.push({ mark, abr: s.abr, cfg: s.cfg, gaps: s.gaps, drops: s.drops });
+      say('  [' + el() + 's] ' + mark.padEnd(6) + ' ABR=' + String(s.abr).padStart(6) + ' (配置 ' + s.cfg + ')  '
+        + s.w + '@' + s.fps + '  gap=' + s.gaps + '  drop=' + s.drops + '  帧=' + frames);
+    }, 2000);
+
+    const finish = () => {
+      clearInterval(timer);
+      try { ws.close(); } catch { }
+      resolve();
+    };
+    setTimeout(finish, (HOLD + PAUSE + AFTER) * 1000);
+    setTimeout(finish, TIMEOUT_CAP * 1000);   // 双保险
+    setTimeout(() => { if (!opened) finish(); }, 8000);   // 连不上也别卡死
   });
 
-  const timer = setInterval(async () => {
-    const s = await st();
-    if (!s) return;
-    const mark = (Date.now() - t0) < HOLD * 1000 ? '基线' : ((Date.now() - t0) < (HOLD + PAUSE) * 1000 ? '卡住期' : '恢复期');
-    samples.push({ t: ((Date.now() - t0) / 1000) | 0, ...s, mark });
-    console.log('  [' + el() + 's] ' + mark.padEnd(6) + ' ABR=' + String(s.abr).padStart(6) + ' (配置' + s.cfg + ')'
-      + '  ' + s.w + '@' + s.fps + '  gap累计=' + s.gaps + '  drop累计=' + s.drops + '  帧=' + frames);
-  }, 2000);
+  await done;
 
-  setTimeout(async () => {
-    clearInterval(timer);
-    try { ws.close(); } catch { }
-    console.log('  ' + '-'.repeat(96));
-    const base = samples.filter((x) => x.mark === '基线');
-    const back = samples.filter((x) => x.mark === '恢复期');
-    const avg = (a) => (a.length ? Math.round(a.reduce((p, c) => p + c.abr, 0) / a.length) : 0);
-    // 2026-11-18：判定要按**整段采样**，不能只看"卡住期"——
-    // 实测 ABR 是在"卡住结束后的第一个 5 秒窗口"才降的（gap 先出现、tick 才反应），
-    // 只卡住期会误判成"没降"。同理期末值不一定回基线（每次只 +8%/吃 1/4 差距）。
-    const all = samples.map((x) => x.abr).filter((v) => v > 0);
-    const gMin = all.length ? Math.min(...all) : 0;
-    const gMax = all.length ? Math.max(...all) : 0;
-    const baseAvg = avg(base);
-    const lastBack = back.length ? back[back.length - 1].abr : 0;
-    console.log('  基线均值      = ' + baseAvg + ' kbps');
-    console.log('  全程最低      = ' + gMin + ' kbps    ' + (gMin < baseAvg * 0.95
-      ? '✓ 降下来了（-' + Math.round((1 - gMin / Math.max(1, baseAvg)) * 100) + '%）' : '✗ 没降（ABR 没反应）'));
-    console.log('  全程最高      = ' + gMax + ' kbps');
-    console.log('  期末值        = ' + lastBack + ' kbps    ' + (lastBack > gMin * 1.05
-      ? '✓ 自己爬回来了（+' + Math.round((lastBack / Math.max(1, gMin) - 1) * 100) + '%）' : '✗ 没升回去'));
-    // 振荡检测：恢复期出现"升了又降"的次数
-    let flips = 0;
-    for (let i = 2; i < back.length; i++) {
-      const a = back[i - 1].abr - back[i - 2].abr;
-      const b = back[i].abr - back[i - 1].abr;
-      if (a > 0 && b < 0) flips++;
+  const base = samples.filter((x) => x.mark === '基线');
+  const back = samples.filter((x) => x.mark === '恢复期');
+  const avg = (a) => (a.length ? Math.round(a.reduce((p, c) => p + c.abr, 0) / a.length) : 0);
+  // 判定按**整段采样**：实测 ABR 是在"卡住结束后的第一个 5 秒窗口"才降的（gap 先出现、tick 才反应），
+  // 只统计"卡住期"会误判成"没降"。
+  const all = samples.map((x) => x.abr).filter((v) => v > 0);
+  if (!all.length) return { ok: false, reason: '采样为空（WS 没连上？）', lines };
+
+  const gMin = Math.min(...all);
+  const gMax = Math.max(...all);
+  const baseAvg = avg(base);
+  const lastBack = back.length ? back[back.length - 1].abr : 0;
+  let flips = 0;
+  for (let i = 2; i < back.length; i++) {
+    const a = back[i - 1].abr - back[i - 2].abr;
+    const b = back[i].abr - back[i - 1].abr;
+    if (a > 0 && b < 0) flips++;
+  }
+  const dropped = gMin < baseAvg * 0.95;
+  const recovered = lastBack > gMin * 1.05;
+  const stable = flips <= 1;
+
+  say('  基线均值 ' + baseAvg + '  全程最低 ' + gMin + '  期末 ' + lastBack + '  升后复降 ' + flips);
+  return {
+    ok: dropped && recovered && stable,
+    baseAvg, gMin, gMax, lastBack, flips,
+    dropped, recovered, stable,
+    reason: !dropped ? '没降（ABR 没反应）' : (!recovered ? '没升回去' : (!stable ? '在振荡' : '')),
+    lines,
+  };
+}
+
+module.exports = { runAbrProbe };
+
+if (require.main === module) {
+  const arg = (n, d) => { const i = process.argv.indexOf('--' + n); return i > 0 ? Number(process.argv[i + 1]) : d; };
+  console.log('');
+  console.log('  ABR 上下自适应探针（ABR=实际下发，配置=上限）');
+  console.log('  ' + '-'.repeat(100));
+  runAbrProbe({ hold: arg('hold', 12), pause: arg('pause', 8), after: arg('after', 32), verbose: true }).then((r) => {
+    console.log('  ' + '-'.repeat(100));
+    if (r.ok) {
+      console.log('  [OK] 双向自适应正常：降 ' + Math.round((1 - r.gMin / Math.max(1, r.baseAvg)) * 100) + '%，回升 +'
+        + Math.round((r.lastBack / Math.max(1, r.gMin) - 1) * 100) + '%，振荡 ' + r.flips + ' 次');
+    } else {
+      console.log('  [FAIL] ' + r.reason);
     }
-    console.log('  恢复期升后复降次数 = ' + flips + '    ' + (flips <= 1 ? '✓ 没有明显振荡' : '✗ 在振荡'));
     console.log('');
-    process.exit(0);
-  }, (HOLD + PAUSE + AFTER) * 1000);
-})();
+    process.exit(r.ok ? 0 : 1);
+  });
+}

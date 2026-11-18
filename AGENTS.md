@@ -86,12 +86,16 @@
 $node = "$env:LOCALAPPDATA\PhoneAccess\runtime\node.exe"
 cd D:\download\办共\phone-access-product
 
-# ① 一键体检（10 项，3 秒）
+# ① 一键体检（10 项，3 秒；2 项可选）
 & $node release-tools\smoke.mjs
 
 # ①b 改过编码参数时：加上 --gop 一起跑（11 项，17 秒）
 #     它连 WS 数关键帧，最大间隔 >3.5s 就报红（= GOP 被改长了）
 & $node release-tools\smoke.mjs --gop
+
+# ①c 改过码率 / ABR / 自适应时：再加 --abr（12 项，约 60 秒）
+#     它制造一次卡顿 → 验证"降下去能自己升回来"，并检查有没有**振荡**（升→卡→降→升）
+& $node release-tools\smoke.mjs --gop --abr
 
 # ② 改了 page.mjs：**两个检查器都要跑**（各管一件事，别只跑一个）
 & $node release-tools\check-page.mjs            # 模板完整性（反引号/`${}` 会截断整页）+ 整文件语法
@@ -148,6 +152,7 @@ cd D:\download\办共\phone-access-product
 | 产品方向与排期 | `docs/路线图-追平UU-2026-11-18.md` |
 | **完整历史坑字典**（57 条仍有效 / 27 条已过时 / 11 条疑点，逐条验证过） | `docs/调研-2026-11-18/E-历史坑审计.md` ← 本文只摘了最高频的，细节查这里 |
 | 音频链路诊断（单设备基线 / 多设备背压） | `release-tools\audio-probe.cjs`（单客户端，测间隔与缺口）<br>`release-tools\audio-multi-probe.cjs`（**两台同时听，一台故意卡住**，看服务端会不会丢块） |
+| 自适应双向诊断（降下去能不能升回来） | `release-tools\abr-probe.cjs`（也可 `smoke.mjs --abr` 一键跑）<br>⚠ 看 `abrKbps` 字段，不是 `kbps`（后者是配置上限，我第一次就因此误判 ABR 没反应） |
 | `docs/架构盘点.md`、`STATUS.md` | **已过期**（写于 page.mjs 1,095 行时代），行号全部失效，只能当背景 |
 
 ---
