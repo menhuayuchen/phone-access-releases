@@ -31,12 +31,21 @@ const PAUSE_AT = pi > 0 ? Number(process.argv[pi + 1] || 5) : 5;      // 第几�
 const mi = process.argv.indexOf('--pause-ms');
 const PAUSE_MS = mi > 0 ? Number(process.argv[mi + 1] || 4000) : 4000; // 卡多久
 
-function stat(n) { return { n, chunks: 0, gaps: [], last: 0, first: 0, maxBuf: 0, dropped: 0 }; }
+function stat(n) { return { n, chunks: 0, gaps: [], last: 0, first: 0, maxBuf: 0, dropped: 0, skips: 0, skipMs: 0 }; }
 
 function connect(label) {
   const s = stat(label);
   const ws = new WebSocket('ws://127.0.0.1:8660/ws-audio?k=' + encodeURIComponent(key));
-  ws.on('message', (buf) => {
+  ws.on('message', (buf, isBinary) => {
+    // 2026-11-18：服务端丢块后会发 {"type":"audio-skip","ms":N}，客户端据此清缓冲。
+    // 这里把它统计出来 —— 有 skip 通知 = 修复生效（不再"静默丢块"）。
+    if (!isBinary) {
+      try {
+        const m = JSON.parse(String(buf));
+        if (m && m.type === 'audio-skip') { s.skips++; s.skipMs += Number(m.ms) || 0; return; }
+      } catch { }
+      return;
+    }
     const now = Date.now();
     if (!s.first) s.first = now; else s.gaps.push(now - s.last);
     s.last = now; s.chunks++;
@@ -66,7 +75,7 @@ setTimeout(async () => {
     const p95 = g[Math.floor(g.length * 0.95)] || 0;
     const mx = g[g.length - 1] || 0;
     const big = c.gaps.filter((x) => x > 40).length;
-    return `  ${c.n.padEnd(13)} 块=${String(c.chunks).padStart(4)}  间隔 p50=${p50}ms p95=${p95}ms max=${mx}ms  >40ms 缺口=${big}  峰值缓冲=${Math.round(c.maxBuf / 1024)}KB`;
+    return `  ${c.n.padEnd(13)} 块=${String(c.chunks).padStart(4)}  间隔 p50=${p50}ms p95=${p95}ms max=${mx}ms  >40ms 缺口=${big}  峰值缓冲=${Math.round(c.maxBuf / 1024)}KB  skip 通知=${c.skips} 次/共 ${c.skipMs}ms`;
   };
   console.log('');
   console.log('  多设备音频探针（' + SECS + 's，B 在第 ' + PAUSE_AT + 's 卡 ' + PAUSE_MS + 'ms）');

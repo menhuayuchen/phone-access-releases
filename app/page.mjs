@@ -5362,7 +5362,20 @@ async function startPcmAudio() {
           Promise.race([audioCtx.resume().catch(() => { }), new Promise((r) => setTimeout(r, 700))]);
         }
         audioWs.onmessage = (ev) => {
-          if (typeof ev.data === 'string') return;
+          if (typeof ev.data === 'string') {
+            // 2026-11-18（爆音修复·用户实测"偶尔爆音、像堆在一起"）：服务端丢块后会通知
+            // {"type":"audio-skip","ms":N}。收到就把 worklet 的缓冲清到最新（它本来就支持 reset）。
+            // 不清的后果：旧数据继续播（连续欠载 → 咔哒），新数据又不断进来（堆在一起），
+            // 而且时间轴已经跳了 N ms，客户端不知道 → 永久音画不同步。
+            try {
+              const _m = JSON.parse(ev.data);
+              if (_m && _m.type === 'audio-skip') {
+                try { node.port.postMessage({ reset: true }); } catch (e1) { }
+                if (window.__pcm) window.__pcm.skips = (Number(window.__pcm.skips) || 0) + 1;
+              }
+            } catch (e0) { }
+            return;
+          }
           if (window.__pcm) window.__pcm.chunks++;
           const i16 = new Int16Array(ev.data);
           const f32 = new Float32Array(i16.length);
@@ -5464,7 +5477,18 @@ async function startPcmAudio() {
       Promise.race([audioCtx.resume().catch(() => {}), new Promise((r) => setTimeout(r, 700))]);
     }
     audioWs.onmessage = (ev) => {
-      if (typeof ev.data === 'string') return;      // 头信息
+      if (typeof ev.data === 'string') {
+        // 2026-11-18（爆音修复）：同 Worklet 路径 —— 服务端丢块后通知时间轴跳变，
+        // 这里直接把环形缓冲清到最新，避免"连续欠载咔哒 + 新旧数据堆在一起"。
+        try {
+          const _m = JSON.parse(ev.data);
+          if (_m && _m.type === 'audio-skip') {
+            try { pcmReset(); } catch (e1) { }
+            if (window.__pcm) window.__pcm.skips = (Number(window.__pcm.skips) || 0) + 1;
+          }
+        } catch (e0) { }
+        return;      // 头信息 / 控制帧
+      }
       if (window.__pcm) window.__pcm.chunks++;
       const i16 = new Int16Array(ev.data);
       let f32;
@@ -12119,7 +12143,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.83';
+export const PAGE_VER = '2026-11-18.84';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

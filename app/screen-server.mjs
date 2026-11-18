@@ -4064,9 +4064,29 @@ function audioPush(pcm) {
   for (const ws of audioClients) {
     if (ws.readyState !== 1) continue;
     // 2026-11-17（爆音）：原来是 256KB ≈ 1.37 秒音频 —— 触发时一次性丢掉 1.37 秒，
-    // 听感就是一声很响的"咔"。降到 64KB（≈340ms）后它只在真卡住时才动，
-    // 而且客户端环形缓冲会把这 340ms 慢慢吃掉，不会有整段断口。
-    if (ws.bufferedAmount > 64 * 1024) { audioDropChunks++; continue; }
+    // 听感就是一声很响的"咔"。降到 64KB（≈340ms）后它只在真卡住时才动。
+    if (ws.bufferedAmount > 64 * 1024) {
+      audioDropChunks++;
+      // 2026-11-18（爆音修复·用户实测"偶尔爆音、像堆在一起"）：
+      // 丢块时**必须主动告诉客户端"时间轴跳了"**。原来只是 `continue`（静默丢）：
+      //   · 客户端以为音频是连续的，会一直按顺序播 → 永久音画不同步；
+      //   · 它自己攒着的旧数据又会被连续欠载吃掉 → 听感就是"连续咔哒 / 堆在一起"。
+      // 现在：累计丢掉多少毫秒，每 200ms 最多通知一次，客户端收到后把缓冲清到最新
+      //（worklet 的 `reset` / 页面的 `pcmReset`），代价变成"一次短暂静音"。
+      ws.__dropMs = (Number(ws.__dropMs) || 0) + 10;      // 每块 = 10ms
+      const _now = Date.now();
+      if (!ws.__dropNoteAt || _now - Number(ws.__dropNoteAt) > 200) {
+        try { ws.send(JSON.stringify({ type: 'audio-skip', ms: ws.__dropMs })); } catch { }
+        ws.__dropNoteAt = _now;
+        ws.__dropMs = 0;
+      }
+      continue;
+    }
+    // 恢复正常：还剩没通知完的丢块，先补一条再继续发 PCM（避免客户端漏掉这次跳变）
+    if (Number(ws.__dropMs) > 0) {
+      try { ws.send(JSON.stringify({ type: 'audio-skip', ms: ws.__dropMs })); } catch { }
+      ws.__dropMs = 0;
+    }
     try { ws.send(pcm, { binary: true }); } catch { }
   }
 }
