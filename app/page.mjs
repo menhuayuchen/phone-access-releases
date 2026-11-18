@@ -3009,6 +3009,23 @@ function paWsCapW() {
   try {
     var v = Number(localStorage.getItem(PA_WS_CAP_KEY) || 0);
     if (!(v >= 640)) return 0;
+    // 2026-11-18（修"双记忆不同步"—— S0 验证当场抓到）：
+    // 把服务端记忆恢复成 2368 后，页面顶栏**仍然显示 1600×1000·30fps**，
+    // 因为本地 localStorage 还记着"1600 曾经失败过"，而 paWsCapW() 根本不知道
+    // 服务端已经有更权威的证据（provenW = 连续出帧 120 秒的实测上限）。
+    // 规则：**服务端说能跑更高 → 直接采纳并覆盖本地**。
+    // 理由：服务端的证据是"120 秒连续出帧"，比本地"一次失败"可靠得多；
+    // 而且不这样做，用户永远看不到"其实能跑更高"，只会觉得"画质怎么一直这么低"。
+    try {
+      var pw = Number(window.__paProvenW) || 0;
+      if (pw > v) {
+        try {
+          localStorage.setItem(PA_WS_CAP_KEY, String(pw));
+          localStorage.removeItem(PA_WS_CAP_KEY + '.meta');   // 服务端已证清白，本地失败记录作废
+        } catch (e0) { }
+        return pw;
+      }
+    } catch (e9) { }
     // 2026-11-18（收敛闭环·关键）：记忆必须能**自我恢复**，否则一次失败就把设备永久压在低档
     // ——这正是"明明能跑更高却一直上不去"的根源。
     // 规则（保守）：30 分钟没有新的失败、且累计失败 < 3 次 → 抬回**一档**（逐档恢复，不一次跳到顶）。
@@ -12157,7 +12174,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.85';
+export const PAGE_VER = '2026-11-18.86';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
