@@ -255,14 +255,43 @@ if (!H) {
       const { fileURLToPath } = await import('node:url');
       const here = fileURLToPath(new URL('.', import.meta.url));
       const out = execFileSync(process.execPath,
-        [here + 'abr-probe.cjs', '--hold', '10', '--pause', '6', '--after', '28'],
+        // hold 25 秒：先让 ABR 从底部（floor）爬回来一次，否则"降无可降"会被误判成没反应。
+        // pause 10 秒：缓冲要涨过 64KB 才计 gap，8 秒常顶不爆。
+        [here + 'abr-probe.cjs', '--hold', '25', '--pause', '10', '--after', '20'],
         { encoding: 'utf8', stdio: 'pipe' });
       const m = /\[OK\][^\n]*/.exec(out);
       ok('自适应双向(ABR)', m ? m[0].replace(/^\s*\[OK\]\s*/, '') : '双向自适应正常');
     } catch (e) {
       const txt = String((e.stdout || '') + (e.stderr || ''));
-      const m = /\[FAIL\][^\n]*/.exec(txt);
-      bad('自适应双向(ABR)', m ? m[0].replace(/^\s*\[FAIL\]\s*/, '') : (txt || 'ABR 探针失败').slice(-160));
+      // 探针在"环境不干净"（ABR 贴底、别的设备在制造持续卡顿）时返回 exit 2 + [SKIP]，
+      // 这时不该算体检失败 —— 否则一台网络差的设备连着就会让别人发版前体检变红。
+      const mSkip = /\[SKIP\][^\n]*/.exec(txt);
+      const mFail = /\[FAIL\][^\n]*/.exec(txt);
+      if (mSkip) skp('自适应双向(ABR)', mSkip[0].replace(/^\s*\[SKIP\]\s*/, ''));
+      else bad('自适应双向(ABR)', mFail ? mFail[0].replace(/^\s*\[FAIL\]\s*/, '') : (txt || 'ABR 探针失败').slice(-160));
+    }
+  }
+
+  // ⑬ 静止 CPU（路线图 A1 收尾）—— 2026-11-18 加。
+  // AGENTS §2 记录了"capture 0.01 + server 0.03 核，优于 UU 的 0.10"，但**没有机制防它回归**；
+  // 2026-11 就出过"静止 4.53 核（是 UU 的 45 倍）"的事故。耗时约 11 秒，默认不跑，要 --cpu。
+  if (!has('cpu')) skp('静止 CPU', '未加 --cpu（改过采集/编码/渲染逻辑时加，约 11 秒）');
+  else {
+    try {
+      const { execFileSync } = await import('node:child_process');
+      const { fileURLToPath } = await import('node:url');
+      const here = fileURLToPath(new URL('.', import.meta.url));
+      const out = execFileSync(process.execPath, [here + 'cpu-probe.cjs', '--json'], { encoding: 'utf8', stdio: 'pipe' });
+      const r = JSON.parse(String(out).trim().split('\n').pop());
+      ok('静止 CPU', r.total + ' 核（阈值 ' + r.limit + '；记录值 capture 0.01 + server 0.03，UU 0.10）');
+    } catch (e) {
+      let detail = 'CPU 探针失败';
+      try {
+        const txt = String((e.stdout || '')),
+          r = JSON.parse(txt.trim().split('\n').pop());
+        detail = r.reason || ('合计 ' + r.total + ' 核，超过阈值 ' + r.limit);
+      } catch { }
+      bad('静止 CPU', detail);
     }
   }
 }

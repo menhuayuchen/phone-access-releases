@@ -93,9 +93,14 @@ cd D:\download\办共\phone-access-product
 #     它连 WS 数关键帧，最大间隔 >3.5s 就报红（= GOP 被改长了）
 & $node release-tools\smoke.mjs --gop
 
-# ①c 改过码率 / ABR / 自适应时：再加 --abr（12 项，约 60 秒）
+# ①c 改过码率 / ABR / 自适应时：再加 --abr（12 项，约 90 秒）
 #     它制造一次卡顿 → 验证"降下去能自己升回来"，并检查有没有**振荡**（升→卡→降→升）
+#     注：如果别的设备正连着且网络差，ABR 会贴在底部爬不起来 —— 这时探针返回 SKIP 而不是 FAIL
 & $node release-tools\smoke.mjs --gop --abr
+
+# ①d 改过采集 / 编码 / 渲染逻辑时：加 --cpu（13 项，约 11 秒）
+#     AGENTS §2 记录静止 0.04 核（优于 UU 0.10），但 2026-11 出过"静止 4.53 核"事故，必须有断言
+& $node release-tools\smoke.mjs --gop --abr --cpu
 
 # ② 改了 page.mjs：**两个检查器都要跑**（各管一件事，别只跑一个）
 & $node release-tools\check-page.mjs            # 模板完整性（反引号/`${}` 会截断整页）+ 整文件语法
@@ -153,6 +158,8 @@ cd D:\download\办共\phone-access-product
 | **完整历史坑字典**（57 条仍有效 / 27 条已过时 / 11 条疑点，逐条验证过） | `docs/调研-2026-11-18/E-历史坑审计.md` ← 本文只摘了最高频的，细节查这里 |
 | 音频链路诊断（单设备基线 / 多设备背压） | `release-tools\audio-probe.cjs`（单客户端，测间隔与缺口）<br>`release-tools\audio-multi-probe.cjs`（**两台同时听，一台故意卡住**，看服务端会不会丢块） |
 | 自适应双向诊断（降下去能不能升回来） | `release-tools\abr-probe.cjs`（也可 `smoke.mjs --abr` 一键跑）<br>⚠ 看 `abrKbps` 字段，不是 `kbps`（后者是配置上限，我第一次就因此误判 ABR 没反应） |
+| 静止 CPU 断言（路线图 A1） | `release-tools\cpu-probe.cjs`（`smoke.mjs --cpu` 调它）<br>阈值 0.15 核；实测 0.012~0.022 |
+| 弱网音频量化（代替人耳） | `release-tools\audio-weaknet-probe.cjs` —— 周期卡顿下算**静音占比**（卡 37.5% 时间 → 静音 6.9%） |
 | `docs/架构盘点.md`、`STATUS.md` | **已过期**（写于 page.mjs 1,095 行时代），行号全部失效，只能当背景 |
 
 ---

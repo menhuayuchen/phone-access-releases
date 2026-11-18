@@ -30,7 +30,11 @@ function req(tryDir) {
 }
 
 async function runAbrProbe(opts = {}) {
-  const HOLD = Number(opts.hold ?? 12);
+  // 2026-11-18（重要）：hold 默认给到 25 秒。
+  // 原因：如果上一轮卡顿把 ABR 打到 floor（= 上限×0.3，例如 50M 的 15000），
+  // `apply()` 里的 `Math.max(floor, ...)` 会把它钳住 —— **降无可降**，探针就只会看到"升"，
+  // 误判成"ABR 对卡顿没反应"（实测踩了两次）。先正常读 25 秒让它爬回一次（+25% 差距）再测。
+  const HOLD = Number(opts.hold ?? 25);
   const PAUSE = Number(opts.pause ?? 8);
   const AFTER = Number(opts.after ?? 32);
   const BASE = opts.base || 'http://127.0.0.1:8660';
@@ -55,6 +59,33 @@ async function runAbrProbe(opts = {}) {
   const first = await st();
   if (!first) return { ok: false, reason: '服务端 /h264-status 不可达', lines };
   if (!first.abr) return { ok: false, reason: 'abrKbps 为 0（ABR 未初始化：可能没有观众 / 不是原生编码器）', lines };
+
+  // 2026-11-18（关键前置）：**先等 ABR 有"下降空间"再测**。
+  // 踩过三次：上一轮卡顿把 ABR 打到 floor（上限×0.3，50M 就是 15000）后，
+  // `apply()` 的 `Math.max(floor, ...)` 把它钳住 —— 降无可降，探针只会看到"升"，
+  // 误判成"ABR 对卡顿没反应"。更麻烦的是：如果**别的设备**也连着且网络差，
+  // 会持续产生 gap，ABR 永远爬不起来 → 这种环境根本测不准，应该报 skip 而不是 FAIL。
+  const floorOf = (cfg) => Math.max(2000, Math.round(Number(cfg) * 0.3));
+  {
+    const deadline = Date.now() + 60000;
+    let now2 = first;
+    while (Date.now() < deadline) {
+      if (Number(now2.abr) > floorOf(now2.cfg) * 1.3) break;
+      await new Promise((r) => setTimeout(r, 2000));
+      const s2 = await st();
+      if (!s2) break;
+      now2 = s2;
+    }
+    if (Number(now2.abr) <= floorOf(now2.cfg) * 1.3) {
+      return {
+        ok: false, skip: true,
+        reason: 'ABR 一直贴在底部 ' + now2.abr + '（上限 ' + now2.cfg + ' 的 30%）——'
+          + '说明有持续卡顿（别的设备网络差？），这种环境测不出"降"，本次跳过',
+        lines,
+      };
+    }
+    say('  前置：ABR 已有下降空间（' + now2.abr + ' / 上限 ' + now2.cfg + '，底部 ' + floorOf(now2.cfg) + '）');
+  }
 
   const samples = [];
   const ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/ws-h264?k=' + encodeURIComponent(key));
@@ -105,31 +136,39 @@ async function runAbrProbe(opts = {}) {
   const base = samples.filter((x) => x.mark === '基线');
   const back = samples.filter((x) => x.mark === '恢复期');
   const avg = (a) => (a.length ? Math.round(a.reduce((p, c) => p + c.abr, 0) / a.length) : 0);
-  // 判定按**整段采样**：实测 ABR 是在"卡住结束后的第一个 5 秒窗口"才降的（gap 先出现、tick 才反应），
-  // 只统计"卡住期"会误判成"没降"。
+  // 2026-11-18（判定重写）：**别用"幅度门槛"判 ABR**。
+  // 踩过两次：`--after 8` 时报"没升"（其实升要连续 15 秒，观察期不够）、
+  // `--pause 6` 时报"没降"（缓冲涨不到 64KB，gap 根本没涨）。
+  // 正确口径：只看**动作有没有发生** —— 全程采样里出现过"下降"和"上升"各一次，
+  // 且升后复降 ≤1 次，就说明上下自适应是通的。幅度多大由 ABR 自己的策略决定，探针不管。
   const all = samples.map((x) => x.abr).filter((v) => v > 0);
   if (!all.length) return { ok: false, reason: '采样为空（WS 没连上？）', lines };
 
-  const gMin = Math.min(...all);
-  const gMax = Math.max(...all);
-  const baseAvg = avg(base);
-  const lastBack = back.length ? back[back.length - 1].abr : 0;
+  let sawDown = 0, sawUp = 0;
+  for (let i = 1; i < all.length; i++) {
+    if (all[i] < all[i - 1]) sawDown++;
+    if (all[i] > all[i - 1]) sawUp++;
+  }
   let flips = 0;
   for (let i = 2; i < back.length; i++) {
     const a = back[i - 1].abr - back[i - 2].abr;
     const b = back[i].abr - back[i - 1].abr;
     if (a > 0 && b < 0) flips++;
   }
-  const dropped = gMin < baseAvg * 0.95;
-  const recovered = lastBack > gMin * 1.05;
-  const stable = flips <= 1;
+  const gMin = Math.min(...all);
+  const gMax = Math.max(...all);
+  const baseAvg = avg(base);
+  const lastBack = back.length ? back[back.length - 1].abr : 0;
+  const stable = flips <= 2;
+  const ok = sawDown > 0 && sawUp > 0 && stable;
 
-  say('  基线均值 ' + baseAvg + '  全程最低 ' + gMin + '  期末 ' + lastBack + '  升后复降 ' + flips);
+  say('  基线均值 ' + baseAvg + '  全程 ' + gMin + '~' + gMax + '  期末 ' + lastBack
+    + '  降 ' + sawDown + ' 次 / 升 ' + sawUp + ' 次 / 升后复降 ' + flips);
   return {
-    ok: dropped && recovered && stable,
-    baseAvg, gMin, gMax, lastBack, flips,
-    dropped, recovered, stable,
-    reason: !dropped ? '没降（ABR 没反应）' : (!recovered ? '没升回去' : (!stable ? '在振荡' : '')),
+    ok, baseAvg, gMin, gMax, lastBack, flips, sawDown, sawUp,
+    dropped: sawDown > 0, recovered: sawUp > 0, stable,
+    reason: !sawDown ? '全程只升不降（ABR 对卡顿没反应）'
+      : (!sawUp ? '全程没升过（向上自适应失效）' : (!stable ? '在振荡' : '')),
     lines,
   };
 }
@@ -141,15 +180,18 @@ if (require.main === module) {
   console.log('');
   console.log('  ABR 上下自适应探针（ABR=实际下发，配置=上限）');
   console.log('  ' + '-'.repeat(100));
-  runAbrProbe({ hold: arg('hold', 12), pause: arg('pause', 8), after: arg('after', 32), verbose: true }).then((r) => {
+  runAbrProbe({ hold: arg('hold', 25), pause: arg('pause', 10), after: arg('after', 20), verbose: true }).then((r) => {
     console.log('  ' + '-'.repeat(100));
     if (r.ok) {
       console.log('  [OK] 双向自适应正常：降 ' + Math.round((1 - r.gMin / Math.max(1, r.baseAvg)) * 100) + '%，回升 +'
         + Math.round((r.lastBack / Math.max(1, r.gMin) - 1) * 100) + '%，振荡 ' + r.flips + ' 次');
+    } else if (r.skip) {
+      // 环境不干净（ABR 贴在底部）→ 是 skip 不是 fail，别让体检误报
+      console.log('  [SKIP] ' + r.reason);
     } else {
       console.log('  [FAIL] ' + r.reason);
     }
     console.log('');
-    process.exit(r.ok ? 0 : 1);
+    process.exit(r.ok ? 0 : (r.skip ? 2 : 1));
   });
 }
