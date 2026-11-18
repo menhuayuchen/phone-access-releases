@@ -242,16 +242,18 @@ cd D:\download\办共\phone-access-product
 
 ## 12. 疑点（**待确认，不要当规则用**）
 
-> 来自 2026-11-18 审计报告的 R 系列。用之前必须先验证。
+> 来自 2026-11-18 审计报告的 R 系列 + 当天实测留下的断点。用之前必须先验证。
 
 | # | 疑点 |
 |---|---|
 | 1 | **自动档码率被设备记忆封在 ≤20000**（见 §10.1），是有意还是漏拆？**需用户定** |
-| 2 | HEVC 能力判定有两套口径：自动档用「任一证据」，但 WS+HEVC 门禁仍是 `wc && hw` → 见 `page.mjs` 的 `_wsHevcCap` |
-| 3 | `h264-quality.state.json` 里还留着 width/fps/kbps，但代码只读 `irMs` —— 容易让人以为状态文件还在覆盖配置 |
-| 4 | 仓库配置（1.0.27/width 1920/kbps 50000）与生产（1.0.26/width 2368/90fps/20000）不一致，发版前需确认哪份是真相 |
-| 5 | Go 工具链有两套（`tools\go\bin\go.exe` 与 `C:\Users\ccj\gotool\...`），侧车测试该用哪套没定论 |
-| 6 | `?nohevc=1` 调试开关在发布版页面也可用，是否该像 `experiments` 一样被 profile 门控 |
+| 2 | **收敛闭环在"页面→服务端"这最后一环仍是断的**（2026-11-18 实测）：服务端 `device-profiles` 的上限已能提升到 2368（`[devprof] 实测稳定 ≥120s → 已记成上限`），但页面 `__devCapPick()` 的宽度仍来自它自己的 `isConfigSupported`（报 1920），**服务端提升后的值传不回页面** → 自动档依旧发 1920。下一步：`/h264-quality` GET 回包带上实测上限（如 `provenW`），页面 `mx.w = max(devCap.w, provenW)` |
+| 3 | HEVC 能力判定有两套口径：自动档用「任一证据」，但 WS+HEVC 门禁仍是 `wc && hw` → 见 `page.mjs` 的 `_wsHevcCap` |
+| 4 | `h264-quality.state.json` 里还留着 width/fps/kbps，但代码只读 `irMs` —— 容易让人以为状态文件还在覆盖配置 |
+| 5 | 仓库配置（1.0.27/width 1920/kbps 50000）与生产（1.0.26/width 2368/90fps/20000）不一致，发版前需确认哪份是真相 |
+| 6 | Go 工具链有两套（`tools\go\bin\go.exe` 与 `C:\Users\ccj\gotool\...`），侧车测试该用哪套没定论 |
+| 7 | `?nohevc=1` 调试开关在发布版页面也可用，是否该像 `experiments` 一样被 profile 门控 |
+| 8 | **别用外部 POST 去验证档位**：页面每 8 秒轮询会把自己的档位写回去（实测：POST 2368 后立刻被压回 1920）。要验档位只能①从设置面板手动选 ②用 `?forcew=` 打开 ③循环 POST 压住它 |
 
 ---
 
