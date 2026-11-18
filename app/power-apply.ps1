@@ -114,7 +114,15 @@ function Normalize-Rules($raw) {
             $offDate = Parse-DateStr $offDateStr
             if (-not $offDate) { Add-Err ('第 ' + $i + ' 条：选「仅一次」时必须选休眠日期'); continue }
             $offAt = $offDate.AddHours($off.Hour).AddMinutes($off.Minute)
-            if ($offAt -le (Get-Date)) { Add-Err ('第 ' + $i + ' 条：休眠日期时间已经过去了（' + $offAt.ToString('yyyy-MM-dd HH:mm') + '），请重新选'); continue }
+            if ($offAt -le (Get-Date)) {
+                # 2026-11-18：过期的「仅一次」规则只是"忘了删的历史残留"（要么已经跑过、要么失效了），
+                # 跳过是对的，但**不能记成 error** —— 一记 error，整次应用就 ok=False，
+                # power-engine.log 每次状态刷新都刷一行 ok=False errors=2，页面看着像一直在失败。
+                # 只有"启用中"的这种残留才提醒一句；停用的（用户主动停的）连提示都不给。
+                $isOn = ($null -eq $r.enabled) -or ($r.enabled -ne $false)
+                if ($isOn) { Add-Warn ('第 ' + $i + ' 条：仅一次的休眠时间已经过去了（' + $offAt.ToString('yyyy-MM-dd HH:mm') + '），已跳过；不再需要的话可以在页面上删掉这条规则') }
+                continue
+            }
             if ($wake) {
                 $wakeDateStr = [string]$r.wakeDate
                 if ($wakeDateStr) {
