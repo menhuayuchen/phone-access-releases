@@ -263,9 +263,9 @@ cd D:\download\办共\phone-access-product
 
 | 2 | ~~收敛闭环页面侧断点~~ **已修**（2026-11-18）：`/h264-quality` 回包已带 `provenW`，页面 `__devCapPick()` 取 max(探测值, provenW)。实测 `provenW=2368` 已回传 |
 | 3 | HEVC 能力判定有两套口径：自动档用「任一证据」，但 WS+HEVC 门禁仍是 `wc && hw` → 见 `page.mjs` 的 `_wsHevcCap` |
-| 4 | `h264-quality.state.json` 里还留着 width/fps/kbps，但代码只读 `irMs` —— 容易让人以为状态文件还在覆盖配置 |
+| 4 | ~~`h264-quality.state.json` 还留着 width/fps/kbps~~ **已修**（2026-11-18）：`saveH264QualityState()` 现在**只写 `irMs`**（load 也一直只读它）。实测文件已变成 `{"irMs":500,"at":...}` |
 | 5 | 仓库配置（1.0.27/width 1920/kbps 50000）与生产（1.0.26/width 2368/90fps/20000）不一致，发版前需确认哪份是真相 |
-| 6 | Go 工具链有两套（`tools\go\bin\go.exe` 与 `C:\Users\ccj\gotool\...`），侧车测试该用哪套没定论 |
+| 6 | ~~Go 工具链两套没定论~~ **已有答案**：`release-tools\build-release.ps1` 直接用 `tools\go\bin\go.exe`（go1.23.4）；`C:\Users\ccj\gotool\go\bin\go.exe` 是 1.24.5，**构建不依赖它**。侧车测试照 build-release 的做法即可 |
 | 7 | `?nohevc=1` 调试开关在发布版页面也可用，是否该像 `experiments` 一样被 profile 门控 |
 | 8 | **别用外部 POST 去验证档位**：页面每 8 秒轮询会把自己的档位写回去（实测：POST 2368 后立刻被压回 1920）。要验档位只能①从设置面板手动选 ②用 `?forcew=` 打开 ③循环 POST 压住它 |
 | 9 | **音频弱网已用工具量化**（用户暂时测不了听感）：`release-tools\audio-weaknet-probe.cjs` 周期卡顿实测 —— 偶发卡 2 秒 → 静音 **0.6%**；每 8 秒卡 3 秒（**37.5% 时间在卡**）→ 静音 **6.9%**（明显断续但能用）。<br>关键：**卡顿占 37.5% 时静音只有 6.9%**，说明 `audio-skip` 把卡住的时间压掉了约 80%（没有它那 37.5% 全是无声）。<br>**待办**：静音 >15% 时需要更激进降级（降采样率/单声道/加长缓冲），现在还没做 |
