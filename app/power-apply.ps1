@@ -297,7 +297,15 @@ if (-not $StatusOnly) {
         try {
             $offName = $PREFIX + $r.id
             $arg = if ($r.mode -eq 'shutdown') { '/s /t 60 /c "轻屏定时关机：60 秒后关机，取消请运行 shutdown /a"' } else { '/h' }
-            $setOff = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+            # 2026-11-18 事故（用户原话："刚开机 6 分钟又被它睡了，我什么都没干"）：
+            # 关机/休眠任务**绝对不能**带 -StartWhenAvailable。带上的话，计划点那一刻机器正睡/正关机，
+            # 这一次会被跳过；而 Windows 会在**下次唤醒之后**把它当"错过的任务"补跑 ——
+            # 表现就是"刚开机几分钟自动休眠"。今天的现场：13:11 进 S3，14:00 那条被跳过，
+            # 17:14 唤醒，17:20:06 补跑 shutdown.exe /h（System 日志事件 187 的 ApiCallerName
+            # 写着 …\System32\shutdown.exe，事件 42 睡眠原因写着 Application API）。
+            # 关机/休眠"错过"的正确语义就是"这次不用睡了"，下个周期再来，所以这里不补跑。
+            # 注意：下面的唤醒任务 $setW 仍保留 -StartWhenAvailable，那条链路别动（修过很多回）。
+            $setOff = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
             Register-ScheduledTask -TaskName $offName -Action (New-ScheduledTaskAction -Execute 'shutdown.exe' -Argument $arg) `
                 -Trigger (New-OffTrigger $r) -Settings $setOff -Force -ErrorAction Stop | Out-Null
             $want += $offName; $applied += $offName
