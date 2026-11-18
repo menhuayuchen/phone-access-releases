@@ -80,6 +80,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private VideoSurface surfaceView;
     private LinearLayout bar;
     private TextView hud;
+    private TextView handle;   // 2026-11-18：边缘把手（点它才弹出工具排，平时几乎不挡画面）
     private volatile Decoder decoder;
     private WsClient videoWs;
     private InputClient inputWs;
@@ -136,14 +137,34 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         hp.gravity = Gravity.TOP | Gravity.START;
         root.addView(hud, hp);
 
-        // 2026-11-18（"我的 UI 不见了"）：进原生播放器后没有任何控件，用户出不去也不知道在哪改画质。
-        // 加一条半透明操作条（3 秒不动自动隐藏，点屏幕再出来）。
+        // 2026-11-18（用户："就不能像网页版那样基本没有东西挡画面？只搞一个透明度较高的折叠窗式的，
+        // 放在左边或右边可以自己调，然后会掉出一小排按钮…"）：
+        // 工具排不再常驻。平时只有一个半透明把手贴在右边缘，点它才弹出；点画面任意位置收起。
+        handle = new TextView(this);
+        handle.setText("〈");
+        handle.setTextColor(0x99FFFFFF);
+        handle.setTextSize(16f);
+        handle.setGravity(Gravity.CENTER);
+        handle.setPadding(0, dp(26), 0, dp(26));
+        handle.setBackgroundColor(0x4D000000);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(dp(24), FrameLayout.LayoutParams.WRAP_CONTENT);
+        hlp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        root.addView(handle, hlp);
+        handle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (bar != null && bar.getVisibility() == View.VISIBLE) hideBarNow();
+                else showBar();
+            }
+        });
+
         bar = buildBar();
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         bp.bottomMargin = Math.round(18 * getResources().getDisplayMetrics().density);
         root.addView(bar, bp);
+        bar.setVisibility(View.GONE);
+        hud.setVisibility(View.GONE);
 
         setContentView(root);
         buildSheet(root);   // 2026-11-18：更多抽屉（网页版 #paSheet 的移植）
@@ -152,15 +173,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
 
         // 触摸 → 服务端输入通道
+        // 2026-11-18（用户："点一下窗口外的屏幕就可以了"）：工具排展开时，点画面 = 收起它，
+        // 这一下不下发给电脑；工具排收起时，触摸照常走 handleTouch。
         surfaceView.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent e) {
                 int a = e.getActionMasked();
                 if (a == MotionEvent.ACTION_DOWN) {
-                    // 操作条是隐藏状态：这一下只负责"把它叫出来"，整条手势都不发给电脑
-                    // （否则每次叫操作条都会顺带误点一下电脑，还可能送出一个没有 down 的 up）
-                    swallowGesture = (bar != null && bar.getVisibility() != View.VISIBLE);
-                    showBar();
-                    if (!swallowGesture) handleTouch(e);
+                    if (bar != null && bar.getVisibility() == View.VISIBLE) {
+                        hideBarNow();
+                        swallowGesture = true;
+                        return true;
+                    }
+                    swallowGesture = false;
+                    handleTouch(e);
                     return true;
                 }
                 if (swallowGesture) {
@@ -171,7 +196,6 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 return true;
             }
         });
-        showBar();
     }
 
     /** 全屏沉浸：状态栏/导航栏都收起来（视频播放器的常规做法，避免上边被顶掉一截）。 */
@@ -459,14 +483,23 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         @Override public void run() {
             if (bar != null) bar.setVisibility(View.GONE);
             if (hud != null) hud.setVisibility(View.GONE);
+            if (handle != null) handle.setVisibility(View.VISIBLE);
         }
     };
 
+    // 2026-11-18（用户："不用过几秒自动收起，点一下窗口外的屏幕就可以了"）：
+    // 去掉 3 秒自动隐藏。现在只有两种收起方式：点画面、或点把手本身。
     private void showBar() {
         if (bar != null) bar.setVisibility(View.VISIBLE);
         if (hud != null) hud.setVisibility(View.VISIBLE);
+        if (handle != null) handle.setVisibility(View.GONE);
         ui.removeCallbacks(hideBar);
-        ui.postDelayed(hideBar, 3000);
+    }
+
+    /** 收起工具排（点画面/点把手都会走这里）。 */
+    private void hideBarNow() {
+        ui.removeCallbacks(hideBar);
+        hideBar.run();
     }
 
     /** "设置"：带着结果回 WebView，由 MainActivity 点一下页面右上角的齿轮（画质/设置都在那儿）。 */
