@@ -545,6 +545,16 @@ function devProfNoteCap(cid, devCap) {
     if (!e) return null;
     const cap = devProfCapFromDevCap(devCap, CAPTURE_W, fpsCap);
     if (!cap) return null;
+    // 2026-11-18（收敛闭环·步2 · 最后一环）：**实测提升过的上限不能被探测值降回去**。
+    // isConfigSupported 偏保守（平板报 1920、实测稳定 2368），而这里每次请求都按探测重算并覆盖
+    // → 上一环 devProfNoteOk 刚把上限提到 2368，这里立刻又冲回 1920（本次实测确认，日志里一前一后出现）。
+    // 规则：**只升不降**。真要降，走 devProfNoteFail（连续 2 次真没画面）的阶梯降档。
+    const _oldW = Number(e.cap && e.cap.w) || 0;
+    if (_oldW > (Number(cap.w) || 0) && _oldW <= Number(CAPTURE_W)) {
+      e.devAt = Date.now(); e.at = Date.now();
+      try { console.log('[devprof] ' + k.slice(0, 24) + ' 探测报 ' + cap.w + ' 宽，但实测上限已是 ' + _oldW + ' → 保留实测值（不被探测降回）'); } catch { }
+      return e.cap;
+    }
     const before = JSON.stringify(e.cap || null);
     e.cap = cap; e.devAt = Date.now(); e.at = Date.now();
     devProfSave();
@@ -625,8 +635,36 @@ function devProfNoteFail(cid, lastFrameMs) {
 }
 function devProfNoteOk(cid) {
   const p = DEVPROF[String(cid || '').slice(0, 40)];
-  if (!p || !(Number(p.step) > 0)) return;
+  if (!p) return;
   const now = Date.now();
+  // 2026-11-18（收敛闭环·步2 · 关键）：**上限要能向上修正**。
+  // 现状：cap 只按页面 devCap 算（isConfigSupported 偏保守），平板报 1920 但实测能稳解 2368
+  // → 自动档永远拿不到 2368，只能靠 ?forcew 手动实验（见 AGENTS.md §2）。
+  // 规则（保守，只认"用户手动留下的证据"，不做自动试探）：
+  //   · 编码器当前实际跑在比 cap.w 更宽、且不超采集宽；
+  //   · 已经连续稳定 ≥120 秒（用 p.okSince 判定，第一次进来只记时间）；
+  //   · 只升不降（降档走 devProfNoteFail）。
+  try {
+    const curW = Number(H264_W) || 0;
+    const capW = Number(p.cap && p.cap.w) || 0;
+    if (curW > capW && capW > 0 && curW <= Number(CAPTURE_W)) {
+      if (!p.capUpSince) { p.capUpSince = now; }
+      else if (now - Number(p.capUpSince) >= 120000) {
+        const oldW = capW;
+        const ratio = Number(CAPTURE_W) > 0 ? Number(CAPTURE_H) / Number(CAPTURE_W) : 0.625;
+        p.cap = p.cap || {};
+        p.cap.w = curW;
+        p.cap.h = Math.round(curW * ratio);
+        p.capUpSince = 0;
+        p.at = now;
+        try { devProfSave(); } catch { }
+        try { console.log('[devprof] ' + String(cid).slice(0, 24) + ' 实测稳定 ≥120s 在 ' + curW + ' 宽（原上限 ' + oldW + '）→ 已把这档记成这台设备的上限（自动档下次就能用上）'); } catch { }
+      }
+    } else {
+      p.capUpSince = 0;   // 掉回低档 / 没跑在更高档 → 重新计时
+    }
+  } catch { }
+  if (!(Number(p.step) > 0)) return;
   if (!p.okSince) { p.okSince = now; return; }
   if (now - p.okSince < 120000) return;
   // 2026-11-17（防振荡）：刚降过档的 10 分钟内不自动升回 —— 否则"90fps 解不动 → 降 60 → 稳定 → 升 90
@@ -2792,6 +2830,21 @@ function poll264() {
 
 function onHealth264() {
   const now = Date.now();
+  // 2026-11-18（收敛闭环·步2 的最后一环）：**这段必须放在 `sessions > 0` 外面**。
+  // 原来整块被 `if (rtc264Status.sessions > 0)` 包着 —— 而平板主路走 /ws-h264、侧车 sessions=0，
+  // 于是 devProfNoteOk 从来没被调用过：稳定/升档/上限向上修正三条全都不生效（本次实测确认）。
+  // 判据：侧车在出帧 或 编码器本身在出帧（h264.lastFrameAt 由所有路径共用），都算"这台设备稳定"。
+  // 判据：侧车在出帧 或 编码器本身在出帧（h264.lastFrameAt 由所有路径共用），都算"这台设备稳定"。
+  const _frameFlowing = (rtc264Status.lastFrameMs >= 0 && rtc264Status.lastFrameMs < 1000)
+    || (Number(h264.lastFrameAt) > 0 && now - Number(h264.lastFrameAt) < 1000);
+  try {
+    if (_frameFlowing) {
+      const _cid = (h264.watchCid && (now - Number(h264.watchAt || 0) < 120000))
+        ? h264.watchCid
+        : LAST_WATCH.client;
+      devProfNoteOk(_cid);
+    }
+  } catch { }
   if (rtc264Status.sessions > 0) {
     rtc264IdleSince = 0;
     // 有人看但没帧（或帧很旧）：大概率是屏幕还黑着 → 点一下屏幕
@@ -2805,9 +2858,12 @@ function onHealth264() {
     if (CFG264.audioSync && (!conn264Audio || conn264Audio.destroyed) && side264) connect264Audio();
     const feedOk = !!conn264 && !conn264.destroyed && conn264.writable;
     const ranFor = h264.startedAt ? now - h264.startedAt : 0;
-    // 2026-11-16（P0-3）：画面在流动 → 给这台设备记"稳定"，稳定 120 秒升回一档（只对降过档的设备）。
-    if (rtc264Status.lastFrameMs >= 0 && rtc264Status.lastFrameMs < 1000) {
-      try { devProfNoteOk(LAST_WATCH.client); } catch { }
+    if (_frameFlowing) {
+      // 2026-11-18（收敛闭环·步2）：优先用"正在看 WS 的那台设备"（平板主路），RTC 的 LAST_WATCH 作为备选。
+      const _cid = (h264.watchCid && (now - Number(h264.watchAt || 0) < 120000))
+        ? h264.watchCid
+        : LAST_WATCH.client;
+      try { devProfNoteOk(_cid); } catch { }
     }
     if (feedOk && h264.proc && ranFor > 15000 && rtc264Status.lastFrameMs > 8000 && now - rtc264RestartAt > 30000) {
       rtc264RestartAt = now;
@@ -3851,6 +3907,10 @@ function attachH264Ws(server, key) {
     // 2026-11-17（第二路换档）：记下"这条连接是哪台设备"，第二路的档位要按**真正在看它的人**算，
     // 而不是按"24 小时内见过的最弱设备"（那是老逻辑，一台弱设备会把别人的第二路永久压低）。
     try { ws.__cid = String(new URL(req.url, 'http://x').searchParams.get('client') || '').slice(0, 40); } catch { ws.__cid = ''; }
+    // 2026-11-18（收敛闭环·步2 的关键一环）：把"最近在看 WS 的是哪台设备"记下来。
+    // 原来只有 RTC 侧车的 /rtc264/offer 会写 LAST_WATCH.client，而平板主路走 /ws-h264 →
+    // LAST_WATCH.client 一直是空的 → devProfNoteOk('') 直接 return → 稳定/升档/上限修正全都不生效。
+    try { if (ws.__cid) { h264.watchCid = ws.__cid; h264.watchAt = Date.now(); } } catch { }
     h264.clients.add(ws);
     console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0) + (ws.__cid ? (' client=' + ws.__cid.slice(0, 12)) : ''));
     setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
