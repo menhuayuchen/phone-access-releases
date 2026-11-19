@@ -772,8 +772,21 @@ function moonDeepLink() {
 // 两种模式用设置里的按钮切换，偏好存 localStorage（默认系统缩放，保持老手感）。
 const viewReset = document.getElementById('viewReset');
 const ZOOM_MODE_KEY = 'zoomMode';
-let zoomMode = 'system';
-try { if (localStorage.getItem(ZOOM_MODE_KEY) === 'view') zoomMode = 'view'; } catch (e) {}
+// 2026-11-19（用户反馈："多指缩放没生效 / 中心没改"）：
+// 默认改成**画面缩放**（view）——三指直接放大缩小这一块画面，看得见摸得着；
+// 「系统缩放」仍然保留（缩放弹窗里可选），那是把 Ctrl+滚轮发给电脑、缩放**远端应用**用的。
+let zoomMode = 'view';
+// 2026-11-19（真机/浏览器双重复现）：只把 localStorage 里的 'view' 读回来是不够的 ——
+// 旧版本默认是 'system'，很多人（包括我自己测试用的桌面 Chrome）早就把 'system' 存进去了，
+// 于是升级后三指还是只给电脑发 Ctrl+滚轮，**本机画面一动不动**（用户看到的"多指缩放没生效"）。
+// 现在做一次性迁移：把历史的 'system' 改成 'view'（用户想要系统缩放，可在缩放弹窗里重新选）。
+try {
+  if (localStorage.getItem('zoomModeMigratedV2') !== '1') {
+    localStorage.setItem(ZOOM_MODE_KEY, 'view');
+    localStorage.setItem('zoomModeMigratedV2', '1');
+  }
+  if (localStorage.getItem(ZOOM_MODE_KEY) === 'system') zoomMode = 'system';
+} catch (e) {}
 const view = { scale: 1, tx: 0, ty: 0 };
 let viewPan = null;
 const activePtr = new Map();
@@ -800,21 +813,36 @@ function resetView() {
   view.scale = 1; view.tx = 0; view.ty = 0;
   applyView();
 }
-// 以 (cx,cy) 为不动点缩放画面（按钮用；手势路径另有实现）
-function zoomViewAt(cx, cy, factor) {
+// 以"手指中心"为锚点缩放 + 平移（**手势与 ＋/− 按钮共用这一套**，保证两个控制源永远一致）
+// 2026-11-19（用户反馈"中心没改"）：旧实现是每一帧拿当前手心当不动点重算，
+// 结果中心会漂（手指在动、画面也在动，两次误差叠加）。现在改成"起始锚点跟着手心走"：
+//   记下手势开始时的 scale/tx/ty、起始手心位置、起始张开度；
+//   之后每帧：s = startScale * (当前张开度 / 起始张开度)，再把"起始手心下那个内容点"钉到当前手心上。
+// 这样既缩放、又跟随手心平移，数学上只有一次累积误差。
+function viewApplyGesture(g) {
   const r = stage.getBoundingClientRect();
-  const px = cx - r.left, py = cy - r.top;
-  let s = Math.max(1, Math.min(5, view.scale * factor));
-  if (s <= 1.0001) { view.scale = 1; view.tx = 0; view.ty = 0; }
-  else {
-    const k = s / view.scale;
-    view.tx = px - (px - view.tx) * k;
-    view.ty = py - (py - view.ty) * k;
-    view.scale = s;
-    view.tx = Math.min(0, Math.max(r.width * (1 - s), view.tx));
-    view.ty = Math.min(0, Math.max(r.height * (1 - s), view.ty));
-  }
+  const k = Math.max(1, Math.min(5, g.startScale * (g.dist / Math.max(1, g.startDist))));
+  if (k <= 1.0001) { view.scale = 1; view.tx = 0; view.ty = 0; applyView(); return; }
+  const ax = g.startC.x - r.left, ay = g.startC.y - r.top;
+  const cx = g.curC.x - r.left, cy = g.curC.y - r.top;
+  // 起始手心下对应的内容坐标（内容坐标系 = 未变换的 stage 坐标）
+  const px = (ax - g.startTx) / g.startScale;
+  const py = (ay - g.startTy) / g.startScale;
+  view.scale = k;
+  view.tx = cx - px * k;
+  view.ty = cy - py * k;
+  view.tx = Math.min(0, Math.max(r.width * (1 - k), view.tx));
+  view.ty = Math.min(0, Math.max(r.height * (1 - k), view.ty));
   applyView();
+}
+// 以 (cx,cy) 为不动点缩放画面（按钮用；走同一套数学，锚点=点击位置/画面中心）
+function zoomViewAt(cx, cy, factor) {
+  const g = {
+    startScale: view.scale, startTx: view.tx, startTy: view.ty,
+    startDist: 1, dist: Math.max(0.2, factor),
+    startC: { x: cx, y: cy }, curC: { x: cx, y: cy }
+  };
+  viewApplyGesture(g);
 }
 // 2026-11-09：画面缩放模式下常驻的缩放浮条（＋ － ⟳ ×）。
 // 实测第一版太糟：bottom:130px 正好压在底部工具条上、38px 按钮又大又不透明、× 和别的按钮一样大。
@@ -853,8 +881,10 @@ function updateZoomCtl() {
   // 2026-11-09：画面缩放模式常驻显示；系统缩放模式隐藏（点 × 会切回系统缩放，浮条随之消失）
   el.style.display = (zoomMode === 'view') ? 'flex' : 'none';
 }
-// 2026-11-07：电脑浏览器没有"双指放大手机画面"的场景，只保留系统缩放
-if ((function(){ try { return window.matchMedia('(pointer: fine)').matches && !window.matchMedia('(pointer: coarse)').matches; } catch(e){ return false; } })()) { try { zoomMode = 'system'; localStorage.setItem(ZOOM_MODE_KEY, 'system'); } catch (e) { } }
+// 2026-11-19：删掉「桌面强制 system」这一句（原本 2026-11-07 为"电脑浏览器不需要双指放大画面"加的）。
+// 但它会把鼠标设备的默认值**硬写**成 system：同一台机器在平板/桌面间切换时，三指缩放又变成
+// 「只发 Ctrl+滚轮、本机画面不动」——用户看到的就是"多指缩放没生效"。
+// 想用系统缩放的人在缩放弹窗里手选即可（选择会被 localStorage 记住）。
 function setZoomMode(m) {
   zoomMode = (m === 'view') ? 'view' : 'system';
   try { localStorage.setItem(ZOOM_MODE_KEY, zoomMode); } catch (e) {}
@@ -6900,7 +6930,13 @@ overlay.addEventListener('touchstart', (e) => {
       // 画面缩放：改 #img/#vid 的 CSS transform；光标仍然跟到手心（不向电脑发 Ctrl/滚轮）
       releaseZoomCtrl();
       zoomG = null;
-      viewG = { dist: d, lastMove: 0 };
+      // 2026-11-19（用户反馈"中心没改"）：记下**起始锚点**（scale/tx/ty + 起始手心 + 起始张开度），
+      // 之后每帧按"起始手心下那个内容点 → 钉到当前手心"来算。旧实现每帧拿当前手心当不动点，
+      // 手指在动、画面也在动，两次误差叠加 → 中心会漂。
+      viewG = {
+        startScale: view.scale, startTx: view.tx, startTy: view.ty,
+        startDist: d, dist: d, startC: c, curC: c, lastMove: 0
+      };
       const p = toScreen(c.x, c.y);
       queue({ t: 'move', x: p.x, y: p.y });
       showDot(c.x, c.y);
@@ -6924,40 +6960,20 @@ overlay.addEventListener('touchstart', (e) => {
 overlay.addEventListener('touchmove', (e) => {
   if (!state.control) return;
 
-  // 画面缩放：transform 本机画面 + 光标跟到手心（不发 Ctrl/滚轮）
+  // 画面缩放（默认）：以手心为锚点缩放，并跟随手心平移；光标也钉在手心（点哪指哪）
   if (viewG && e.touches.length >= 3) {
     const pts = touchPoints(e);
     const c = pointsCenter(pts);
     const d = pointsSpread(pts, c);
     const now = Date.now();
-    // 光标时刻在手心：缩放前/手心移动时都先发 move
-    if (now - viewG.lastMove > 30) {
+    if (now - viewG.lastMove > 16) {
       viewG.lastMove = now;
+      viewG.curC = c;
+      viewG.dist = d;
+      viewApplyGesture(viewG);
       const p = toScreen(c.x, c.y);
       queue({ t: 'move', x: p.x, y: p.y });
       showDot(c.x, c.y);
-    }
-    if (d > 1 && viewG.dist > 1) {
-      const ratio = d / viewG.dist;
-      viewG.dist = d;
-      const r = stage.getBoundingClientRect();
-      const p = { x: c.x - r.left, y: c.y - r.top };
-      let s = Math.max(1, Math.min(5, view.scale * ratio));
-      if (s <= 1.0001) {
-        view.scale = 1; view.tx = 0; view.ty = 0;
-      } else {
-        const k = s / view.scale;
-        // 以手心为不动点缩放：手心下的那一点始终留在手指下面
-        view.tx = p.x - (p.x - view.tx) * k;
-        view.ty = p.y - (p.y - view.ty) * k;
-        view.scale = s;
-        const w = r.width, h = r.height;
-        view.tx = Math.min(0, Math.max(w * (1 - s), view.tx));
-        view.ty = Math.min(0, Math.max(h * (1 - s), view.ty));
-      }
-      const p2 = toScreen(c.x, c.y);
-      queue({ t: 'move', x: p2.x, y: p2.y });   // 缩放这一下也先钉在手心
-      applyView();
     }
     return;
   }
@@ -12319,7 +12335,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-19.3';
+export const PAGE_VER = '2026-11-19.4';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
