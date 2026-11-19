@@ -627,6 +627,8 @@ function devProfNoteDecodeFail(cid, failedW) {
     if (capW > 0 && capW <= next) return capW;   // 记忆已经更低，不动
     p.cap = { w: next, h: Math.round(next * 0.625), fps: Math.min(60, Number(p.cap && p.cap.fps) || 60) };
     p.capAt = Date.now();
+    // 30 分钟内不许 devProfNoteOk 再把它抬回失败过的宽度（否则每次启动都撞一次）
+    p.noProbeUntil = Date.now() + 30 * 60 * 1000;
     p.probeUp = 0;
     p.capBefore = null;
     try { devProfSave(); } catch { }
@@ -689,6 +691,9 @@ function devProfNoteOk(cid) {
     const curW = Number(H264_W) || 0;
     const capW = Number(p.cap && p.cap.w) || 0;
     if (curW > capW && capW > 0 && curW <= Number(CAPTURE_W)) {
+      // 2026-11-19（防"每次启动都撞一次"）：如果这台设备刚被客户端证过"解不动 curW"，
+      // 30 分钟内不要再把它抬回这个宽度 —— 否则每次打开 App 都要黑一下再降回来。
+      if (p.noProbeUntil && now < Number(p.noProbeUntil)) { p.capUpSince = 0; return; }
       if (!p.capUpSince) { p.capUpSince = now; }
       else if (now - Number(p.capUpSince) >= 120000) {
         const oldW = capW;

@@ -123,7 +123,71 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // 2026-11-19（触摸语义补全，对齐网页版）：单击/拖动/双击/长按右键/双指滚轮。
     // 原生端原来只有"按下=左键 down、抬起=左键 up"——右键永远用不了、轻微手抖就变成拖拽、
     // 双指滚动完全没有。这三件事在远控里都是"用不了"级别的缺陷。
-    private static final int TM_NONE = 0, TM_PENDING = 1, TM_DRAG = 2, TM_RIGHT = 3, TM_SCROLL = 4;
+    private static final int TM_NONE = 0, TM_PENDING = 1, TM_DRAG = 2, TM_RIGHT = 3, TM_SCROLL = 4, TM_ZOOM = 5, TM_PAN = 6;
+
+    // 2026-11-19（三指缩放）：缩放的是**画面视图**（view 的 scale/translation），不动解码器、不动流。
+    // 放大以后触摸落点必须做**逆变换**（mapX/mapY），否则点哪偏哪 —— 网页版 2026-11-06 踩过同一个坑。
+    private volatile float viewScale = 1f, viewTx = 0, viewTy = 0;
+    private float zoomStartSpan = 0, zoomStartScale = 1f, zoomStartTx = 0, zoomStartTy = 0;
+    private float zoomStartCx = 0, zoomStartCy = 0, panStartTx = 0, panStartTy = 0;
+
+    private void applyZoom() {
+        try {
+            if (surfaceView == null) return;
+            surfaceView.setPivotX(surfaceView.getWidth() / 2f);
+            surfaceView.setPivotY(surfaceView.getHeight() / 2f);
+            surfaceView.setScaleX(viewScale);
+            surfaceView.setScaleY(viewScale);
+            surfaceView.setTranslationX(viewTx);
+            surfaceView.setTranslationY(viewTy);
+        } catch (Throwable ignored) { }
+    }
+
+    private void resetZoom() {
+        viewScale = 1f; viewTx = 0; viewTy = 0;
+        applyZoom();
+    }
+
+    /** 视图坐标 → 画面内容坐标（把 scale + translation 逆回去）。放大态下所有落点都必须走这里。 */
+    private float contentX(float x) {
+        if (surfaceView == null || viewScale <= 0.01f) return x;
+        float pivot = surfaceView.getWidth() / 2f;
+        return (x - pivot - viewTx) / viewScale + pivot;
+    }
+
+    private float contentY(float y) {
+        if (surfaceView == null || viewScale <= 0.01f) return y;
+        float pivot = surfaceView.getHeight() / 2f;
+        return (y - pivot - viewTy) / viewScale + pivot;
+    }
+
+    /** 前三根手指两两距离取最大 —— 用它当"张开程度"。 */
+    private static float spanOfThree(MotionEvent e) {
+        try {
+            int n = Math.min(3, e.getPointerCount());
+            if (n < 2) return 1f;
+            float max = 1f;
+            for (int i = 0; i < n; i++) {
+                for (int j = i + 1; j < n; j++) {
+                    float d = (float) Math.hypot(e.getX(i) - e.getX(j), e.getY(i) - e.getY(j));
+                    if (d > max) max = d;
+                }
+            }
+            return max;
+        } catch (Throwable t) { return 1f; }
+    }
+
+    private static float centroidX(MotionEvent e, int n0) {
+        int n = Math.max(1, Math.min(n0, e.getPointerCount()));
+        float s = 0; for (int i = 0; i < n; i++) s += e.getX(i);
+        return s / n;
+    }
+
+    private static float centroidY(MotionEvent e, int n0) {
+        int n = Math.max(1, Math.min(n0, e.getPointerCount()));
+        float s = 0; for (int i = 0; i < n; i++) s += e.getY(i);
+        return s / n;
+    }
     private int touchMode = TM_NONE;
     private float touchDownX = 0, touchDownY = 0, scrollLastY = 0, scrollAccum = 0;
     private long lastTapAt = 0;
@@ -347,10 +411,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         setHud("原生播放器 · " + (controlMouse ? "鼠标模式（拖动=拖拽）" : "触控模式（点哪指哪）"));
     }
 
-    /** 缩放：循环切换三指缩放的落点方式（系统缩放 / 画面缩放），先用状态提示占位。 */
+    /** 缩放：已经放大过 → 先复位到 1:1；否则切换"三指缩放"的落点方式（保留原语义）。 */
     private void toggleZoomMode() {
+        if (viewScale > 1.01f || Math.abs(viewTx) > 1 || Math.abs(viewTy) > 1) {
+            resetZoom();
+            setHud("原生播放器 · 缩放已复位（1:1）");
+            closeSheet();
+            return;
+        }
         zoomViewMode = !zoomViewMode;
-        setHud("原生播放器 · 三指缩放：" + (zoomViewMode ? "画面缩放" : "系统缩放"));
+        setHud("原生播放器 · 三指缩放：" + (zoomViewMode ? "画面缩放" : "系统缩放") + "（三指捏合放大 / 三指拖动平移）");
     }
 
     private volatile boolean audioToggle = true;
@@ -974,11 +1044,31 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         final int a = e.getActionMasked();
         final int n = e.getPointerCount();
 
+        // 2026-11-19（三指缩放）：三根手指落下 = 缩放（捏合放大/张开缩小），与网页版一致。
+        if (a == MotionEvent.ACTION_POINTER_DOWN && n >= 3) {
+            stopLongPress();
+            touchMode = TM_ZOOM;
+            zoomStartSpan = spanOfThree(e);
+            zoomStartScale = viewScale;
+            zoomStartTx = viewTx;
+            zoomStartTy = viewTy;
+            zoomStartCx = centroidX(e, 3);
+            zoomStartCy = centroidY(e, 3);
+            return;
+        }
+
         if (a == MotionEvent.ACTION_DOWN) {
             touchDownX = e.getX();
             touchDownY = e.getY();
             scrollAccum = 0;
             if (n >= 2) { startScroll(e); return; }
+            // 放大态：单指拖动 = 平移画面（不下发给电脑），点一下仍然是点击
+            if (viewScale > 1.01f) {
+                touchMode = TM_PAN;
+                panStartTx = viewTx;
+                panStartTy = viewTy;
+                return;
+            }
             touchMode = TM_PENDING;
             sendEvJson(moveJson(touchDownX, touchDownY));   // 点哪指哪：按下就把光标放过去
             startLongPress();
@@ -989,6 +1079,26 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             return;
         }
         if (a == MotionEvent.ACTION_MOVE) {
+            if (touchMode == TM_ZOOM) {
+                float span0 = Math.max(1f, zoomStartSpan);
+                float ns = Math.max(1f, Math.min(4f, zoomStartScale * (spanOfThree(e) / span0)));
+                viewScale = ns;
+                // 平移跟着质心走，再按缩放比例钳住，别把画面拖出屏幕
+                float maxTx = (surfaceView == null ? 0 : surfaceView.getWidth()) * (ns - 1f) / 2f;
+                float maxTy = (surfaceView == null ? 0 : surfaceView.getHeight()) * (ns - 1f) / 2f;
+                viewTx = Math.max(-maxTx, Math.min(maxTx, zoomStartTx + (centroidX(e, 3) - zoomStartCx)));
+                viewTy = Math.max(-maxTy, Math.min(maxTy, zoomStartTy + (centroidY(e, 3) - zoomStartCy)));
+                applyZoom();
+                return;
+            }
+            if (touchMode == TM_PAN) {
+                float maxTx = (surfaceView == null ? 0 : surfaceView.getWidth()) * (viewScale - 1f) / 2f;
+                float maxTy = (surfaceView == null ? 0 : surfaceView.getHeight()) * (viewScale - 1f) / 2f;
+                viewTx = Math.max(-maxTx, Math.min(maxTx, panStartTx + (e.getX() - touchDownX)));
+                viewTy = Math.max(-maxTy, Math.min(maxTy, panStartTy + (e.getY() - touchDownY)));
+                applyZoom();
+                return;
+            }
             if (touchMode == TM_SCROLL) { scrollStep(e); return; }
             if (touchMode == TM_RIGHT) {
                 // 右键已按下时移动光标是正常鼠标行为（拖右键选中/移动文件都要用），网页版也这么做
@@ -1007,11 +1117,24 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             return;
         }
         if (a == MotionEvent.ACTION_POINTER_UP) {
-            if (touchMode == TM_SCROLL) touchMode = TM_NONE;
+            if (touchMode == TM_SCROLL || touchMode == TM_ZOOM) touchMode = TM_NONE;
             return;
         }
         if (a == MotionEvent.ACTION_UP) {
             stopLongPress();
+            if (touchMode == TM_ZOOM || touchMode == TM_SCROLL) { touchMode = TM_NONE; return; }
+            if (touchMode == TM_PAN) {
+                // 放大态：真拖动过就只平移（不点），没动过才算点击
+                if (Math.hypot(e.getX() - touchDownX, e.getY() - touchDownY) < dp(10)) {
+                    sendEvJson(moveJson(touchDownX, touchDownY));
+                    long nowMs = System.currentTimeMillis();
+                    boolean dbl = (nowMs - lastTapAt) < 320;
+                    lastTapAt = dbl ? 0 : nowMs;
+                    sendEvJson("{\"t\":\"click\",\"b\":0,\"n\":" + (dbl ? 2 : 1) + "}");
+                }
+                touchMode = TM_NONE;
+                return;
+            }
             if (touchMode == TM_RIGHT) {
                 sendEvJson("{\"t\":\"up\",\"b\":1}");
                 touchMode = TM_NONE;
@@ -1094,15 +1217,18 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private int mapX(float x) {
         float vw = surfaceView == null ? 1 : Math.max(1, surfaceView.getWidth());
         int w = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
-        int v = (int) (x / vw * w);
-        return Math.max(0, Math.min(w - 1, v));
+        // 放大态必须做逆变换（view 的 scale/translation），否则点哪偏哪
+        float v = contentX(x) / vw * w;
+        int out = (int) v;
+        return Math.max(0, Math.min(w - 1, out));
     }
 
     private int mapY(float y) {
         float vh = surfaceView == null ? 1 : Math.max(1, surfaceView.getHeight());
         int h = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
-        int v = (int) (y / vh * h);
-        return Math.max(0, Math.min(h - 1, v));
+        float v = contentY(y) / vh * h;
+        int out = (int) v;
+        return Math.max(0, Math.min(h - 1, out));
     }
 
     // 2026-11-18（真机踩到）：原来把 {t:'down',b:0} 只做"单引号→双引号"就发出去 ——

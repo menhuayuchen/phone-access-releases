@@ -677,6 +677,24 @@ fetch('/h264-quality', { method:'POST', …, body: JSON.stringify({ width: 1920,
 - 可观测：ASCII 日志与 HUD 多了 `backlog=<当前排队帧数> backlogN=<累计停喂次数>`。
 - 实测（第二路 1920×1200@60）：`backlog=1 backlogN=0`、`present 60~61fps`、`drop 0` —— 健康态不再误触发。
 
+### 12.12.1 三指缩放（2026-11-19，v2.0.276）
+
+- 手势：**三指捏合/张开 = 缩放（1.0~4.0 倍）**；**三指拖动 = 平移**；放大状态下**单指拖动 = 平移画面**（不下发鼠标），**单指点一下仍然是点击**。
+- 实现：缩放/平移作用在 `VideoSurface` 的 `scaleX/scaleY/translationX/Y` 上（**不动解码器、不动流**），与网页版 CSS transform 同一套思路。
+- **关键：放大后触摸落点必须做逆变换** —— `mapX/mapY` 走新增的 `contentX/contentY`
+  （`content = (view - pivot - translation)/scale + pivot`）。网页版 2026-11-06 就踩过"放大态点哪偏哪"。
+- 「缩放」按钮：已经放大过 → 先**复位到 1:1**；否则切换"画面缩放/系统缩放"提示。
+- 实测：1:1 时三点标定 **(200,400) / (1280,800) / (2300,1200) 全部精确命中**；
+  缩放后的落点逆变换**未真机验证**（adb 模拟不了三指，需要真手指捏合一次再点一下看落点）。
+
+### 12.12.2 另外两条（上一轮遗留）
+
+| 项 | 状态 |
+|---|---|
+| **第二路升档"等主路空闲再应用"** | **已接上**：`h264DualApplyPending('stream1-leave')` 在主路观众离开 900ms 后调用（`screen-server.mjs`），把 `dualPending` 换档补上 |
+| `devProfNoteDecodeFail` **只降不升**（每次启动都撞一次） | **已加护栏**：降档时记 `noProbeUntil = now + 30min`，30 分钟内 `devProfNoteOk` 不许把它抬回失败过的宽度；超过 30 分钟才允许重新试探 |
+| 自动换路（先起新、收到首帧再停旧） | ⏳ 未做（需要"两个解码器共用一个 Surface"或改造 Surface 生命周期，见 §12.12 的"待做"表） |
+
 ---
 ## 13. 审计记录
 
