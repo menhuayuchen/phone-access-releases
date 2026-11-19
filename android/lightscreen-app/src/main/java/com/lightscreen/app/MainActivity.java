@@ -57,6 +57,8 @@ import android.widget.TextView;
 public class MainActivity extends Activity {
 
     private static final String PREF = "lightscreen";
+    /** 2026-11-19：是否使用原生播放器（默认 false = 网页版，用户定"原生慢慢搞"）。 */
+    private static final String KEY_USE_NATIVE = "useNativePlayer";
     private static final String KEY_URL = "url";
     private static final String DEFAULT_HOST = "192.168.1.100:8660";   // 2026-11-13 发布前清理：只放通用示例地址，不能带任何真实主机/IP
     /** 2026-11-12：版本号写进"更多"菜单标题。
@@ -758,7 +760,13 @@ public class MainActivity extends Activity {
     }
 
     private void showMenu() {
-        final String[] items = {"修改电脑地址", "最近地址", "检查更新", "重新连接", "刷新画面", "小窗（兼容模式）", "退出"};
+        // 2026-11-19（用户定："默认还是网页版吧，原生得慢慢搞"）：
+        // 播放器选择做成**显式菜单项**，默认网页版；原生播放器只在用户主动选过之后才进，
+        // 并且**不再自动把用户拉回原生**（旧的 maybeResumeNative 才是"默认像原生"的根因）。
+        final boolean useNative = prefs().getBoolean(KEY_USE_NATIVE, false);
+        final String[] items = {"修改电脑地址", "最近地址", "检查更新", "重新连接", "刷新画面",
+                useNative ? "播放器：原生（实验）→ 切回网页版" : "播放器：网页版 → 试用原生（实验）",
+                "小窗（兼容模式）", "退出"};
         new AlertDialog.Builder(this)
                 .setTitle(menuTitle())
                 .setItems(items, new DialogInterface.OnClickListener() {
@@ -778,6 +786,20 @@ public class MainActivity extends Activity {
                             triedFallback = false;
                             retryCount = 0;
                             web.reload();
+                        } else if (label.startsWith("播放器：")) {
+                            boolean now = prefs().getBoolean(KEY_USE_NATIVE, false);
+                            boolean next = !now;
+                            prefs().edit().putBoolean(KEY_USE_NATIVE, next).apply();
+                            if (next) {
+                                String u = null;
+                                try { u = web == null ? null : web.getUrl(); } catch (Throwable ignored) { }
+                                if (u == null || u.length() == 0) u = prefs().getString(KEY_URL, "");
+                                toastShort("已切到原生播放器（实验）");
+                                startNativePlayer(u, null);
+                            } else {
+                                toastShort("已切回网页版播放器");
+                                try { if (web != null) web.reload(); } catch (Throwable ignored) { }
+                            }
                         } else if (label.equals("小窗（兼容模式）")) {
                             toggleCompatFloat();
                         } else {
@@ -1810,6 +1832,9 @@ public class MainActivity extends Activity {
     private void maybeResumeNative() {
         try {
             if (inPip || inFloat) return;   // 小窗/画中画是"故意不在前台"，别抢
+            // 2026-11-19（用户定：默认网页版）：只有用户显式选了"原生播放器"才自动回原生；
+            // 否则从原生返回网页版后，这里会把用户又拽回原生 —— 那正是"默认像原生"的观感来源。
+            if (!prefs().getBoolean(KEY_USE_NATIVE, false)) return;
             android.content.SharedPreferences sp = getSharedPreferences("pa-native", MODE_PRIVATE);
             if (!sp.getBoolean("wants", false)) return;
             long at = sp.getLong("lastAt", 0);
