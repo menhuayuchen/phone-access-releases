@@ -9190,7 +9190,36 @@ async function handler(req, res) {
         try {
           const cfgF0 = Number(cfgH264 && cfgH264.fps) || 0;
           if (cfgF0 > 0 && m.auto === true && m.persist !== true) {
-            m.fps = Math.min(_reqFps > 0 ? _reqFps : cfgF0, cfgF0);
+            // 2026-11-19（用户："自动挡不应该自己调整吗，根据情况"）：
+            // 以前的自动档**只会往下**（客户端记忆停在 60 就永远 60，再也升不回 90）。
+            // 现在补上"升"这一半：客户端要得比配置低时，看**它自己上报的健康度**决定是否升一档。
+            // 升档证据（都必须成立，缺一不升）：
+            //   ① 最近 45 秒内客户端报过 /h264-client-health（有数据才敢动）；
+            //   ② 它现在的上屏帧率 ≥ 当前流帧率的 95%（说明没被压住）；
+            //   ③ 丢帧 ≤ 2fps、到达空档 ≤ 250ms、没有积压停喂（backlog 不涨）。
+            // 满足则目标档 +0.25 倍（30→38→…上限配置），不满足维持原值 —— 交给 ABR/客户端自己降。
+            // 坑（2026-11-19 实测抓到）：这里不能用 _reqFps —— 它在下面 9248 行才 const 声明，
+            // 这里引用会抛 TDZ ReferenceError，被外层 try/catch 静默吞掉 → "代码看着对、永远不生效"。
+            let fpsWant = Number(m.fps) > 0 ? Number(m.fps) : cfgF0;
+            try {
+              // 注意：健康数据存在 CLIENT_HEALTH（Map）里，不是 h264.clientHealth ——写错就永远不会升档
+              const h = CLIENT_HEALTH.get(String((m.client || _dpcid || '')).slice(0, 40));
+              const fresh = h && (Date.now() - Number(h.at || 0)) < 45000;
+              if (fresh && h.upSec >= 12 && fpsWant < cfgF0) {
+                const present = Number(h.presentFps) || 0;
+                const drop = Number(h.dropFps) || 0;
+                const gap = Number(h.arrGapMs) || 0;
+                const backlogOk = !(Number(h.backlog) > 0);
+                if (present >= H264_FPS * 0.95 && drop <= 2 && gap <= 250 && backlogOk) {
+                  const step = Math.min(cfgF0, Math.max(fpsWant + 15, Math.round(H264_FPS * 1.25)));
+                  if (step > fpsWant) {
+                    try { console.log('[auto-up] ' + String(m.client || _dpcid).slice(0, 24) + ' 稳定（上屏 ' + present.toFixed(1) + 'fps/丢 ' + drop + '/空档 ' + gap + 'ms）→ 帧率 ' + fpsWant + ' 升到 ' + step); } catch { }
+                    fpsWant = step;
+                  }
+                }
+              }
+            } catch { }
+            m.fps = Math.min(fpsWant, cfgF0);
           }
         } catch { }
         // 2026-11-19（重连死循环的最后一道闸）：自动请求不得超过配置宽度。
