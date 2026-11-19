@@ -644,6 +644,21 @@ body.ha-right #paHandle {
     <div style="letter-spacing:.08em">正在连接画面…</div>
   </div>
   <style>@keyframes paSpin{to{transform:rotate(360deg)}}</style>
+  <!-- 2026-11-19（用户要求："根据画面大小实时改变按钮大小，像现在这块平板的比例就比较好"）：
+       UI 缩放只用一个 CSS 变量 --uis 驱动，JS 按视口算出来（见 paApplyUiScale）。
+       这样：小屏手机按钮跟着变小、大平板/桌面跟着变大，比例一致；改动集中在一处，不会散落。 -->
+  <style>
+    :root { --uis: 1; }
+    #paDock { padding: calc(6px * var(--uis)); gap: calc(2px * var(--uis)); border-radius: calc(26px * var(--uis)); }
+    #paDock button { min-width: calc(52px * var(--uis)); height: calc(46px * var(--uis));
+                     font-size: calc(12.5px * var(--uis)); border-radius: calc(20px * var(--uis)); }
+    #paTop { font-size: calc(11.5px * var(--uis)); padding: calc(6px * var(--uis)) calc(12px * var(--uis));
+             gap: calc(8px * var(--uis)); border-radius: calc(14px * var(--uis)); }
+    #paHandle { font-size: calc(12px * var(--uis)); padding: calc(5px * var(--uis)) calc(9px * var(--uis)); }
+    #paSheet button, #paSheet .row, #srcSheet button { font-size: calc(13px * var(--uis)); }
+    #zoomCtl button { font-size: calc(14px * var(--uis)); }
+    #note { font-size: calc(13px * var(--uis)); }
+  </style>
   <div id="blk"></div>
   <div id="overlay"></div>
   <button id="viewReset" title="恢复画面原始大小">恢复原大小</button>
@@ -6130,6 +6145,39 @@ function stageRect() {
   __paBoxCache = r; __paBoxAt = now; __paBoxDirty = false;
   return r;
 }
+// 2026-11-19（用户要求：按画面大小实时改变按钮比例）：UI 缩放系数。
+// 参照点 = 这块平板的实际观感（现在"比例比较好"），即 1280x640 左右为 1.0；
+// 更小的手机自动缩小（下限 0.78，再小就点不准），更大屏/桌面自动放大（上限 1.45）。
+// 只用 min 维度算，横竖屏切换都稳定；用 requestAnimationFrame 合并高频 resize。
+function paApplyUiScale() {
+  try {
+    var w = window.innerWidth || 0, h = window.innerHeight || 0;
+    if (!(w > 0 && h > 0)) return;
+    var s = Math.min(w / 1280, h / 640);
+    s = Math.max(0.78, Math.min(1.45, s));
+    s = Math.round(s * 100) / 100;
+    // 用**当前真实的 CSS 值**比较（不要只比内存缓存）：外部若改过 --uis，这里能自己纠正回来。
+    var cur = document.documentElement.style.getPropertyValue('--uis');
+    if (cur && Math.abs(parseFloat(cur) - s) < 0.005) return;
+    window.__paUis = s;
+    document.documentElement.style.setProperty('--uis', String(s));
+    try { window.dispatchEvent(new Event('pa-ui-scale')); } catch (e) { }
+  } catch (e) { }
+}
+try {
+  var __uisRaf = 0;
+  var __uisSoon = function () {
+    if (__uisRaf) return;
+    __uisRaf = (window.requestAnimationFrame || function (f) { return setTimeout(f, 16); })(function () {
+      __uisRaf = 0; paApplyUiScale();
+    });
+  };
+  paApplyUiScale();
+  window.addEventListener('resize', __uisSoon, true);
+  window.addEventListener('orientationchange', __uisSoon, true);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', __uisSoon, { passive: true });
+} catch (e) { }
+
 try {
   window.addEventListener('resize', paBoxDirty, true);
   window.addEventListener('orientationchange', paBoxDirty, true);

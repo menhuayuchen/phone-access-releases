@@ -2044,9 +2044,28 @@ function h264DualAudience() {
 }
 function h264EffectiveDualProfile() {
   const aud = h264DualAudience();
-  if (aud) return aud;
-  if (h264.lastDualProfile) return h264.lastDualProfile;   // 没人看：沿用上次实际生效的档位
-  return h264NativeDualProfile();                          // 从没跑过：老的启发式（保证首次可用）
+  if (aud) return h264FitDualProfile(aud);
+  if (h264.lastDualProfile) return h264FitDualProfile(h264.lastDualProfile);   // 没人看：沿用上次实际生效的档位
+  return h264FitDualProfile(h264NativeDualProfile());                          // 从没跑过：老的启发式（保证首次可用）
+}
+/**
+ * 2026-11-19（用户现场：HUD 显示"流2 1600×1000"，画面被切/变形）：
+ * 第二路的**高度也必须按目标比例算** —— 否则同一块裁剪（2.18:1）被缩放到 1.6:1 的第二路，
+ * 就变成"拉伸变形"；客户端再 cover 一次就"画面跑到屏幕外面"。
+ * 这里只改高度（宽度仍由阶梯决定），并保证偶数、且不低于 360。
+ */
+function h264FitDualProfile(p) {
+  if (!p) return p;
+  try {
+    const a = H264_FIT && H264_FIT.aspect;
+    if (!(a >= 0.8 && a <= 5)) return p;
+    const w = evenDown(Number(p.w) || 0);
+    if (!(w > 0)) return p;
+    let h = evenDown(Math.round(w / a));
+    h = Math.max(360, Math.min(h, evenDown(Number(CAP_H) || 1600)));
+    if (h === Number(p.h)) return p;
+    return Object.assign({}, p, { h: h, fittedH: true });
+  } catch { return p; }
 }
 let h264DualReplanAt = 0;
 // 2026-11-19（第二路不许影响主路）：换档分三种情况
