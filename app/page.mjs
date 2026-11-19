@@ -1692,7 +1692,13 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
   // 只改其中一层会退到下一层。这里放在"发出前最后一刻"，保证实验开关真的能用。
   try {
     var _fwv0 = Number(new URLSearchParams(location.search).get('forcew') || 0);
-    if (_fwv0 >= 640) body.width = Math.round(Math.min(_fwv0, PA_MAX_W));
+    if (_fwv0 >= 640) {
+      body.width = Math.round(Math.min(_fwv0, PA_MAX_W));
+      // 2026-11-19（当天实测踩到）：forcew 是**实验开关**，绝不允许落盘。
+      // 现象：打开 ?forcew=2560 做能力验证 → 服务端把它当"手动改档"写进 product.config.json，
+      // 之后所有设备默认都吃 2560（平板解不动）。实验开关必须自带 persist:false。
+      body.persist = false;
+    }
   } catch (e) { }
   // 2026-11-17（真机实验）：?forcew=2560 时把意图也告诉服务端，
   // 否则服务端会按"设备能力上限"把 2560 压回 1920，实验就做不成。
@@ -12313,7 +12319,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-19.2';
+export const PAGE_VER = '2026-11-19.3';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

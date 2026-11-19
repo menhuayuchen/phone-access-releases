@@ -607,6 +607,33 @@ function devProfCeiling(cid) {
   const kbps = Math.max(8000, Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : Math.round(w * fps * 0.12));
   return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps, kbps, step };
 }
+// 2026-11-19（设备多样 · 解码能力自证）：客户端报"这一路我解不动"时，**只降这台设备的档位记忆**。
+// 为什么不复用 devProfNoteFail：那个要连续两次才降一档、语义是"服务端看不到帧"；
+// 这里的证据来自客户端自己（连续 5 秒解不出帧），一次就该生效。
+// **绝不碰 product.config.json** —— 那会把"一台设备不行"变成"所有设备永久降级"（当天刚修过的教训）。
+const DEV_WIDTH_LADDER = [2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280];
+function devProfNoteDecodeFail(cid, failedW) {
+  try {
+    const p = devProfEntry(cid);
+    if (!p) return 0;
+    const capW = Number(p.cap && p.cap.w) || 0;
+    // 2026-11-19（实测修正）：只降一档常常不够 —— 主路 2560、容差线 2355 时，
+    // "降到 2432" 仍然 ≥ 容差线 → 下次还是主路、还是解不动（真机跑出来的）。
+    // 规则：按"失败宽度 × 0.85"留出余量，取不超过它的最大档位（最低 1280）。
+    const failed = Number(failedW) || capW || 2560;
+    const target = Math.max(1280, Math.round(failed * 0.85));
+    let next = 1280;
+    for (const t of DEV_WIDTH_LADDER) { if (t <= target && t > next) next = t; }
+    if (capW > 0 && capW <= next) return capW;   // 记忆已经更低，不动
+    p.cap = { w: next, h: Math.round(next * 0.625), fps: Math.min(60, Number(p.cap && p.cap.fps) || 60) };
+    p.capAt = Date.now();
+    p.probeUp = 0;
+    p.capBefore = null;
+    try { devProfSave(); } catch { }
+    try { console.log('[devprof] ' + String(cid).slice(0, 24) + ' 客户端报「解不动 ' + failedW + ' 宽」→ 只把这台的档位记忆降到 ' + next); } catch { }
+    return next;
+  } catch { return 0; }
+}
 function devProfNoteFail(cid, lastFrameMs) {
   const p = devProfEntry(cid);
   if (!p) return;
@@ -1934,8 +1961,11 @@ function h264DualAudience() {
       any = true;
       let lim = null;
       try { lim = ws.__cid ? devProfCeiling(ws.__cid) : null; } catch { lim = null; }
-      // 查不到这台设备的档位 → 按安全档算（宁可糊一点，也不能让它看着崩）
-      const cap = lim || { w: 1280, fps: 60 };
+      // 2026-11-19（二路护栏 ③）：**查不到档位的客户端不许拖低第二路**。
+      // 原来这里兜底成 {w:1280} —— 于是任何"没有设备档案"的观众（临时探针、刚装的新设备、
+      // 甚至别的标签页）一进第二路，就把档位压到 1280 并触发一次编码器重启，
+      // 正在看的设备跟着黑屏一下。现在：不认识就按主路宽度算（等于"不因为未知而降低"）。
+      const cap = lim || { w: (H264_W || 1920), fps: Math.min(60, H264_FPS || 60) };
       if (!weakest) { weakest = cap; continue; }
       if ((Number(cap.w) || 0) < (Number(weakest.w) || 0)
         || ((Number(cap.w) || 0) === (Number(weakest.w) || 0) && (Number(cap.fps) || 0) < (Number(weakest.fps) || 0))) {
@@ -8632,7 +8662,31 @@ async function handler(req, res) {
         const selfTier = ceil ? dualTierFromCap(ceil, H264_W) : null;
         const capW = ceil && Number(ceil.w) > 0 ? Number(ceil.w) : 0;
         const capF = ceil && Number(ceil.fps) > 0 ? Number(ceil.fps) : 0;
-        const needLow = (capW > 0 && capW < H264_W) || (capF > 0 && capF < Math.min(60, H264_FPS));
+        // 2026-11-19（二路护栏 ①：容差）——**只差一点点就别赶进第二路**。
+        // 背景：needLow 原来拿"设备上限 < 主路宽度"直接判低。可这个上限是**探测/记忆值**，
+        // 常常偏保守（实测这台平板 devcap 报 1920，但真机主路 2368 解 88fps 正常）。
+        // 一旦被赶进第二路，它永远拿不到主路宽度，也就**永远没有机会自证能解**（记忆只升不降，
+        // 但"升"要靠主路出帧证据）—— 又是一个"能力死锁"。
+        // 规则：上限 ≥ 主路宽度的 92% 就留在主路（真解不动时客户端自己的回落链会兜）。
+        const tolW = Math.round((H264_W || 1920) * 0.92);
+        const tolF = Math.max(30, Math.round(Math.min(60, H264_FPS || 60) * 0.85));
+        // 2026-11-19（自愈）：**客户端自己说"我解不动"最可靠**。
+        // 档位/探测都是间接证据（这台平板 devcap 报 1920 却能解 2368；未知设备更是什么证据都没有），
+        // 而"连续 5 秒一帧都没上屏"是硬证据 —— 原生播放器会带 needLow:true 重新请求。
+        const cliSaysLow = (m.needLow === true);
+        const needLow = cliSaysLow || (capW > 0 && capW < tolW) || (capF > 0 && capF < tolF);
+        if (cliSaysLow) {
+          // 同时把它的档位记忆压下来（下次不用再撞一次），但**只写这台设备**、绝不碰配置
+          try { devProfNoteCap(String(m.client || ''), { w: Math.min(1920, tolW), fps: 60, max: { w: Math.min(1920, tolW), f: 60, hz: 60 } }); } catch { }
+          try { console.log('rtc264: [自愈] 客户端报「解不动主路」→ 分到第二路 client=' + String(m.client || '-') + ' 主路 ' + H264_W); } catch { }
+        }
+        // 2026-11-19（二路护栏 ②：第二路必须真的能喂它）
+        // 第二路档位由"里面最弱的观众"决定（h264DualReplan），换宽要重建编码器、主路有人时要推迟。
+        // 所以路由前先看一眼：当前/计划生效的第二路档位宽度**是否 ≤ 这台设备的上限**。
+        // 能 → 放进去（它现在就能解）；不能 → 也放进去（总比主路更小），但要立刻把它计入换档需求并留日志。
+        const s2now = (function () { try { return h264EffectiveDualProfile(); } catch { return null; } })();
+        const s2w = Number(s2now && s2now.w) || 1280;
+        const s2CanServe = !(capW > 0) || s2w <= capW;
         // 2026-11-17（第二路改 H.264）：**吃不动 HEVC 的设备**直接分到第二路（H.264）——
         // 这样它也有高清，不用再掉进 5fps 的 MJPEG 兜底；主路继续 HEVC，不影响其他观众。
         const wantH264 = String(m.codec || '').toLowerCase() === 'h264';
@@ -8672,6 +8726,15 @@ async function handler(req, res) {
           return;
         }
         const stream = needLowFinal ? 2 : 1;
+        // 2026-11-19（二路护栏 ②的可观测性）：第二路当前档位比这台设备的上限还大时，它照样解不动；
+        // 这种时候只能靠"换档"，而换宽在主路有人看时是**推迟**的 —— 必须留日志，否则以后只看到
+        // "进了第二路但黑屏"，无从下手。
+        if (needLowFinal && !s2CanServe) {
+          try {
+            console.log('rtc264: [第二路] 档位 ' + s2w + ' 大于这台设备上限 ' + capW
+              + '，先进第二路（比主路 ' + H264_W + ' 小），换档已排入队列 client=' + String(m.client || '-'));
+          } catch { }
+        }
         // 档位变化（有人开始看第二路 / 走的人让剩下的观众能升档）→ 统一交给 h264DualReplan 处理，
         // 里面带防抖和"只按宽度/帧率判断"，不会因为 kbps 抖动反复重启。
         if (needLowFinal) setTimeout(() => { try { h264DualReplan('stream-pick'); } catch { } }, 1000);
@@ -8679,6 +8742,10 @@ async function handler(req, res) {
           ok: true, stream: stream, dual: true,
           why: (wantH264 && s2IsH264) ? 'native-dual-s2-h264' : (needLow ? 'native-dual-low' : 'native-dual-main'),
           s2codec: h264DualS2Codec(),
+          s2w: s2w,
+          s2CanServe: s2CanServe,
+          capW: capW,
+          tolW: tolW,
           profile: needLowFinal ? (selfTier || h264EffectiveDualProfile() || { w: 1280, h: 800, fps: 60, kbps: 8000 })
             : { w: H264_W, h: H264_H, fps: H264_FPS, kbps: H264_KBPS },
           main: { w: H264_W, h: H264_H, fps: H264_FPS }
@@ -8823,6 +8890,10 @@ async function handler(req, res) {
           + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
       } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
+      // 2026-11-19：客户端自证"这一路解不动" → 只降这台设备的档位记忆（不落配置、不影响别人）
+      if (m.decodeFail === true && _dpcid) {
+        try { devProfNoteDecodeFail(_dpcid, Number(m.failW) || 0); } catch { }
+      }
       // 2026-11-17（用户反馈：码率像被锁死）：手动档要能压住 ABR。
       // 以前：手动把码率改成 20000 后，ABR 若还记着之前降到的 9800，下一轮又把编码器写回 9800，
       // 用户看到的就是「我明明调上去了，过一会儿自己又掉回来」。

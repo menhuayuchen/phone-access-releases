@@ -110,6 +110,15 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // 必须报：编码器重启/等关键帧会造出 1 秒以上的空档（实测 1286ms），服务端如果当真，
     // 会把它当成"持续卡"把码率砸到 8M 并锁 3 分钟 —— 用户看到的就是"一进就糊"。
     private volatile long streamStartNs = 0;
+    // 2026-11-19（设备多样）：这条会话选定的线路（0=还没问过服务端 / 1=主路 / 2=第二路）。
+    // 只问一次；「重新连接」会清零重新问（别的设备来去会改变主路宽度和分流结果）。
+    private volatile int chosenStream = 0;
+    private volatile String chosenCodec = null;
+    private volatile boolean pickInFlight = false;
+    // 2026-11-19（自愈）：这条会话里已经判定"主路解不动"→ 请求服务端给我低一档/第二路
+    private volatile boolean needLowPath = false;
+    private volatile int starveTicks = 0;
+    private volatile long lastNeedLowFixAt = 0;
 
     // 2026-11-19（触摸语义补全，对齐网页版）：单击/拖动/双击/长按右键/双指滚轮。
     // 原生端原来只有"按下=左键 down、抬起=左键 up"——右键永远用不了、轻微手抖就变成拖拽、
@@ -462,6 +471,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private void reconnectNow() {
         try {
+            // 2026-11-19：重新连接 = 重新问一次"我该走哪一路"（别的设备可能已经来了/走了，
+            // 主路宽度可能变了，所以缓存不能一直用）。
+            chosenStream = 0;
+            chosenCodec = null;
             Surface s = surfaceView == null ? null : surfaceView.getHolder().getSurface();
             if (s != null && s.isValid()) startStream(s);
         } catch (Throwable ignored) { }
@@ -714,16 +727,80 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         stopStream();
     }
 
-    private synchronized void startStream(Surface surface) {
+    /**
+     * 2026-11-19（设备多样）：先问服务端"我该走哪一路"，再连视频。
+     *
+     * 原来这里写死 `&stream=1` —— 永远只走主路。主路宽度是**全设备共享**的：
+     * 一旦有更强的设备把主路拉到 2560，这台只吃得下 2368 的设备就只能收错误流（黑屏/花屏）。
+     * 现在启动时先 POST /h264-stream-pick（带 client/codec），服务端按"这台设备的档位 vs 主路"
+     * 决定给它主路还是第二路（第二路默认 H.264，能喂更多设备）。
+     *
+     * 护栏：① 单设备时服务端永远给主路（不把唯一设备塞进低档第二路）；
+     *      ② 只选一次（chosenStream 缓存）；"重新连接"会清缓存重新问；
+     *      ③ 拿不到答案就按主路走（不能让辅助请求阻塞出画面）。
+     */
+    private synchronized void startStream(final Surface surface) {
+        if (pickInFlight) return;   // 正在问线路：别重复起（surfaceCreated 与 onResume 会各调一次）
+        stopStream();
+        streamStartNs = System.nanoTime();
+        if (chosenStream > 0) {
+            connectVideo(surface, chosenStream, chosenCodec != null ? chosenCodec : wantCodec);
+            return;
+        }
+        pickInFlight = true;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                int st = 1;
+                String codec = wantCodec;
+                try {
+                    String url = joinHttp(base, "/h264-stream-pick") + "?k=" + enc(key);
+                    String body = "{\"client\":\"" + client + "\",\"codec\":\"" + wantCodec + "\""
+                            + ",\"width\":" + (streamW > 0 ? streamW : 1920)
+                            + ",\"fps\":" + 60 + ",\"kbps\":20000"
+                            + ",\"needLow\":" + (needLowPath ? "true" : "false") + "}";
+                    String resp = httpPostForBody(url, body);
+                    if (resp != null) {
+                        if (jInt(resp, "stream") == 2) {
+                            st = 2;
+                            String sc = jStr(resp, "s2codec");
+                            if (sc != null && sc.length() > 0) codec = sc.toLowerCase();
+                        }
+                        Log.i(TAG, "stream-pick → stream=" + st + " codec=" + codec + " s2w=" + jInt(resp, "s2w")
+                                + " capW=" + jInt(resp, "capW") + " why=" + jStr(resp, "why"));
+                    }
+                } catch (Throwable e) {
+                    Log.w(TAG, "stream-pick 失败（按主路走）：" + e);
+                }
+                final int fst = st;
+                final String fcodec = codec;
+                chosenStream = fst;
+                chosenCodec = fcodec;
+                pickInFlight = false;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            if (!isFinishing() && surface != null && surface.isValid()) connectVideo(surface, fst, fcodec);
+                        } catch (Throwable ignored) { }
+                    }
+                });
+            }
+        }, "stream-pick");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 真正建立视频 WS。stream=1 主路 / stream=2 第二路（默认 H.264）。 */
+    private synchronized void connectVideo(Surface surface, final int stream, final String codec) {
         stopStream();
         streamStartNs = System.nanoTime();
         decoder = new Decoder(surface);
         String url = joinWs(base, "/ws-h264")
                 + "?k=" + enc(key) + "&client=" + enc(client)
-                + "&codec=" + enc(wantCodec) + "&stream=1";
+                + "&codec=" + enc(codec) + "&stream=" + (stream == 2 ? 2 : 1);
+        Log.i(TAG, "视频连接 stream=" + stream + " codec=" + codec);
         videoWs = new WsClient(url, new WsClient.Listener() {
             @Override public void onOpen() {
-                setHud("已连接，等待首帧…");
+                setHud("已连接（" + (stream == 2 ? "第二路" : "主路") + "），等待首帧…");
             }
             @Override public void onText(String t) {
                 handleInit(t);
@@ -738,7 +815,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     @Override public void run() {
                         if (!isFinishing() && surfaceView != null && surfaceView.getHolder().getSurface() != null) {
                             Surface s2 = surfaceView.getHolder().getSurface();
-                            if (s2 != null && s2.isValid()) startStream(s2);
+                            if (s2 != null && s2.isValid()) connectVideo(s2, stream, codec);
                         }
                     }
                 }, 3000);
@@ -844,6 +921,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             // 2026-11-18（用户："我怎么判断我开启的是原生播放器？"）：HUD 里明确写出"原生播放器"，
             // 与网页里的"（WebSocket·页面解码）"形成对照，一眼能分清现在走的是哪条解码路径。
             setHud("原生播放器 · 已连接 " + w + "x" + h + " " + k.toUpperCase()
+                    + "（" + (chosenStream == 2 ? "第二路" : "主路") + "）"
                     + (capW > 0 ? "  桌面 " + capW + "x" + capH : ""));
             Log.i(TAG, "init codec=" + codec + " kind=" + k + " " + w + "x" + h + " desc=" + (desc == null ? 0 : desc.length));
         } catch (Throwable e) {
@@ -1051,6 +1129,47 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             if (d != null) {
                 String s = d.stats();
                 setHud(s);
+                // 2026-11-19（自愈 · 设备多样）：**我能看到"我解不动"，服务端看不到**。
+                // 现象：主路被更强设备拉到 2560，这台设备只能整帧丢掉（present=0、drop≈帧率），
+                // 却没有任何信号告诉服务端"我不行" —— 于是它永远卡在这一路（AGENTS §12.1 的"陌生设备首连"）。
+                // 判据：连着 5 秒 present=0 而解码在跑（说明不是没数据，是解不出来）。
+                // 动作：记 needLow → 重新问一次线路（服务端据此把它分到第二路），限 90 秒一次。
+                try {
+                    // 判据用"解码不动了"（decode≈0 且 drop≈输入帧率），**不要用 present** ——
+                    // present 依赖 codec 的渲染回调，某些 codec 不回调（这台平板的 H.264），会误判。
+                    if (d.lastDecodeFps <= 0.01 && d.lastDropFps > 5
+                            && streamStartNs > 0 && (System.nanoTime() - streamStartNs) > 8_000_000_000L) {
+                        starveTicks++;
+                    } else {
+                        starveTicks = 0;
+                    }
+                    if (starveTicks >= 5 && (System.currentTimeMillis() - lastNeedLowFixAt) > 90000) {
+                        lastNeedLowFixAt = System.currentTimeMillis();
+                        starveTicks = 0;
+                        // 2026-11-19（真机实测的代价）：**先只记录，不自动切路**。
+                        // 原因：切换线路会改变 init 尺寸/codec → VideoSurface 重新量尺寸 → Surface 重建 →
+                        // startStream 再连一次 → 触发下一轮…实测形成"主路/第二路每 3 秒来回跳"的环。
+                        // 正确做法是"先稳住旧连接、等新流首帧后再切"，那是下一轮的事。
+                        // 现在：把证据记下来（日志 + needLowPath 供手动"重新连接"使用），绝不自动重连。
+                        needLowPath = true;
+                        Log.w(TAG, "连续 5 秒解不出帧（这一路对本机太大）→ 已记录；点「重新连接」会重新选路（不自动切，避免来回跳）");
+                        // 2026-11-19（设备多样）：把这条**硬证据**只报给这台设备的档位记忆（服务端
+                        // devProfNoteDecodeFail 只改 device-profiles，**不写 product.config.json**、
+                        // 不影响别的设备）。下次选路它就会自动落到第二路。
+                        final int fw = streamW > 0 ? streamW : 0;
+                        Thread hb = new Thread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    String u = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                                    httpPostBody(u, "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false"
+                                            + ",\"decodeFail\":true,\"failW\":" + fw + "}", false);
+                                } catch (Throwable ignored) { }
+                            }
+                        }, "devprof-fail");
+                        hb.setDaemon(true);
+                        hb.start();
+                    }
+                } catch (Throwable ignored) { }
                 try {
                     // 机器可读的一行（纯 ASCII，方便脚本/CI 断言"帧率够不够、有没有卡"）。
                     // arrgap/arrjank = 帧**到达**的缺口（网络+服务端），gapmax/jank = 帧**呈现**的缺口（客户端）。
@@ -1151,6 +1270,55 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         int code = c.getResponseCode();
         try { c.disconnect(); } catch (Throwable ignored) { }
         return code == 200;
+    }
+
+    /** 2026-11-19：POST 并返回响应体（`/h264-stream-pick` 需要读回 stream/s2codec）。 */
+    private String httpPostForBody(String url, String body) throws Exception {
+        try {
+            return httpPostBody(url, body, false);
+        } catch (Exception e1) {
+            // 局域网自签证书：与 fetchCaptureSpace 同一套"只对私有地址放宽一次"的规则
+            if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) {
+                return httpPostBody(url, body, true);
+            }
+            throw e1;
+        }
+    }
+
+    private static String httpPostBody(String url, String body, boolean insecureTls) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(4000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("content-type", "application/json");
+        if (insecureTls && c instanceof javax.net.ssl.HttpsURLConnection) {
+            javax.net.ssl.HttpsURLConnection h = (javax.net.ssl.HttpsURLConnection) c;
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[] { new AllowAllTrust() }, new SecureRandom());
+            h.setSSLSocketFactory(ctx.getSocketFactory());
+            h.setHostnameVerifier(new AllowAllHost());
+        }
+        byte[] b = body.getBytes("UTF-8");
+        c.setFixedLengthStreamingMode(b.length);
+        try {
+            java.io.OutputStream o = c.getOutputStream();
+            o.write(b);
+            o.flush();
+            o.close();
+        } catch (Throwable ignored) { }
+        int code = c.getResponseCode();
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        if (in != null) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            try { in.close(); } catch (Throwable ignored) { }
+        }
+        try { c.disconnect(); } catch (Throwable ignored) { }
+        if (code != 200) throw new IllegalStateException("http " + code);
+        return new String(bo.toByteArray(), "UTF-8");
     }
 
     private void setHud(final String s) {
@@ -1544,13 +1712,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private volatile boolean released = false;
         private volatile boolean needKey = true;
-        private volatile long frames = 0, drops = 0, rendered = 0;
+        private volatile long frames = 0, drops = 0, rendered = 0, pumped = 0;
         // 2026-11-19（指标口径修正）：原来"上屏 fps"= rendered / (now - 首帧时刻)，是**从首帧起算的
         // 累计平均**。它有两个致命毛病：①一次早期卡顿会永久把数字拖低；②恢复速度 = 每秒 +0.1fps
         // （数学上它只能渐近收敛）。今天实测：解码 88/s、实际呈现 89fps，HUD 却只显示 61→78fps，
         // 差点又一次被写成"APP 端性能问题"（AGENTS §12.2 那条 41fps 很可能就是这个假象）。
         // 现在改成"上次采样到现在"的增量 / 实际间隔 —— 拿到的是**真实瞬时帧率**。
-        private long lastFrames = 0, lastDrops = 0, lastRendered = 0, lastAtNs = 0;
+        private long lastFrames = 0, lastDrops = 0, lastRendered = 0, lastPumped = 0, lastAtNs = 0;
         private volatile long gapMaxNs = 0;   // 本窗口内最长的一次呈现间隔
         private volatile int gapJank = 0;     // 本窗口内 >33ms（掉到 30Hz 以下）的次数
         private volatile long lastPresentNs = 0;
@@ -1596,8 +1764,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         if (a.size() > 0) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(a.toByteArray()));
                         if (c.size() > 0) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(c.toByteArray()));
                     } else {
-                        // H.264：avcC 记录整段放 csd-0，帧保持 AVCC 长度前缀即可
-                        fmt.setByteBuffer("csd-0", ByteBuffer.wrap(description));
+                        // 2026-11-19（H.264 第二路黑屏·真根因）：Android MediaCodec 的 AVC 解码器要 **Annex-B**
+                        // （start code + NALU）；服务端发的是 AVCC（4 字节长度前缀）。把 AVCC 直接喂进去
+                        // **不报错、但一个输出帧都不出**（实测 decode 在涨、present 恒 0、随后输入缓冲耗尽全丢）。
+                        // HEVC 那条路一直有 avccToAnnexB，H.264 漏了。两处一起补：
+                        //   ① csd-0 拆成 Annex-B 的 SPS+PPS；② 每帧 AVCC → Annex-B（见 onFrame）。
+                        ByteArrayOutputStream sps0 = new ByteArrayOutputStream();
+                        ByteArrayOutputStream pps0 = new ByteArrayOutputStream();
+                        extractAvcC(description, sps0, pps0);
+                        ByteArrayOutputStream csd = new ByteArrayOutputStream();
+                        annexB(csd, sps0.toByteArray());
+                        annexB(csd, pps0.toByteArray());
+                        if (csd.size() > 0) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd.toByteArray()));
+                        else fmt.setByteBuffer("csd-0", ByteBuffer.wrap(description));   // 拆不出来就退回原样，别更糟
                     }
                 }
                 codec = MediaCodec.createDecoderByType(wantMime);
@@ -1643,7 +1822,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 ByteBuffer in = c.getInputBuffer(idx);
                 if (in == null) { drops++; return; }
                 in.clear();
-                byte[] payload = "video/hevc".equals(mime) ? avccToAnnexB(data) : data;
+                // 2026-11-19：**两种 codec 都要 AVCC → Annex-B**（MediaCodec 要 Annex-B）。
+                // HEVC 一直是这么做的；H.264 漏了，于是第二路（H.264）只有解码计数、一个输出帧都没有。
+                // avccToAnnexB 自带长度校验，遇到已经是 Annex-B 的数据会原样返回，不会二次破坏。
+                byte[] payload = avccToAnnexB(data);
                 if (payload.length > in.capacity()) { drops++; return; }
                 in.put(payload);
                 c.queueInputBuffer(idx, 0, payload.length, ptsUs, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
@@ -1658,7 +1840,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             try {
                 for (;;) {
                     int out = c.dequeueOutputBuffer(info, 0);
-                    if (out >= 0) { c.releaseOutputBuffer(out, true); continue; }
+                    // 2026-11-19（H.264 上"上屏帧率"恒为 0 的根因）：MediaCodec 的
+                    // OnFrameRenderedListener **不是所有 codec/设备都回调**（这台平板 HEVC 会、H.264 不会）。
+                    // 原来只认它 → H.264 第二路里 present 恒 0（其实画面在动），还会误触发"解不动"自愈。
+                    // 现在同时数 releaseOutputBuffer(render=true) 的次数，二者取大（互不重复计）。
+                    if (out >= 0) { pumped++; c.releaseOutputBuffer(out, true); continue; }
                     if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
                     return;
                 }
@@ -1667,17 +1853,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         String stats() {
             long nowNs = System.nanoTime();
-            long f = frames, d = drops, r = rendered;
+            long f = frames, d = drops, r = rendered, p = pumped;
             double sec = lastAtNs == 0 ? 0 : (nowNs - lastAtNs) / 1e9;
             if (sec < 0.2) sec = 0.2;   // 采样太密时不要放大噪声
-            long df = f - lastFrames, dd = d - lastDrops, dr = r - lastRendered;
-            lastFrames = f; lastDrops = d; lastRendered = r; lastAtNs = nowNs;
+            long df = f - lastFrames, dd = d - lastDrops, dr = r - lastRendered, dp = p - lastPumped;
+            lastFrames = f; lastDrops = d; lastRendered = r; lastPumped = p; lastAtNs = nowNs;
+            // 上屏：优先用 codec 的渲染回调；某些 codec（这台平板的 H.264）不回调 → 用"已提交渲染"的次数兜底
+            long dPresent = dr > 0 ? dr : dp;
             long gmax = gapMaxNs;
             int jank = gapJank;
             gapMaxNs = 0;
             gapJank = 0;
             String kind = "video/hevc".equals(mime) ? "HEVC" : ("video/avc".equals(mime) ? "H.264" : "-");
-            lastPresentFps = dr / sec;
+            lastPresentFps = dPresent / sec;
             lastDecodeFps = df / sec;
             lastDropFps = dd / sec;
             lastGapMaxMs = gmax / 1000000L;
@@ -1725,6 +1913,35 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             if (nal == null || nal.length == 0) return;
             out.write(0); out.write(0); out.write(0); out.write(1);
             out.write(nal, 0, nal.length);
+        }
+
+        /**
+         * 2026-11-19：从 avcC（AVCDecoderConfigurationRecord）里拆出 SPS/PPS。
+         * 布局：0 version / 1 profile / 2 compat / 3 level / 4 (0xFC|lengthSize-1) / 5 (0xE0|numSPS)
+         *       然后 [SPS 长度2B][SPS] …，接着 numPPS(1B)、[PPS 长度2B][PPS] …
+         * 用途：Android MediaCodec 的 AVC 解码器要 **Annex-B** 的 csd-0（start code + SPS + start code + PPS），
+         * 直接把 avcC 整段塞进去它不报错、但一帧都不出（实测 decode 有、present 恒 0）。
+         */
+        static void extractAvcC(byte[] avcC, ByteArrayOutputStream sps, ByteArrayOutputStream pps) {
+            try {
+                if (avcC == null || avcC.length < 8) return;
+                int p = 5;
+                int nSps = avcC[p] & 0x1F; p++;
+                for (int i = 0; i < nSps && p + 2 <= avcC.length; i++) {
+                    int len = ((avcC[p] & 0xFF) << 8) | (avcC[p + 1] & 0xFF); p += 2;
+                    if (len <= 0 || p + len > avcC.length) return;
+                    if (i == 0) sps.write(avcC, p, len);
+                    p += len;
+                }
+                if (p >= avcC.length) return;
+                int nPps = avcC[p] & 0xFF; p++;
+                for (int i = 0; i < nPps && p + 2 <= avcC.length; i++) {
+                    int len = ((avcC[p] & 0xFF) << 8) | (avcC[p + 1] & 0xFF); p += 2;
+                    if (len <= 0 || p + len > avcC.length) return;
+                    if (i == 0) pps.write(avcC, p, len);
+                    p += len;
+                }
+            } catch (Throwable ignored) { }
         }
 
         // hvcC 记录里的 VPS(32)/SPS(33)/PPS(34)，数组段从 offset 22 开始
