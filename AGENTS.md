@@ -164,6 +164,7 @@ cd D:\download\办共\phone-access-product
 |---|---|
 | 产品能力与默认值 | `app/product.config.json`（每个字段都有 `_xxx说明`） |
 | 完整演进史（1.0.4→1.0.27 每版改了什么、为什么） | 同文件的 `_version说明` 字段 |
+| **手机 USB 对比 UU 实验（2026-11-19）** | `docs\交接-手机USB对比UU-2026-11-19.md`（设备序列号、HTTPS 入口判据、测量口径、已改项） |
 | **查细节（§12 的细节已移到 docs）** | `node release-tools\remember.cjs <关键词>`（例：`重连`、`档位`、`缩放`；`--list` 看全部章节标题） |
 | 已知雷区与历史根因 | `app/page.mjs` / `app/screen-server.mjs` 里的**日期注释**（最高可信度） |
 | 架构与脆弱性诊断 | `docs/轻屏-全景总结-2026-11-18.md` |
