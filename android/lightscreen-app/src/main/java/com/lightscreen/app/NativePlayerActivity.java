@@ -1176,9 +1176,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     // 两者差不多 → 锅在上游；只有呈现有缺口 → 锅在解码/上屏。
                     long thisSecGap = arrGapMaxNs;
                     Log.i(TAG, String.format(java.util.Locale.US,
-                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d rebuild=%d sz=%dx%d",
+                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d rebuild=%d sz=%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
-                            thisSecGap / 1000000L, arrJank, d.rebuilds, d.width, d.height));
+                            thisSecGap / 1000000L, arrJank, d.pendingOut, d.backlogWaits, d.rebuilds, d.width, d.height));
                     // 记进"最近 5 秒"环形表（给 ABR 上报用）
                     hSecGapMs[hSecIdx] = (int) (thisSecGap / 1000000L);
                     hSecIdx = (hSecIdx + 1) % hSecGapMs.length;
@@ -1713,6 +1713,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private volatile boolean released = false;
         private volatile boolean needKey = true;
         private volatile long frames = 0, drops = 0, rendered = 0, pumped = 0;
+        // 2026-11-19（积压保护）：已排队未吐出的帧数 / 触发次数
+        private static final int BACKLOG_LIMIT = 12;
+        private volatile int pendingOut = 0;
+        private volatile int backlogWaits = 0;
+        private volatile boolean backlogOn = false;
+        private long lastBacklogLogAt = 0;
         // 2026-11-19（指标口径修正）：原来"上屏 fps"= rendered / (now - 首帧时刻)，是**从首帧起算的
         // 累计平均**。它有两个致命毛病：①一次早期卡顿会永久把数字拖低；②恢复速度 = 每秒 +0.1fps
         // （数学上它只能渐近收敛）。今天实测：解码 88/s、实际呈现 89fps，HUD 却只显示 61→78fps，
@@ -1812,6 +1818,22 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         void onFrame(byte[] data, long ptsUs, boolean key) {
             MediaCodec c = codec;
             if (c == null || released || data == null || data.length == 0) { drops++; return; }
+            // 2026-11-19（对齐网页版 · 积压保护）：**已排队但还没吐出的帧**堆太多 = 解码器吃不下。
+            // 继续喂只会让延迟越积越大（用户感觉"发闷、越用越慢"）。网页版的做法是"停喂 + 等关键帧"
+            // （page.mjs 的 backlog 处理，9 处），原生端原来完全没有这一层。
+            if (pendingOut >= BACKLOG_LIMIT) {
+                if (!backlogOn) {
+                    backlogOn = true;
+                    backlogWaits++;
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - lastBacklogLogAt > 2000) {
+                        lastBacklogLogAt = nowMs;
+                        Log.w(TAG, "解码积压 " + pendingOut + " 帧 → 停喂等关键帧（累计 " + backlogWaits + " 次）");
+                    }
+                }
+                needKey = true;
+                if (!key) { drops++; return; }
+            }
             if (needKey) {
                 if (!key) { drops++; return; }
                 needKey = false;
@@ -1830,6 +1852,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 in.put(payload);
                 c.queueInputBuffer(idx, 0, payload.length, ptsUs, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
                 frames++;
+                pendingOut++;
+                if (pendingOut < BACKLOG_LIMIT) backlogOn = false;
                 drain(c);
             } catch (Throwable ignored) {
                 drops++;
@@ -1844,7 +1868,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     // OnFrameRenderedListener **不是所有 codec/设备都回调**（这台平板 HEVC 会、H.264 不会）。
                     // 原来只认它 → H.264 第二路里 present 恒 0（其实画面在动），还会误触发"解不动"自愈。
                     // 现在同时数 releaseOutputBuffer(render=true) 的次数，二者取大（互不重复计）。
-                    if (out >= 0) { pumped++; c.releaseOutputBuffer(out, true); continue; }
+                    if (out >= 0) {
+                        pumped++;
+                        if (pendingOut > 0) pendingOut--;
+                        if (pendingOut < BACKLOG_LIMIT) backlogOn = false;
+                        c.releaseOutputBuffer(out, true);
+                        continue;
+                    }
                     if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
                     return;
                 }
