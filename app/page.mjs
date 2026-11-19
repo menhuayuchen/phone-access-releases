@@ -92,7 +92,14 @@ select { background:#24262b; color:#c9ccd1; border:1px solid #33363d; border-rad
 body.mini #paTop, body.mini #paDock, body.mini #paHandle, body.mini #paSheet,
 body.mini #srcSheet, body.mini #zoomPop, body.mini #kbbar, body.mini #hint,
 body.mini #blk, body.mini #note, body.mini #viewReset, body.mini #loadOv,
-body.mini .paRing, body.mini .cursorDot { display:none !important; }
+body.mini .paRing, body.mini .cursorDot,
+/* 2026-11-19（用户现场：小窗里"加减重置"那排还在）：#zoomCtl 是**动态创建**的浮条，
+   原来没列进这份手写清单 → 小窗模式照样显示、还把画面挡住。这里补上，连实验浮层一起隐藏。 */
+body.mini #zoomCtl, body.mini #expCursor, body.mini #expOcrBadge, body.mini #expTextLayer,
+body.mini #paBtns { display:none !important; }
+/* 兜底（这才是根治）：小窗模式只留画面 #stage 与触摸层 #overlay，其它**顶层 UI 一律隐藏**。
+   以后再加浮条/徽标也不用记得改这份清单 —— 漏隐藏这种事不应该靠"记得"。 */
+body.mini > div:not(#stage):not(#overlay) { display:none !important; }
 body.mini { background:#000; }
 body.mini #stage { position:fixed; inset:0; flex:none; }
 #overlay { position:absolute; inset:0; z-index:5; touch-action:none; }
