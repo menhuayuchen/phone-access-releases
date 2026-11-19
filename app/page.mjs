@@ -4840,7 +4840,8 @@ async function startH264() {
     if (!cv) {
       cv = document.createElement('canvas');
       cv.id = 'wccv';
-      cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;background:#000;display:none;';
+      // 2026-11-19：新建 canvas 要继承当前「铺满」开关，否则重连后新建的 canvas 又是 contain（黑边自己回来）
+    cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;object-fit:' + (window.__paFill ? 'cover' : 'contain') + ';background:#000;display:none;';
       stage.appendChild(cv);
     }
     cv.style.display = 'block';
@@ -5839,13 +5840,75 @@ function paMiniWindow() {
         els[i].style.objectFit = paFill ? 'cover' : 'contain';
       }
     } catch (e) { }
-    try { window.__paFill = paFill; } catch (e) { }
+    // 2026-11-19（用户现场：浏览器里按「铺满」还有黑边 + 地址栏占地方）：
+    // 光设 object-fit 只解决"裁边"，**没有解决"浏览器的地址栏/状态栏还在"和"竖屏"** ——
+    // 2026-11-18 把全屏+锁横屏删掉了，理由是"APP 里本来就被强制横屏、也是满窗口"，
+    // 但那句话只对 App 壳成立；**直接用浏览器打开时，全屏必须由这里发起**（用户点击就是手势，允许调 API）。
+    try {
+      if (paFill) {
+        var el = document.documentElement;
+        if (!document.fullscreenElement && el.requestFullscreen) {
+          var p = el.requestFullscreen();
+          if (p && p.then) {
+            p.then(function () {
+              // 全屏成功后才允许锁横屏（不在全屏态调用一定失败）
+              try {
+                if (screen.orientation && screen.orientation.lock) {
+                  screen.orientation.lock('landscape').catch(function () { });
+                }
+              } catch (e) { }
+            }).catch(function () { });
+          } else {
+            try {
+              if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { });
+            } catch (e) { }
+          }
+        } else {
+          try {
+            if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { });
+          } catch (e) { }
+        }
+      } else if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(function () { });
+        // 退出全屏时解除方向锁（否则部分浏览器会一直横着）
+        try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) { }
+      }
+    } catch (e) { }
     try { if (persist) localStorage.setItem(KEY, paFill ? '1' : '0'); } catch (e) { }
+    // 新 canvas 在创建时要读这个开关（否则重连后新建的 canvas 又变回 contain → 黑边"自己回来"）
+    try { window.__paFill = paFill; } catch (e) { }
     paBoxDirty();
     sync();
   }
   // 恢复上次选择（默认"完整"，与平板现状一致，不改变老用户观感）
   try { applyFill(localStorage.getItem(KEY) === '1', false); } catch (e) { applyFill(false, false); }
+  // 2026-11-19：上次选了"铺满"的用户，这次进来**只要点一下画面**就自动进全屏 + 锁横屏。
+  // 原因：requestFullscreen 必须由用户手势触发，页面加载时调用一定被拒；
+  // 而"每次都要先点铺满、再点一下"对用户是两步多余操作。这里挂一次性监听（进全屏即解绑）。
+  try {
+    if (paFill && !document.fullscreenElement) {
+      var armFullscreen = function () {
+        try {
+          if (document.fullscreenElement) { unbind(); return; }
+          var el = document.documentElement;
+          if (!el.requestFullscreen) { unbind(); return; }
+          var p = el.requestFullscreen();
+          var chain = function () {
+            try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { }); } catch (e) { }
+            unbind();
+          };
+          if (p && p.then) p.then(chain).catch(function () { });
+          else chain();
+        } catch (e) { }
+      };
+      var unbind = function () {
+        try { document.removeEventListener('pointerdown', armFullscreen, true); } catch (e) { }
+        try { document.removeEventListener('touchend', armFullscreen, true); } catch (e) { }
+      };
+      document.addEventListener('pointerdown', armFullscreen, true);
+      document.addEventListener('touchend', armFullscreen, true);
+    }
+  } catch (e) { }
   b.addEventListener('click', function (e) {
     e.preventDefault(); e.stopPropagation();
     applyFill(!paFill, true);
@@ -12342,7 +12405,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-19.6';
+export const PAGE_VER = '2026-11-19.8';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
