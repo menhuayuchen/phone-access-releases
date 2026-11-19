@@ -172,6 +172,7 @@ cd D:\download\办共\phone-access-product
 | 自适应双向诊断（降下去能不能升回来） | `release-tools\abr-probe.cjs`（也可 `smoke.mjs --abr` 一键跑）<br>⚠ 看 `abrKbps` 字段，不是 `kbps`（后者是配置上限，我第一次就因此误判 ABR 没反应） |
 | 静止 CPU 断言（路线图 A1） | `release-tools\cpu-probe.cjs`（`smoke.mjs --cpu` 调它）<br>阈值 0.15 核；实测 0.012~0.022 |
 | **原生播放器"卡不卡"**（帧率/丢帧/到达空档，判上游还是自己） | `release-tools\native-jank-probe.ps1 -Seconds 10`<br>读法见 §12.8：`arrgap ≈ gapmax` = 上游卡；只有 `gapmax` 大 = 解码/上屏慢 |
+| **"点不动/点不准"端到端复现**（触摸语义回归） | `release-tools\input-target.ps1 -Seconds 60`（弹一个靶子窗口，把坐标写进 `%TEMP%\ls-tap-coords.txt`，事件写进 `%TEMP%\ls-tap-events.log`）<br>`release-tools\ws-tap.cjs <base> <key> <x> <y> <次数>`（走真实 `/ws-input` 发点击）<br>用法见 §12.9：单击=1 次 left-down、长按=right-down+up、两次快速点=doubleclick |
 | 弱网音频量化（代替人耳） | `release-tools\audio-weaknet-probe.cjs` —— 周期卡顿下算**静音占比**（卡 37.5% 时间 → 静音 6.9%） |
 | `docs/架构盘点.md`、`STATUS.md` | **已过期**（写于 page.mjs 1,095 行时代），行号全部失效，只能当背景 |
 
@@ -513,6 +514,46 @@ cd D:\download\办共\phone-access-product
 
 **还没做**：页面（浏览器端）不报健康数据 —— 只有原生播放器在报。浏览器端仍只靠服务端 gap 判定，
 所以"浏览器端弱网收敛"目前不如原生端准。要让页面也发，只需在页面 diag 里带上同样四个字段。
+
+---
+## 12.9 原生播放器触摸语义补全 + "鼠标注入被吞"结论**证伪**（2026-11-19 实测）
+
+### ⚠ 先纠正 11-18 的一个错误结论
+
+11-18 记录过"注入的鼠标按键在这台电脑上极不稳定（能点开但要点半天），怀疑系统层 LL 鼠标钩子
+（MuMu 三件套 / UU远程 / Lenovo 管家 / NVIDIA ShadowPlay）" —— **这条是错的，别再照它去查钩子。**
+
+**当天实测（两次独立）**：
+1. 原始注入：一个 TopMost 靶子窗口 + 直接 `SetCursorPos + SendInput` 点它 → **20/20 = 100%**；
+2. 端到端：同样的靶子，走**真实 `/ws-input`**（App 用同一条路）发 10 次点击 → **10/10 = 100%**。
+   注入器日志里也没有任何 `SendInput` 失败/`err=183`（UIPI）。
+
+**"点半天没反应"的真因（两条，都已修）**：
+1. **操作条开着时，第一次触摸被吞掉**（`swallowGesture`）。而操作条是"不自动隐藏"的（用户要求），
+   于是只要展开过一次，之后每一次点击都要先"空点"把它关掉 —— 和用户描述完全吻合。
+2. 11-18 当时是拿**桌面图标**和 Notepad 菜单验证的：桌面图标本来就要**双击**，单击当然没反应。
+
+### 改了什么（`NativePlayerActivity.handleTouch`，APK v2.0.262）
+
+| 手势 | 行为（与网页版 `page.mjs` 同一套语义） |
+|---|---|
+| 单击 | `click b=0 n=1`；**落点用"按下点"**（手指按下到抬起抖 5~20px 是常态，用抬手点会点哪偏哪 —— 网页版 2026-11-06 踩过） |
+| 拖动 | 超过 **12dp** 阈值才发 `down`；阈值内算"点"，避免手抖变成拖窗口 |
+| 双击 | 距上次点击 <320ms → `click n=2`（与网页版算法一致） |
+| 长按 | **550ms = 右键**（`down b=1` → 抬起 `up b=1`）；右键按下后继续移动 = 右键拖拽 |
+| 双指 | 上下滑 = `wheel d=notches`（18dp 一格，光标固定在两指中点） |
+| 操作条展开时点画面 | 收起工具排，**并且照样把这一下点击下发**（不再吞） |
+
+### 验证（adb 模拟真实触摸 + PC 侧靶子窗口计数）
+
+- 单击 → 靶子 `left-down #1`（1 次）✓
+- 同点按住 900ms → `right-down` + `right-up #1` ✓（**右键终于能用了**）
+- 两次快速点 → `doubleclick #1` ✓
+- 拖动 89px 再停 900ms → 只有 `left-down`（**没有误触右键**）✓
+- 工具排展开时点画面 → 工具排收起，且仍有 `left-down` ✓
+
+**未验证**：双指滚轮 —— `adb shell input` 模拟不了多指，需要真手指在两指上滑一下确认。
+（实现按网页版语义对齐：手指上滑 → `wheel` 正值。）
 
 ---
 ## 13. 审计记录

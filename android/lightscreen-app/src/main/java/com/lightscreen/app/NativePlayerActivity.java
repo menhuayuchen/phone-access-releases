@@ -110,7 +110,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // 必须报：编码器重启/等关键帧会造出 1 秒以上的空档（实测 1286ms），服务端如果当真，
     // 会把它当成"持续卡"把码率砸到 8M 并锁 3 分钟 —— 用户看到的就是"一进就糊"。
     private volatile long streamStartNs = 0;
-    private volatile boolean swallowGesture = false;   // 本次手势只用来"叫出操作条"，不下发
+
+    // 2026-11-19（触摸语义补全，对齐网页版）：单击/拖动/双击/长按右键/双指滚轮。
+    // 原生端原来只有"按下=左键 down、抬起=左键 up"——右键永远用不了、轻微手抖就变成拖拽、
+    // 双指滚动完全没有。这三件事在远控里都是"用不了"级别的缺陷。
+    private static final int TM_NONE = 0, TM_PENDING = 1, TM_DRAG = 2, TM_RIGHT = 3, TM_SCROLL = 4;
+    private int touchMode = TM_NONE;
+    private float touchDownX = 0, touchDownY = 0, scrollLastY = 0, scrollAccum = 0;
+    private long lastTapAt = 0;
+    private Runnable longPressRun = null;
+    private volatile boolean swallowGesture = false;   // （2026-11-19 已废弃：操作条开着时也照样把点击下发）
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override
@@ -190,24 +199,15 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
 
         // 触摸 → 服务端输入通道
-        // 2026-11-18（用户："点一下窗口外的屏幕就可以了"）：工具排展开时，点画面 = 收起它，
-        // 这一下不下发给电脑；工具排收起时，触摸照常走 handleTouch。
+        // 2026-11-18（用户："点一下窗口外的屏幕就可以了"）：工具排展开时，点画面 = 收起它。
+        // 2026-11-19（重要修正）：**收起归收起，这一下照样要下发给电脑**。
+        // 原来把整次手势吞掉（swallowGesture），于是只要操作条开着，用户每点一次电脑都得先"空点"一次
+        // 把它关掉 —— 实测就是用户说的"能点开但要点半天"。
         surfaceView.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent e) {
-                int a = e.getActionMasked();
-                if (a == MotionEvent.ACTION_DOWN) {
-                    if (bar != null && bar.getVisibility() == View.VISIBLE) {
-                        hideBarNow();
-                        swallowGesture = true;
-                        return true;
-                    }
-                    swallowGesture = false;
-                    handleTouch(e);
-                    return true;
-                }
-                if (swallowGesture) {
-                    if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) swallowGesture = false;
-                    return true;
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN
+                        && bar != null && bar.getVisibility() == View.VISIBLE) {
+                    hideBarNow();
                 }
                 handleTouch(e);
                 return true;
@@ -893,26 +893,123 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // ---------------- 输入 ----------------
 
     private void handleTouch(MotionEvent e) {
-        int a = e.getActionMasked();
-        // 2026-11-18：**先 move 再 down**。服务端的 down 是"在当前光标位置按下"，
-        // 原来的顺序（先 down 后 move）等于"在上一个位置按下、拖到新位置再松开"，
-        // 轻则落点不准，重则把单击变成拖拽。页面那边（overlay pointerdown）也是先 move 再 down。
-        int mx = mapX(e.getX()), my = mapY(e.getY());
+        final int a = e.getActionMasked();
+        final int n = e.getPointerCount();
+
         if (a == MotionEvent.ACTION_DOWN) {
-            try {
-                Log.i(TAG, "touch view=" + (int) e.getX() + "," + (int) e.getY()
-                        + " 屏=" + (surfaceView == null ? 0 : surfaceView.getWidth()) + "x"
-                        + (surfaceView == null ? 0 : surfaceView.getHeight())
-                        + " → 桌面=" + mx + "," + my + "（采集 " + capW + "x" + capH + "）");
-            } catch (Throwable ignored) { }
-            sendEvJson("{\"t\":\"move\",\"x\":" + mx + ",\"y\":" + my + "}");
-            sendEvJson("{\"t\":\"down\",\"b\":0}");
-        } else if (a == MotionEvent.ACTION_MOVE) {
-            sendEvJson("{\"t\":\"move\",\"x\":" + mx + ",\"y\":" + my + "}");
-        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-            sendEvJson("{\"t\":\"move\",\"x\":" + mx + ",\"y\":" + my + "}");
-            sendEvJson("{\"t\":\"up\",\"b\":0}");
+            touchDownX = e.getX();
+            touchDownY = e.getY();
+            scrollAccum = 0;
+            if (n >= 2) { startScroll(e); return; }
+            touchMode = TM_PENDING;
+            sendEvJson(moveJson(touchDownX, touchDownY));   // 点哪指哪：按下就把光标放过去
+            startLongPress();
+            return;
         }
+        if (a == MotionEvent.ACTION_POINTER_DOWN) {
+            if (n >= 2) startScroll(e);                    // 第二根手指落下 → 切滚轮（光标固定在两指中点）
+            return;
+        }
+        if (a == MotionEvent.ACTION_MOVE) {
+            if (touchMode == TM_SCROLL) { scrollStep(e); return; }
+            if (touchMode == TM_RIGHT) {
+                // 右键已按下时移动光标是正常鼠标行为（拖右键选中/移动文件都要用），网页版也这么做
+                sendEvJson(moveJson(e.getX(), e.getY()));
+                return;
+            }
+            if (touchMode == TM_PENDING) {
+                // 拖动阈值（12dp）：没有它，手指落点的 5~20px 抖动会被当成拖拽，
+                // 于是"想点一下"变成"把窗口拖走了" —— 网页版 2026-11-06 也踩过同一个坑。
+                if (Math.hypot(e.getX() - touchDownX, e.getY() - touchDownY) < dp(12)) return;
+                touchMode = TM_DRAG;
+                stopLongPress();
+                sendEvJson("{\"t\":\"down\",\"b\":0}");
+            }
+            if (touchMode == TM_DRAG) sendEvJson(moveJson(e.getX(), e.getY()));
+            return;
+        }
+        if (a == MotionEvent.ACTION_POINTER_UP) {
+            if (touchMode == TM_SCROLL) touchMode = TM_NONE;
+            return;
+        }
+        if (a == MotionEvent.ACTION_UP) {
+            stopLongPress();
+            if (touchMode == TM_RIGHT) {
+                sendEvJson("{\"t\":\"up\",\"b\":1}");
+                touchMode = TM_NONE;
+                return;
+            }
+            if (touchMode == TM_SCROLL) { touchMode = TM_NONE; return; }
+            if (touchMode == TM_DRAG) {
+                sendEvJson(moveJson(e.getX(), e.getY()));
+                sendEvJson("{\"t\":\"up\",\"b\":0}");
+                touchMode = TM_NONE;
+                return;
+            }
+            if (touchMode == TM_PENDING) {
+                // 单击：落点用**按下点**（手指按下到抬起抖 5~20px 是常态，用抬手点会点哪偏哪）。
+                // 用注入器的 click 事件（一次做完 down+up），不会留"按键卡住"。
+                long nowMs = System.currentTimeMillis();
+                boolean dbl = (nowMs - lastTapAt) < 320;
+                lastTapAt = dbl ? 0 : nowMs;
+                sendEvJson(moveJson(touchDownX, touchDownY));
+                sendEvJson("{\"t\":\"click\",\"b\":0,\"n\":" + (dbl ? 2 : 1) + "}");
+                touchMode = TM_NONE;
+            }
+            return;
+        }
+        if (a == MotionEvent.ACTION_CANCEL) {
+            stopLongPress();
+            if (touchMode == TM_DRAG) sendEvJson("{\"t\":\"up\",\"b\":0}");
+            if (touchMode == TM_RIGHT) sendEvJson("{\"t\":\"up\",\"b\":1}");
+            touchMode = TM_NONE;
+        }
+    }
+
+    /** 长按 550ms = 右键（与网页版同一套语义；远控里没有右键等于用不了上下文菜单）。 */
+    private void startLongPress() {
+        stopLongPress();
+        longPressRun = new Runnable() {
+            @Override public void run() {
+                if (touchMode != TM_PENDING) return;
+                touchMode = TM_RIGHT;
+                sendEvJson("{\"t\":\"down\",\"b\":1}");
+            }
+        };
+        ui.postDelayed(longPressRun, 550);
+    }
+
+    private void stopLongPress() {
+        try { if (longPressRun != null) ui.removeCallbacks(longPressRun); } catch (Throwable ignored) { }
+        longPressRun = null;
+    }
+
+    /** 双指：光标固定在两指中点，只累计纵向位移发滚轮（网页版同款，18dp 一格）。 */
+    private void startScroll(MotionEvent e) {
+        stopLongPress();
+        touchMode = TM_SCROLL;
+        scrollAccum = 0;
+        float cy = (e.getY(0) + e.getY(1)) / 2f;
+        float cx = (e.getX(0) + e.getX(1)) / 2f;
+        scrollLastY = cy;
+        sendEvJson(moveJson(cx, cy));
+    }
+
+    private void scrollStep(MotionEvent e) {
+        int cnt = e.getPointerCount();
+        if (cnt < 2) return;
+        float cy = (e.getY(0) + e.getY(1)) / 2f;
+        scrollAccum += (scrollLastY - cy);   // 手指上滑 → 正值 → 滚轮向上（与网页版符号一致）
+        scrollLastY = cy;
+        int step = Math.max(1, dp(18));
+        int notch = (int) (scrollAccum / step);
+        if (notch == 0) return;
+        scrollAccum -= notch * step;
+        sendEvJson("{\"t\":\"wheel\",\"d\":" + notch + "}");
+    }
+
+    private String moveJson(float vx, float vy) {
+        return "{\"t\":\"move\",\"x\":" + mapX(vx) + ",\"y\":" + mapY(vy) + "}";
     }
 
     // 视图坐标 → **采集（远程桌面）坐标**。参照系必须是采集分辨率，不是流分辨率（见 fetchCaptureSpace）。
