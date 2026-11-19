@@ -42,9 +42,11 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
   else bad('GOP_SEC', 'GOP_SEC 不是 2', `实际 = ${m ? m[1] : '找不到'} → 更新 AGENTS.md §2/§10`);
 }
 {
+  // 2026-11-19（产品口径修正）：PA_MAX_W 是**产品上限**（2560），不是这块平板的极限（2368）。
+  // 这条断言原来盯着 2368，正好把"设备极限当产品极限"这个错误固化住了 —— 现在盯 2560。
   const m = /var PA_MAX_W\s*=\s*(\d+)/.exec(read('app/page.mjs'));
-  if (m && m[1] === '2368') ok('PA_MAX_W', 'PA_MAX_W = 2368（§2）');
-  else bad('PA_MAX_W', 'PA_MAX_W 不是 2368', `实际 = ${m ? m[1] : '找不到'} → 更新 AGENTS.md §2`);
+  if (m && m[1] === '2560') ok('PA_MAX_W', 'PA_MAX_W = 2560（§2 产品能力上限）');
+  else bad('PA_MAX_W', 'PA_MAX_W 不是 2560', `实际 = ${m ? m[1] : '找不到'} → 更新 AGENTS.md §2`);
 }
 {
   const src = read('app/screen-server.mjs');
