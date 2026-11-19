@@ -2254,6 +2254,10 @@ function h264Start() {
       h264.proc = np;
       h264.startedAt = Date.now();
       h264AttachNative(np);
+      // 2026-11-19（第二路跟随主路）：第二路档位是在 spawn 之前算的，而这次重启可能正是因为
+      // 主路宽度变了（换档/配置热重载/设备降档）。等编码器起来再算一次：
+      // 主路变窄 → 第二路要跟着降；主路有观众时走"推迟"（不打断主路），没有才真正换档。
+      setTimeout(() => { try { h264DualReplan('post-start'); } catch { } }, 2500);
       return;
     } catch (e) {
       console.log('h264: [native] 启动失败，回退 ffmpeg：' + String(e && e.message || e));
