@@ -2448,6 +2448,10 @@ function h264NoteClientAspect(cid, vw, vh, why) {
   if (!(w >= 200 && h >= 200)) return null;
   const a = w / h;
   if (!(a >= 0.8 && a <= 5)) return null;
+  // 2026-11-19（紧急回退开关）：用户当场要求"不要铺满了，要全屏就得了"，
+  // 且担心按比例出流引起抖动。这里加配置闸门：只有 screen.h264.fitClients === true 才启用；
+  // 默认关闭 = 出流尺寸只跟档位走（老行为），不切比例、不裁剪、不额外重启。
+  try { if (!(cfgH264 && cfgH264.fitClients === true)) { return null; } } catch { return null; }
   // 2026-11-19（设备多样，防"两台不同比例互相抢"）：同时有多台在看时，**不**因为新请求就换比例，
   // 只在"只有一台在看"（或本来没有比例）时才接受 —— 否则手机 20:9 和平板 16:10 会来回切，画面一直在变。
   let _viewers = 0;

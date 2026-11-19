@@ -5857,58 +5857,37 @@ function paMiniWindow() {
   var KEY = 'paFillMode';
   function sync() {
     try {
-      b.textContent = paFill ? '完整' : '铺满';
+      b.textContent = paFill ? '退出全屏' : '全屏';
       b.classList.toggle('on', paFill);
-      b.title = paFill
-        ? '当前：铺满（裁掉超出的边，填满屏幕）—— 点一下改回完整'
-        : '当前：完整（黑边保留，画面不被裁）—— 点一下改成铺满';
+      b.title = paFill ? '当前：全屏（隐藏浏览器栏）—— 点一下退出' : '点一下全屏（隐藏浏览器栏 + 锁横屏）';
     } catch (e) { }
   }
   function applyFill(on, persist) {
+    // 2026-11-19（用户："不要铺满了，要全屏就得了"）：
+    // 这里**只做全屏**，不再改 object-fit —— 那会裁掉/拉伸画面，是上一版"画面出屏幕外"的根源。
+    // 画面永远 contain：完整、不裁、不变形；黑边要不要由服务端按比例出流解决（不在客户端硬裁）。
     paFill = !!on;
-    // 画面元素的 object-fit 跟着切；canvas 的样式在创建时写死，所以按标签一起处理。
     try {
       var els = document.querySelectorAll('#img, #vid, #stage canvas');
-      for (var i = 0; i < els.length; i++) {
-        els[i].style.objectFit = paFill ? 'cover' : 'contain';
-      }
+      for (var i = 0; i < els.length; i++) els[i].style.objectFit = 'contain';
     } catch (e) { }
-    // 2026-11-19（用户现场：浏览器里按「铺满」还有黑边 + 地址栏占地方）：
-    // 光设 object-fit 只解决"裁边"，**没有解决"浏览器的地址栏/状态栏还在"和"竖屏"** ——
-    // 2026-11-18 把全屏+锁横屏删掉了，理由是"APP 里本来就被强制横屏、也是满窗口"，
-    // 但那句话只对 App 壳成立；**直接用浏览器打开时，全屏必须由这里发起**（用户点击就是手势，允许调 API）。
     try {
       if (paFill) {
         var el = document.documentElement;
         if (!document.fullscreenElement && el.requestFullscreen) {
-          var p = el.requestFullscreen();
-          if (p && p.then) {
-            p.then(function () {
-              // 全屏成功后才允许锁横屏（不在全屏态调用一定失败）
-              try {
-                if (screen.orientation && screen.orientation.lock) {
-                  screen.orientation.lock('landscape').catch(function () { });
-                }
-              } catch (e) { }
-            }).catch(function () { });
-          } else {
-            try {
-              if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { });
-            } catch (e) { }
-          }
+          var pr = el.requestFullscreen();
+          if (pr && pr.then) pr.then(function () {
+            try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { }); } catch (e) { }
+          }).catch(function () { });
         } else {
-          try {
-            if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { });
-          } catch (e) { }
+          try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function () { }); } catch (e) { }
         }
       } else if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(function () { });
-        // 退出全屏时解除方向锁（否则部分浏览器会一直横着）
         try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) { }
       }
     } catch (e) { }
     try { if (persist) localStorage.setItem(KEY, paFill ? '1' : '0'); } catch (e) { }
-    // 新 canvas 在创建时要读这个开关（否则重连后新建的 canvas 又变回 contain → 黑边"自己回来"）
     try { window.__paFill = paFill; } catch (e) { }
     paBoxDirty();
     sync();
