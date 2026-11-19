@@ -91,7 +91,9 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
     ['release-tools/check-page.mjs', '模板完整性校验器（§5-②）'],
     ['release-tools/smoke.mjs', '一键体检（§5-①）'],
     ['release-tools/check-gop.cjs', 'GOP 检查（§5-①b/③）'],
-    ['release-tools/check-agents.mjs', '本脚本自身（§11.2 复核入口）'],
+    // 2026-11-19：文档瘦身的配套检索工具（AGENTS 超注入上限后，细节靠它按需捞）
+  ['release-tools/remember.cjs', '手册按需检索（AGENTS §12.A 索引）'],
+  ['release-tools/check-agents.mjs', '本脚本自身（§11.2 复核入口）'],
   ];
   for (const [f, what] of tools) {
     if (existsSync(join(ROOT, f))) ok('tool:' + f, what);
