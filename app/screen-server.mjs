@@ -1870,6 +1870,21 @@ function h264NativeDualOn() {
   try {
     if (!h264NativeWanted()) return false;
     if (!(cfgH264 ? cfgH264.nativeDual !== false : false)) return false;
+    // 2026-11-19（真机故障护栏 · 当天踩到）：**二路刚失败过就别再试**。
+    // 现场：主路 2560×1600@90 时，第二路 1920×1200@60 的 MapInputResource 连续 8 次 rc=8（显存/资源），
+    // 回退成 single 之后主路也 15 秒不吐帧，看门狗反复重启（用户侧就是黑屏+抖动）。
+    // 教训：不要在"已经证明会失败"的环境里反复重建 —— 冷却期内只跑单路，主路优先。
+    if (Number(h264.dualFailUntil) > Date.now()) {
+      try {
+        if (!h264.__dualCoolLogged) {
+          h264.__dualCoolLogged = 1;
+          console.log('h264: [native] 第二路失败冷却中（还剩 '
+            + Math.round((Number(h264.dualFailUntil) - Date.now()) / 1000) + ' 秒）→ 只跑单路');
+        }
+      } catch { }
+      return false;
+    }
+    h264.__dualCoolLogged = 0;
     const p2 = h264NativeDualProfile();
     // 主路本来就不重（宽 ≤ 目标宽且 fps ≤ 目标 fps）→ 开两路纯属浪费，保持单路
     return (p2.w < (H264_W || 0)) || (p2.fps < (H264_FPS || 0));
@@ -2189,7 +2204,33 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     const lines = s.split('\n');
     h264.lastError = lines.slice(-1)[0];
     // 2026-11-17：**每一行都要记** —— 之前只记最后一行，init 失败时的具体 rc 全被吞掉，只能靠猜
-    for (const ln of lines) { if (ln.trim()) console.log('h264: [native] ' + ln.trim().slice(0, 200)); }
+    for (const ln of lines) {
+      if (!ln.trim()) continue;
+      console.log('h264: [native] ' + ln.trim().slice(0, 200));
+      // 2026-11-19（真机故障护栏 · 第二路）：MapInputResource/InitializeEncoder rc=8 时说明这次环境
+      // 开不了两路（显存/资源）。记录 10 分钟冷却，避免每 3 秒重试一次把主路也拖崩。
+      try {
+        if (/\[s2\]\s*(FAIL|MapInputResource|InitializeEncoder)/.test(ln)) {
+          h264.dualFailUntil = Date.now() + 10 * 60 * 1000;
+          if (!h264.__dualFailLogged) {
+            h264.__dualFailLogged = 1;
+            console.log('h264: [native] 第二路初始化失败 → 冷却 10 分钟（期间只跑单路，主路优先）');
+            // 二路失败的那几次尝试可能留下坏资源，主路跟着不吐帧 → 5 秒内没出帧就**干净重启一次**
+            // （比等看门狗 15 秒再重启快得多，用户少黑 10 秒）。
+            const framesAt = Number(h264.frames) || 0;
+            const t = setTimeout(() => {
+              try {
+                if (h264.proc !== proc) return;                  // 进程已换，不用管
+                if ((Number(h264.frames) || 0) > framesAt) return; // 主路在出帧 → 正常
+                console.log('h264: [native] 二路失败后主路 5 秒没出帧 → 干净重启（不带着坏资源继续）');
+                h264ForceRestart('dual-fail-stall');
+              } catch { }
+            }, 5000);
+            if (t.unref) t.unref();
+          }
+        }
+      } catch { }
+    }
   });
   proc.on('exit', (code) => {
     const wasCurrent = (h264.proc === proc);
@@ -5836,9 +5877,12 @@ async function tailscaleSummary() {
 const CLIP_MAX_BYTES = 64 * 1024;
 function readSystemClipboard() {
   return new Promise((resolve) => {
+    // 2026-11-19（真机踩到）：超时从 5 秒放宽到 12 秒。
+    // 现场：编码器抖动/机器繁忙时，PowerShell 冷启动就超过 5 秒 → 剪贴板接口报 500，
+    // 而用户看到的只是"发送失败"，很容易误判成功能坏了。剪贴板不是热路径，宁可多等。
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw'],
-      { timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      { timeout: 12000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
         if (err) return resolve({ ok: false, error: String((err && err.message) || err) });
         resolve({ ok: true, text: String(stdout || '') });
       });
@@ -5851,7 +5895,7 @@ function writeSystemClipboard(text) {
     const ps = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; '
       + '$t=Get-Content -LiteralPath \'' + tmp.replace(/'/g, "''") + '\' -Raw -Encoding UTF8; Set-Clipboard -Value $t';
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { timeout: 5000, windowsHide: true }, (err) => {
+      { timeout: 12000, windowsHide: true }, (err) => {
         try { unlinkSync(tmp); } catch { }
         if (err) return resolve({ ok: false, error: String((err && err.message) || err) });
         resolve({ ok: true });

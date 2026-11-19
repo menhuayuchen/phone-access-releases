@@ -477,6 +477,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.addView(makeSheetBtn("改地址", new Runnable() { public void run() { finishToSettings(); } }));
         g.addView(makeSheetBtn("小窗", new Runnable() { public void run() { setHud("原生播放器 · 小窗暂未移植"); closeSheet(); } }));
         g.addView(makeSheetBtn("设置", new Runnable() { public void run() { finishToSettings(); } }));
+        // 2026-11-19（剪贴板）：与网页版同一个服务端接口（GET/POST /clipboard，≤64KB），语义也一致：
+        //   ①「粘贴到电脑」= 把本机剪贴板写进电脑剪贴板（然后电脑上 Ctrl+V）
+        //   ②「取电脑剪贴板」= 把电脑剪贴板读回本机（然后在本机任意输入框粘贴）
+        g.addView(makeSheetBtn("粘贴到电脑", new Runnable() { public void run() { pushClipboardToPc(); } }));
+        g.addView(makeSheetBtn("取电脑剪贴板", new Runnable() { public void run() { pullClipboardFromPc(); } }));
         // 第四行
         g.addView(makeSheetBtn("套餐", new Runnable() { public void run() { setHud("原生播放器 · 套餐在网页设置里"); closeSheet(); } }));
         g.addView(makeSheetBtn("关于", new Runnable() { public void run() { setHud("原生播放器 · 关于在网页设置里"); closeSheet(); } }));
@@ -537,6 +542,79 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 }
             }
         }).start();
+    }
+
+    // ---------------- 剪贴板（与网页版共用 /clipboard 接口） ----------------
+
+    /** 本机 → 电脑：把本机剪贴板写进电脑剪贴板（不直接打字，语义与网页版一致：电脑上 Ctrl+V）。 */
+    private void pushClipboardToPc() {
+        closeSheet();
+        String text = "";
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null
+                    && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+                if (cs != null) text = cs.toString();
+            }
+        } catch (Throwable e) {
+            setHud("原生播放器 · 读本机剪贴板失败：" + e);
+            return;
+        }
+        if (text == null || text.length() == 0) {
+            setHud("原生播放器 · 本机剪贴板是空的（先复制一段文字再来）");
+            return;
+        }
+        final String body = "{\"text\":\"" + jsonEsc(text) + "\"}";
+        final String url = joinHttp(base, "/clipboard") + "?k=" + enc(key);
+        setHud("原生播放器 · 正在发送 " + text.length() + " 字到电脑…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String resp = httpPostForBody(url, body);
+                    boolean ok = resp != null && resp.indexOf("\"ok\":true") >= 0;
+                    setHud(ok ? "原生播放器 · 已写入电脑剪贴板，去电脑上 Ctrl+V"
+                              : "原生播放器 · 发送失败：" + (resp == null ? "无响应" : resp));
+                } catch (Throwable e) {
+                    setHud("原生播放器 · 发送失败：" + e.getMessage());
+                }
+            }
+        }, "clip-push").start();
+    }
+
+    /** 电脑 → 本机：读电脑剪贴板并写进本机剪贴板（随后在本机任意输入框粘贴）。 */
+    private void pullClipboardFromPc() {
+        closeSheet();
+        final String url = joinHttp(base, "/clipboard") + "?k=" + enc(key) + "&_=" + System.currentTimeMillis();
+        setHud("原生播放器 · 正在读电脑剪贴板…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String resp = null;
+                    try {
+                        resp = httpGet(url, false);
+                    } catch (Throwable e1) {
+                        if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) resp = httpGet(url, true);
+                        else throw e1;
+                    }
+                    String txt = jStr(resp, "text");
+                    if (txt == null) txt = "";
+                    if (txt.length() == 0) {
+                        setHud("原生播放器 · 电脑剪贴板是空的");
+                        return;
+                    }
+                    try {
+                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("轻屏", txt));
+                    } catch (Throwable ignored) { }
+                    setHud("原生播放器 · 已取回 " + txt.length() + " 字（在本机任意输入框长按粘贴）");
+                } catch (Throwable e) {
+                    setHud("原生播放器 · 读取失败：" + e.getMessage());
+                }
+            }
+        }, "clip-pull").start();
     }
 
     private void reconnectNow() {
