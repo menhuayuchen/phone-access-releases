@@ -575,11 +575,12 @@ class NvEncSpike
                 Marshal.WriteIntPtr(map, 16, regPtr);
                 int rc2 = fMapRes(session, map);
                 // 2026-11-17：实测偶发 rc=8（OUT_OF_MEMORY）—— 上个编码器被杀后显存还没回收。
-                // 重试 4 次、每次 250ms，基本都能过；真不行再报错让服务端重建进程。
-                for (int attempt = 1; rc2 != NV_ENC_SUCCESS && attempt <= 4; attempt++)
+                // 2026-11-19：4×250ms 在"服务刚重启、两路同时起"时不够（实测第二路映射失败、
+                // 按兜底退化成单路，直到下次重启才恢复）。放宽到 8×300ms（约 2.4 秒）。
+                for (int attempt = 1; rc2 != NV_ENC_SUCCESS && attempt <= 8; attempt++)
                 {
                     Console.WriteLine("[s" + idx + "] MapInputResource rc=" + rc2 + " → 第 " + attempt + " 次重试");
-                    System.Threading.Thread.Sleep(250);
+                    System.Threading.Thread.Sleep(300);
                     rc2 = fMapRes(session, map);
                 }
                 if (rc2 != NV_ENC_SUCCESS) { Console.WriteLine("[s" + idx + "] FAIL: MapInputResource rc=" + rc2 + " " + LastErr()); return false; }
