@@ -93,6 +93,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile int serverCapW = 0;
     private volatile int capW = 0, capH = 0;
     private volatile long lastStatsAt = 0;
+    // 2026-11-19（"偶发卡一下"定位）：帧**到达**间隔。与 Decoder 里的"呈现间隔"对比，
+    // 就能判断卡顿在上游（网络/服务端）还是在我们自己（解码/上屏）。
+    private volatile long lastArriveNs = 0;
+    private volatile long arrGapMaxNs = 0;
+    private volatile int arrJank = 0;
     private volatile boolean swallowGesture = false;   // 本次手势只用来"叫出操作条"，不下发
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -386,7 +391,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.addView(makeSheetBtn("关于", new Runnable() { public void run() { setHud("原生播放器 · 关于在网页设置里"); closeSheet(); } }));
         g.addView(makeSheetBtn("重新连接", new Runnable() { public void run() { reconnectNow(); closeSheet(); } }));
         // 第五行：返回网页版（用户明确要求：返回要回到"非原生播放器"）
-        g.addView(makeSheetBtn("返回网页版", new Runnable() { public void run() { finish(); } }));
+        g.addView(makeSheetBtn("返回网页版", new Runnable() { public void run() { explicitExit = true; finish(); } }));
 
         box.addView(g);
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
@@ -504,6 +509,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     /** "设置"：带着结果回 WebView，由 MainActivity 点一下页面右上角的齿轮（画质/设置都在那儿）。 */
     private void finishToSettings() {
+        explicitExit = true;   // 主动去设置：回来后不要被自动拉回播放器
         try { setResult(RESULT_OK, new android.content.Intent().putExtra("action", "settings")); } catch (Throwable ignored) { }
         finish();
     }
@@ -659,6 +665,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 inputWs.start();
             }
         } catch (Throwable e) { Log.w(TAG, "input start: " + e); }
+        startAudio();
+    }
+
+    // 2026-11-19（真机实测）：音频要能单独关。切后台时视频会随 Surface 销毁停掉，
+    // 但音频通道原来只在 onDestroy 才关 —— 平板切到桌面/锁屏还在出声，还一直从电脑拉 PCM。
+    private synchronized void startAudio() {
         try {
             if (audio == null) {
                 audio = new AudioPlayer();
@@ -667,11 +679,15 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable e) { Log.w(TAG, "audio start: " + e); }
     }
 
+    private synchronized void stopAudio() {
+        try { if (audio != null) audio.stop(); } catch (Throwable ignored) { }
+        audio = null;
+    }
+
     private synchronized void stopAux() {
         try { if (inputWs != null) inputWs.stop(); } catch (Throwable ignored) { }
         inputWs = null;
-        try { if (audio != null) audio.stop(); } catch (Throwable ignored) { }
-        audio = null;
+        stopAudio();
     }
 
     // ---------------- Surface 生命周期 ----------------
@@ -743,6 +759,50 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         super.onDestroy();
     }
 
+    /**
+     * 2026-11-19（真机实测）：切后台必须停视频 + 停音频。
+     *
+     * 原来只有 surfaceDestroyed → stopStream，音频通道一直活着：平板切到桌面/锁屏后还在出声、
+     * 还在从电脑拉 PCM（48kHz 立体声约 190KB/s），既费电也费流量；用户回来时又因为音频缓冲里
+     * 全是旧数据，前一两秒是"错位的声音"。
+     *
+     * 输入通道**故意不停**：它是常驻的（见 startAux 注释），回来立刻能点，不会丢第一批触摸。
+     */
+    @Override protected void onPause() {
+        super.onPause();
+        try {
+            // 2026-11-19：给 MainActivity 留一个"刚才用户在看原生播放器"的标记。
+            // 原因：MainActivity 是 singleTask —— 从桌面点图标回来时系统会把本 Activity **结束掉**，
+            // 用户看到的是网页版，得重新走一遍「设置→画质→原生播放器」。这里有标记，MainActivity
+            // 在 onResume 时就能把原生播放器拉回来（用户主动退出/点设置的不拉，见 explicitExit）。
+            getSharedPreferences("pa-native", MODE_PRIVATE).edit()
+                    .putLong("lastAt", System.currentTimeMillis())
+                    .putBoolean("wants", !explicitExit)
+                    .apply();
+        } catch (Throwable ignored) { }
+        try { stopStream(); } catch (Throwable ignored) { }
+        try { stopAudio(); } catch (Throwable ignored) { }
+    }
+
+    /** 用户是不是"主动离开"（返回键 / 返回网页版 / 去设置）。主动离开就不该被自动拉回来。 */
+    private volatile boolean explicitExit = false;
+
+    @Override public void onBackPressed() {
+        explicitExit = true;
+        super.onBackPressed();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        startAudio();
+        try {
+            SurfaceHolder h = surfaceView == null ? null : surfaceView.getHolder();
+            Surface s = h == null ? null : h.getSurface();
+            // surfaceCreated 也会拉起一次，这里只补"回到前台但 Surface 还在"的情况，避免双开
+            if (s != null && s.isValid() && videoWs == null) startStream(s);
+        } catch (Throwable ignored) { }
+    }
+
     // ---------------- 协议处理 ----------------
 
     private void handleInit(String json) {
@@ -774,6 +834,18 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void handleFrame(byte[] p) {
+        // 2026-11-19（定位"偶发卡一下"）：记录**帧到达**的间隔。有它才能区分
+        // "网络/传输把帧卡住了"（到达就有缺口）和"解码/上屏自己慢"（到达均匀、呈现有缺口）。
+        try {
+            long now = System.nanoTime();
+            long prev = lastArriveNs;
+            lastArriveNs = now;
+            if (prev > 0) {
+                long g = now - prev;
+                if (g > arrGapMaxNs) arrGapMaxNs = g;
+                if (g > 33000000L) arrJank++;
+            }
+        } catch (Throwable ignored) { }
         try {
             if (p == null || p.length < 9) return;
             // 两种布局都要兼容（单路 9 字节 / 双路 10 字节，服务端按 h264DualOn 决定）
@@ -845,9 +917,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         InputClient c = inputWs;
         if (c == null) return;
         String msg = "{\"t\":\"in\",\"ev\":[" + evJson + "]}";
-        try { Log.i(TAG, "send " + msg); } catch (Throwable ignored) { }
+        // 2026-11-19（拖动发涩的一个真实来源）：原来这里每条事件都 Log.i 一次。
+        // 实测拖 6.4 秒产生 558 条日志 —— 90 次/秒的 logcat binder 写入全部压在 **UI 线程**上
+        // （触摸回调就在 UI 线程），和画面/工具栏抢同一个线程。改成默认不打印。
+        if (TRACE_TOUCH) { try { Log.i(TAG, "send " + msg); } catch (Throwable ignored) { } }
         c.sendInput(msg);
     }
+
+    private static final boolean TRACE_TOUCH = false;
 
     // ---------------- HUD ----------------
 
@@ -857,7 +934,17 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             if (d != null) {
                 String s = d.stats();
                 setHud(s);
-                try { Log.i(TAG, "stats " + s); } catch (Throwable ignored) { }
+                try {
+                    // 机器可读的一行（纯 ASCII，方便脚本/CI 断言"帧率够不够、有没有卡"）。
+                    // arrgap/arrjank = 帧**到达**的缺口（网络+服务端），gapmax/jank = 帧**呈现**的缺口（客户端）。
+                    // 两者差不多 → 锅在上游；只有呈现有缺口 → 锅在解码/上屏。
+                    Log.i(TAG, String.format(java.util.Locale.US,
+                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d rebuild=%d sz=%dx%d",
+                            d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
+                            arrGapMaxNs / 1000000L, arrJank, d.rebuilds, d.width, d.height));
+                    arrGapMaxNs = 0;
+                    arrJank = 0;
+                } catch (Throwable ignored) { }
             }
             ui.postDelayed(this, 1000);
         }
@@ -960,8 +1047,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // 2026-11-18（真机踩到）：触摸回调跑在 UI 线程，直接写 socket 会抛
         // NetworkOnMainThreadException（事件全部丢失、日志里只有 ws write failed）。
         // 所以这里做一个小队列 + 专用写线程，UI 线程只 offer。
-        private final java.util.concurrent.ConcurrentLinkedQueue<String> q =
-                new java.util.concurrent.ConcurrentLinkedQueue<String>();
+        //
+        // 2026-11-19（手感"迟到"）：弱网下发一大就阻塞在 sendText 上，队列里会攒下几十条
+        // 已经过期的 move，手指停下后光标还要再挪 1~2 秒。move 是**绝对坐标**，中间点毫无意义，
+        // 所以只保留**队尾那一条**（必须保留顺序：down/up 绝不能和 move 换位，见 E42/E43）。
+        private final java.util.ArrayDeque<String> q = new java.util.ArrayDeque<String>();
         private volatile boolean running;
 
         InputClient(String url) { this.url = url; }
@@ -991,7 +1081,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             Thread wr = new Thread(new Runnable() {
                 @Override public void run() {
                     while (running) {
-                        String s2 = q.poll();
+                        String s2 = take();
                         if (s2 == null) {
                             try { Thread.sleep(2); } catch (Throwable e) { return; }
                             continue;
@@ -1007,8 +1097,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         void sendInput(String json) {
             if (json == null) return;
-            if (q.size() > 200) q.poll();   // 防积压（断线时别无限增长）
-            q.offer(json);
+            synchronized (q) {
+                // 连续的 move 只留最后一条（队尾是 move 且新的也是 move → 顶掉旧的）
+                if (json.indexOf("\"t\":\"move\"") >= 0 && !q.isEmpty()) {
+                    String last = q.peekLast();
+                    if (last != null && last.indexOf("\"t\":\"move\"") >= 0) q.pollLast();
+                }
+                while (q.size() > 200) q.pollFirst();   // 防积压（断线时别无限增长）
+                q.addLast(json);
+            }
+        }
+
+        private String take() {
+            synchronized (q) { return q.pollFirst(); }
         }
 
         void stop() { running = false; if (ws != null) ws.stop(); }
@@ -1241,7 +1342,21 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private volatile boolean released = false;
         private volatile boolean needKey = true;
         private volatile long frames = 0, drops = 0, rendered = 0;
-        private volatile long renderedT0 = 0;
+        // 2026-11-19（指标口径修正）：原来"上屏 fps"= rendered / (now - 首帧时刻)，是**从首帧起算的
+        // 累计平均**。它有两个致命毛病：①一次早期卡顿会永久把数字拖低；②恢复速度 = 每秒 +0.1fps
+        // （数学上它只能渐近收敛）。今天实测：解码 88/s、实际呈现 89fps，HUD 却只显示 61→78fps，
+        // 差点又一次被写成"APP 端性能问题"（AGENTS §12.2 那条 41fps 很可能就是这个假象）。
+        // 现在改成"上次采样到现在"的增量 / 实际间隔 —— 拿到的是**真实瞬时帧率**。
+        private long lastFrames = 0, lastDrops = 0, lastRendered = 0, lastAtNs = 0;
+        private volatile long gapMaxNs = 0;   // 本窗口内最长的一次呈现间隔
+        private volatile int gapJank = 0;     // 本窗口内 >33ms（掉到 30Hz 以下）的次数
+        private volatile long lastPresentNs = 0;
+        private volatile int rebuilds = 0;    // 解码器重建次数（换档/换 codec 会重建，期间无帧）
+        // 最近一次 stats() 算出的数字，给 statsTick 打一行 ASCII 日志用
+        // （logcat 里中文/换行都不好解析，机器读的那行必须只有 ASCII）。
+        volatile double lastPresentFps = 0, lastDecodeFps = 0, lastDropFps = 0;
+        volatile long lastGapMaxMs = 0;
+        volatile int lastJank = 0;
 
         Decoder(Surface s) { this.surface = s; }
 
@@ -1255,7 +1370,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 try { codec.flush(); } catch (Throwable ignored) { }
                 return;
             }
+            boolean codecWasPresent = codec != null;
             releaseCodec();
+            if (codecWasPresent) rebuilds++;   // 换档/换 codec：重建期间是无帧的，HUD 要能看见
             width = Math.max(16, w);
             height = Math.max(16, h);
             mime = wantMime;
@@ -1285,12 +1402,22 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 codec.start();
                 needKey = true;
                 try {
+                    // 2026-11-19：**不要**用 new Handler(主线程) —— 90fps 就是每秒 90 次主线程回调，
+                    // 和触摸/工具栏抢同一个线程；拖动时最容易表现为"手感发涩"。
+                    // 传 null 表示在 MediaCodec 自己的线程上回调，只做几次自增，几乎零成本。
                     codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
                         @Override public void onFrameRendered(MediaCodec c, long ptsUs, long nanoTime) {
                             rendered++;
-                            if (renderedT0 == 0) renderedT0 = System.nanoTime();
+                            long now = System.nanoTime();
+                            long prev = lastPresentNs;
+                            lastPresentNs = now;
+                            if (prev > 0) {
+                                long g = now - prev;
+                                if (g > gapMaxNs) gapMaxNs = g;
+                                if (g > 33000000L) gapJank++;
+                            }
                         }
-                    }, new Handler(Looper.getMainLooper()));
+                    }, null);
                 } catch (Throwable ignored) { }
                 Log.i(TAG, "decoder start " + wantMime + " " + width + "x" + height
                         + " csd=" + (description == null ? 0 : description.length));
@@ -1336,13 +1463,29 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         }
 
         String stats() {
-            long r = rendered, t0 = renderedT0;
-            String rf = "-";
-            if (r > 1 && t0 > 0) {
-                double sec = (System.nanoTime() - t0) / 1e9;
-                if (sec > 0.2) rf = String.format("%.1f", r / sec);
-            }
-            return "原生播放器 · " + width + "x" + height + "  上屏 " + rf + "fps  解 " + frames + " 丢 " + drops;
+            long nowNs = System.nanoTime();
+            long f = frames, d = drops, r = rendered;
+            double sec = lastAtNs == 0 ? 0 : (nowNs - lastAtNs) / 1e9;
+            if (sec < 0.2) sec = 0.2;   // 采样太密时不要放大噪声
+            long df = f - lastFrames, dd = d - lastDrops, dr = r - lastRendered;
+            lastFrames = f; lastDrops = d; lastRendered = r; lastAtNs = nowNs;
+            long gmax = gapMaxNs;
+            int jank = gapJank;
+            gapMaxNs = 0;
+            gapJank = 0;
+            String kind = "video/hevc".equals(mime) ? "HEVC" : ("video/avc".equals(mime) ? "H.264" : "-");
+            lastPresentFps = dr / sec;
+            lastDecodeFps = df / sec;
+            lastDropFps = dd / sec;
+            lastGapMaxMs = gmax / 1000000L;
+            lastJank = jank;
+            // 一行给"现在怎么样"，第二行给"顺不顺"（间隔/卡顿）。掉帧率单独算，绝对值没意义。
+            return "原生播放器 · " + width + "x" + height + " · " + kind
+                    + "\n上屏 " + String.format("%.1f", dr / sec) + "fps   解 " + String.format("%.1f", df / sec)
+                    + "/s   丢 " + String.format("%.1f", dd / sec) + "/s"
+                    + "\n呈现间隔 最大 " + (gmax / 1000000L) + "ms   卡顿 " + jank + " 次"
+                    + (rebuilds > 0 ? ("   重建 " + rebuilds + " 次") : "")
+                    + "   累计 解 " + f + " 丢 " + d;
         }
 
         synchronized void release() {

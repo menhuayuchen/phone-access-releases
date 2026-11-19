@@ -1794,6 +1794,32 @@ public class MainActivity extends Activity {
             if (web != null) web.evaluateJavascript("(window.__paBgResume&&window.__paBgResume())", null);
         } catch (Throwable ignored) { }
         if (web != null) web.onResume();
+        maybeResumeNative();
+    }
+
+    /**
+     * 2026-11-19（用户："回前台自动恢复"）：把用户拉回原生播放器。
+     *
+     * 背景：本 Activity 是 `singleTask` —— 用户在原生播放器里按 Home，再从桌面点图标回来时，
+     * 系统会把压在它上面的 NativePlayerActivity **结束掉**，于是用户看到的是网页版，
+     * 还得重新走一趟「设置→画质→原生播放器」。
+     *
+     * 做法：NativePlayerActivity 在 onPause 留一个标记（wants=用户不是主动退出的）；
+     * 这里消费一次就清掉（**只恢复一次**，防止变成死循环）。
+     */
+    private void maybeResumeNative() {
+        try {
+            if (inPip || inFloat) return;   // 小窗/画中画是"故意不在前台"，别抢
+            android.content.SharedPreferences sp = getSharedPreferences("pa-native", MODE_PRIVATE);
+            if (!sp.getBoolean("wants", false)) return;
+            long at = sp.getLong("lastAt", 0);
+            sp.edit().putBoolean("wants", false).apply();   // 先消费掉，避免任何形式的循环
+            if (at <= 0 || System.currentTimeMillis() - at > 5 * 60 * 1000) return;
+            String url = null;
+            try { url = web == null ? null : web.getUrl(); } catch (Throwable ignored) { }
+            if (url == null || url.length() == 0) return;
+            startNativePlayer(url, null);
+        } catch (Throwable ignored) { }
     }
 
     @Override
