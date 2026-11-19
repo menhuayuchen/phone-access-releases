@@ -665,8 +665,8 @@ fetch('/h264-quality', { method:'POST', …, body: JSON.stringify({ width: 1920,
 | **解码积压保护**（停喂 + 等关键帧） | `backlog` 9 处 | **0** | 弱网/弱设备下延迟越积越大（发闷） | ✅ **已补**（见下） |
 | 三指缩放 / 拖动画面 | `zoomG` 15、`pinch` 12 | **0** | 看不清细节时没法放大 | ✅ 已补（§12.12.1） |
 | 剪贴板同步 | `clipboard` 11 / `navigator.clipboard` 7 | **0** | 复制粘贴跨端 | ✅ 已补（§12.12.3） |
-| 小窗 / 画中画 | `pictureInPicture` 8 | **0**（抽屉里是"小窗暂未移植"占位） | 边看边用 | ⏳ 待做 |
-| 命令面板 / 关于 / 套餐 | 有 | 占位文案（"暂未移植" / "在网页设置里"） | 功能缺失 | ⏳ 待做 |
+| 小窗 / 画中画 | `pictureInPicture` 8 | **0** | 边看边用 | ✅ 已补（系统画中画，见 §12.13） |
+| 命令面板 / 关于 / 套餐 | 有 | 占位文案 | 功能缺失 | ✅ 已补（/exec、原生关于、套餐走浏览器，见 §12.13） |
 | 无缝重连（先起新再停旧） | — | 无（先停后起，闪一下黑） | 每次重连可见闪断 | ⏳ 待做 |
 | 弱网降级（丢帧/降档自适应） | ABR + 停喂 | 部分（客户端健康上报 + 分路） | 极端弱网仍靠服务端丢帧 | 🟡 部分 |
 
@@ -708,6 +708,41 @@ fetch('/h264-quality', { method:'POST', …, body: JSON.stringify({ width: 1920,
   2. **测试脚本自己会把中文写成 `????`**：PowerShell 的 `Invoke-RestMethod -Body '<json 字符串>'` 不保证 UTF-8，
      要么用 `-Body ([Text.Encoding]::UTF8.GetBytes($json))`，要么用 App/curl。**别拿这个当服务端 bug 去改代码。**
 - 界面按用户点击自动收起抽屉（点一次即执行，不需要再点一下关闭）。
+
+### 12.12.4 按钮全量审计（2026-11-19，用户要求"检查所有 UI 按钮是否有效"）
+
+**结论：审计抓到 6 个"看着有、其实没用"的按钮**，全部修好（v2.0.284 已安装）。
+
+| 按钮 | 审计前 | 修法 |
+|---|---|---|
+| **设置** | 直接 `finish()` 回网页端设置面板（用户点名的问题） | 改成**原生设置面板**：显示"电脑上限 2560 宽·240fps·100M / 当前档位"，可选 清晰(拉满)/流畅(1600·8M)/自动、分辨率、帧率 60↔90、码率 20M↔50M、声音、铺满、缩放复位、改地址、关于；另设**显式**「打开网页设置」（系统浏览器，不再把播放器踢掉） |
+| **清晰 / 流畅** | `callApi("/mode?mode=…")` 用 **GET**，而服务端 `/mode` **只接受 POST** → 两个按钮一直空点 | 改成 `/h264-quality` 真实档位切换（流畅 = 1600×1000@60·8M；清晰 = 电脑上限），用户显式操作才 `persist:true` |
+| **全部屏幕** | 同上 GET，且和「桌面」调同一接口（语义错） | `POST /mode {"window":0}` = 抓整块显示器 |
+| **桌面** | GET 空点 | `POST /showdesktop`（实测 `{"ok":true,"via":"minimizeall"}`） |
+| **命令** | 占位"暂未移植" | 原生输入框 → `POST /exec` → 输出对话框 |
+| **小窗** | 占位"暂未移植" | 系统**画中画**（`enterPictureInPictureMode` + manifest `supportsPictureInPicture`） |
+| **改地址** | 同「设置」→ 回网页 | 原生对话框改 base/key，存 `pa-native` 偏好并自动重连 |
+| **关于** | 占位"在网页设置里" | 原生对话框：版本/服务端/设备/解码/主路或第二路/画面/缩放 |
+| **套餐** | 占位提示 | 系统浏览器打开网页设置，不改播放器状态 |
+| 重新连接 / 返回网页版 / 铺满完整 / 声音 / 缩放 / 键盘 / 两个剪贴板 | 正常 | — |
+
+**新增"按钮回归入口"**（以后别再靠盲点坐标）：
+`adb shell am start -n com.lightscreen.app/.NativePlayerActivity --es base <ws> --es key <k> --es action about`
+可用 action：`about / cmd / addr / pip / desktop / full / settings / quality-crisp / quality-smooth / quality-auto / clip-push / clip-pull / reconnect / fill / sound / zoom-reset`。
+只由测试参数触发，正常启动行为不变。
+
+**实测**：`pip` → `mLastReportedPictureInPictureMode=true`；`full` → `api POST /mode -> window:0` ✓；
+`desktop` → `api POST /showdesktop -> ok:true` ✓；`quality-smooth` → 1600×1000@60·8M ✓；
+`quality-crisp` → 2560×1600@90 ✓；`quality-auto` → **2048×1280@60**（按档位记忆/上限收敛）✓；平板 `present 60~61fps、drop 0`。
+
+**顺带修的两处语义**（用户指正）：
+1. 缩放要求是**三指及以上**、焦点跟随**所有手指**的中心。原来只取前三根（`Math.min(3, …)`）= 擅自改需求；
+   现在跨度取所有手指两两最大距离、中心取所有手指平均，二指仍是滚轮。
+2. 「自动」档：服务端 `auto:true` 只是**按设备档案夹**，自己不会挑宽度（只发 `{auto:true}` 等于白点）。
+   现在客户端按"最近一次跑稳的档位"（`pa-native.goodW/goodF`，稳定 12 秒且 drop<2 才记）去申请，再由服务端夹。
+
+**红线**：`/mode`、`/showdesktop`、`/exec` 都是 **POST-only**。以后加按钮先
+`grep "pathname === '/xxx' && req.method"` 确认方法，别假设 GET 能用 —— 这一轮就是这么白瞎了 4 个按钮。
 
 ---
 ## 13. 审计记录

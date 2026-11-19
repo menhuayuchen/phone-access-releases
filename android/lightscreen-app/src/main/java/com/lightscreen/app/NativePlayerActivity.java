@@ -71,6 +71,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     static final String EX_KEY = "key";        // 访问密钥
     static final String EX_CLIENT = "client";  // 设备标识（可空，服务端会补一个）
     static final String EX_CODEC = "codec";    // hevc（默认）/ h264
+    // 2026-11-19（按钮回归入口）：`--es action about|cmd|addr|pip|desktop|full|quality-crisp|quality-smooth|quality-auto`
+    // 用 adb 直接触发某个按钮的处理逻辑，不用盲点坐标 —— 和项目里其它探针一个思路。
+    // 生产里没人传这个参数，行为完全不变。
+    static final String EX_ACTION = "action";
 
     private String base = "";
     private String key = "";
@@ -86,7 +90,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private InputClient inputWs;
     private volatile AudioPlayer audio;
 
-    private volatile int streamW = 0, streamH = 0;
+    private volatile int streamW = 0, streamH = 0, streamFps = 0;
     // 2026-11-18（触屏不准 · 实测 0.75 倍）：输入注入用的是**远程桌面（采集分辨率）**坐标系，
     // 不是推流分辨率。实测这台电脑 采集=2560x1600、流=1920x1200，按流宽算就只到 75%。
     // serverCapW = 启动时从 /h264-quality 拿到的 maxCapture；capH 按流的宽高比反算。
@@ -161,10 +165,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         return (y - pivot - viewTy) / viewScale + pivot;
     }
 
-    /** 前三根手指两两距离取最大 —— 用它当"张开程度"。 */
+    /** 所有手指两两距离取最大 —— 3 指及以上都用全部手指算"张开程度"。 */
     private static float spanOfThree(MotionEvent e) {
         try {
-            int n = Math.min(3, e.getPointerCount());
+            int n = e.getPointerCount();
             if (n < 2) return 1f;
             float max = 1f;
             for (int i = 0; i < n; i++) {
@@ -177,14 +181,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable t) { return 1f; }
     }
 
-    private static float centroidX(MotionEvent e, int n0) {
-        int n = Math.max(1, Math.min(n0, e.getPointerCount()));
+    // 2026-11-19（用户指正）：**焦点要跟随"所有手指"的中心**，不是前三根。
+    // 用户原话："三指及三指以上，而且（焦点）要跟随多指的中心移动"。
+    private static float centroidX(MotionEvent e, int unused) {
+        int n = Math.max(1, e.getPointerCount());
         float s = 0; for (int i = 0; i < n; i++) s += e.getX(i);
         return s / n;
     }
 
-    private static float centroidY(MotionEvent e, int n0) {
-        int n = Math.max(1, Math.min(n0, e.getPointerCount()));
+    private static float centroidY(MotionEvent e, int unused) {
+        int n = Math.max(1, e.getPointerCount());
         float s = 0; for (int i = 0; i < n; i++) s += e.getY(i);
         return s / n;
     }
@@ -212,6 +218,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             return;
         }
         if (client.length() == 0) client = "native-" + Long.toHexString(System.currentTimeMillis() & 0xffffff);
+
+        // 2026-11-19（按钮回归入口）：等流起来以后再触发，避免和连线抢资源
+        try {
+            final String act = str(getIntent().getStringExtra(EX_ACTION));
+            if (act.length() > 0) {
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() { runTestAction(act); }
+                }, 2500);
+            }
+        } catch (Throwable ignored) { }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -466,25 +482,25 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.setColumnCount(3);
         g.setPadding(0, 0, 0, 0);
         // 第一行
-        g.addView(makeSheetBtn("清晰", new Runnable() { public void run() { callApi("/mode?mode=h264"); closeSheet(); } }));
-        g.addView(makeSheetBtn("流畅", new Runnable() { public void run() { callApi("/mode?mode=raw"); closeSheet(); } }));
-        g.addView(makeSheetBtn("全部屏幕", new Runnable() { public void run() { callApi("/showdesktop"); closeSheet(); } }));
+        g.addView(makeSheetBtn("清晰", new Runnable() { public void run() { setQualityTier(true); } }));
+        g.addView(makeSheetBtn("流畅", new Runnable() { public void run() { setQualityTier(false); } }));
+        g.addView(makeSheetBtn("全部屏幕", new Runnable() { public void run() { captureWholeScreen(); } }));
         // 第二行
-        g.addView(makeSheetBtn("桌面", new Runnable() { public void run() { callApi("/showdesktop"); closeSheet(); } }));
-        g.addView(makeSheetBtn("命令", new Runnable() { public void run() { setHud("原生播放器 · 命令面板暂未移植"); closeSheet(); } }));
+        g.addView(makeSheetBtn("桌面", new Runnable() { public void run() { showDesktopNow(); } }));
+        g.addView(makeSheetBtn("命令", new Runnable() { public void run() { showCommandDialog(); } }));
         g.addView(makeSheetBtn("铺满/完整", new Runnable() { public void run() { toggleFillMode(); closeSheet(); } }));
         // 第三行
-        g.addView(makeSheetBtn("改地址", new Runnable() { public void run() { finishToSettings(); } }));
-        g.addView(makeSheetBtn("小窗", new Runnable() { public void run() { setHud("原生播放器 · 小窗暂未移植"); closeSheet(); } }));
-        g.addView(makeSheetBtn("设置", new Runnable() { public void run() { finishToSettings(); } }));
+        g.addView(makeSheetBtn("改地址", new Runnable() { public void run() { showAddressDialog(); } }));
+        g.addView(makeSheetBtn("小窗", new Runnable() { public void run() { enterMiniWindow(); } }));
+        g.addView(makeSheetBtn("设置", new Runnable() { public void run() { openNativeSettings(); } }));
         // 2026-11-19（剪贴板）：与网页版同一个服务端接口（GET/POST /clipboard，≤64KB），语义也一致：
         //   ①「粘贴到电脑」= 把本机剪贴板写进电脑剪贴板（然后电脑上 Ctrl+V）
         //   ②「取电脑剪贴板」= 把电脑剪贴板读回本机（然后在本机任意输入框粘贴）
         g.addView(makeSheetBtn("粘贴到电脑", new Runnable() { public void run() { pushClipboardToPc(); } }));
         g.addView(makeSheetBtn("取电脑剪贴板", new Runnable() { public void run() { pullClipboardFromPc(); } }));
         // 第四行
-        g.addView(makeSheetBtn("套餐", new Runnable() { public void run() { setHud("原生播放器 · 套餐在网页设置里"); closeSheet(); } }));
-        g.addView(makeSheetBtn("关于", new Runnable() { public void run() { setHud("原生播放器 · 关于在网页设置里"); closeSheet(); } }));
+        g.addView(makeSheetBtn("套餐", new Runnable() { public void run() { openWebSettings(); closeSheet(); } }));
+        g.addView(makeSheetBtn("关于", new Runnable() { public void run() { showAbout(); } }));
         g.addView(makeSheetBtn("重新连接", new Runnable() { public void run() { reconnectNow(); closeSheet(); } }));
         // 第五行：返回网页版（用户明确要求：返回要回到"非原生播放器"）
         g.addView(makeSheetBtn("返回网页版", new Runnable() { public void run() { explicitExit = true; finish(); } }));
@@ -615,6 +631,454 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 }
             }
         }, "clip-pull").start();
+    }
+
+    // ---------------- 服务端接口（POST 版：/mode /showdesktop /exec 都只认 POST） ----------------
+
+    /**
+     * 2026-11-19（按钮审计抓到的真 bug）：`/mode`、`/showdesktop`、`/exec` 在服务端**都只接受 POST**
+     * （`if (url.pathname === '/mode' && req.method === 'POST')`），而原生这边原来用 GET 调，
+     * 结果「清晰/流畅/全部屏幕/桌面」四个按钮**点了什么也不会发生**（只留一行日志）。
+     */
+    private void callApiPost(final String path, final String json) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String url = joinHttp(base, path) + (path.indexOf('?') >= 0 ? "&" : "?") + "k=" + enc(key);
+                    String r = httpPostBody(url, json == null ? "{}" : json, false);
+                    Log.i(TAG, "api POST " + path + " -> " + (r == null ? "null" : r.substring(0, Math.min(120, r.length()))));
+                    if (r != null && r.indexOf("\"ok\":false") >= 0) {
+                        setHud("原生播放器 · 服务端拒绝：" + jStr(r, "err"));
+                    }
+                } catch (Throwable e) {
+                    Log.w(TAG, "api POST " + path + ": " + e);
+                    setHud("原生播放器 · 请求失败：" + e.getMessage());
+                }
+            }
+        }, "api-post").start();
+    }
+
+    /** 取服务端 caps（上限）与当前档位，用来生成"设置"面板里的选项。 */
+    private int[] fetchQualityCaps() {
+        // 返回 [maxWidth, maxFps, maxKbps, curWidth, curFps, curKbps]；失败返回全 0
+        int[] out = new int[6];
+        try {
+            String r;
+            String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+            try { r = httpGet(url, false); }
+            catch (Throwable e1) {
+                if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) r = httpGet(url, true);
+                else throw e1;
+            }
+            out[0] = jNum(r, "maxWidth");
+            out[1] = jNum(r, "maxFps");
+            out[2] = jNum(r, "maxKbps");
+            out[3] = jNum(r, "width");
+            out[4] = jNum(r, "fps");
+            out[5] = jNum(r, "kbps");
+        } catch (Throwable e) {
+            Log.w(TAG, "fetchQualityCaps: " + e);
+        }
+        return out;
+    }
+
+    private static int jNum(String json, String k) {
+        if (json == null) return 0;
+        try {
+            int i = json.indexOf("\"" + k + "\"");
+            if (i < 0) return 0;
+            int c = json.indexOf(':', i + k.length() + 2);
+            if (c < 0) return 0;
+            int j = c + 1;
+            while (j < json.length() && (json.charAt(j) == ' ' || json.charAt(j) == '"')) j++;
+            int st = j;
+            while (j < json.length() && (Character.isDigit(json.charAt(j)) || json.charAt(j) == '-')) j++;
+            if (j <= st) return 0;
+            return Integer.parseInt(json.substring(st, j));
+        } catch (Throwable t) { return 0; }
+    }
+
+    // ---------------- 画质（清晰/流畅） ----------------
+
+    /** 清晰 = 拉满这台设备能吃的高度；流畅 = 1600×1000@60 低码率。都是用户显式选择 → persist 允许落盘。 */
+    private void setQualityTier(final boolean crisp) {
+        closeSheet();
+        setHud(crisp ? "原生播放器 · 正在切到「清晰」…" : "原生播放器 · 正在切到「流畅」…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                int[] c = fetchQualityCaps();
+                int maxW = c[0] > 0 ? c[0] : 2368;
+                int maxF = c[1] > 0 ? c[1] : 90;
+                int maxK = c[2] > 0 ? c[2] : 50000;
+                int w = crisp ? maxW : 1600;
+                int f = crisp ? Math.min(maxF, 90) : 60;
+                int k = crisp ? maxK : 8000;
+                String body = "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
+                        + ",\"kbps\":" + k + ",\"persist\":true}";
+                try {
+                    String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                    String r = httpPostBody(url, body, false);
+                    int nw = jNum(r, "width"), nf = jNum(r, "fps"), nk = jNum(r, "kbps");
+                    setHud("原生播放器 · 已切到「" + (crisp ? "清晰" : "流畅") + "」" + nw + "×" + nf + " " + (nk / 1000) + "M");
+                } catch (Throwable e) {
+                    setHud("原生播放器 · 切换失败：" + e.getMessage());
+                }
+            }
+        }, "quality").start();
+    }
+
+    // ---------------- 桌面 / 全部屏幕 / 命令 / 小窗 / 关于 / 改地址 / 原生设置 ----------------
+
+    private void showDesktopNow() {
+        closeSheet();
+        setHud("原生播放器 · 显示桌面…");
+        callApiPost("/showdesktop", "{}");
+    }
+
+    /** 全部屏幕 = 抓整块显示器（window:0），与「桌面（最小化所有窗口）」不是一回事。 */
+    private void captureWholeScreen() {
+        closeSheet();
+        setHud("原生播放器 · 切到全部屏幕…");
+        callApiPost("/mode", "{\"window\":0}");
+    }
+
+    private void showCommandDialog() {
+        closeSheet();
+        try {
+            final android.widget.EditText et = new android.widget.EditText(this);
+            et.setHint("PowerShell 命令，在这台电脑上执行…");
+            et.setTextSize(14f);
+            final android.app.AlertDialog.Builder bb = new android.app.AlertDialog.Builder(this);
+            bb.setTitle("命令");
+            bb.setView(et);
+            bb.setNegativeButton("取消", null);
+            bb.setPositiveButton("执行", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int w) {
+                    final String cmd = et.getText() == null ? "" : et.getText().toString().trim();
+                    if (cmd.length() == 0) return;
+                    setHud("原生播放器 · 正在执行命令…");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                String url = joinHttp(base, "/exec") + "?k=" + enc(key);
+                                String r = httpPostBody(url, "{\"cmd\":\"" + jsonEsc(cmd) + "\"}", false);
+                                String out = jStr(r, "out");
+                                if (out == null) out = r == null ? "无响应" : r;
+                                if (out.length() > 400) out = out.substring(0, 400) + "…";
+                                showTextDialog("命令输出", out);
+                            } catch (Throwable e) {
+                                setHud("原生播放器 · 执行失败：" + e.getMessage());
+                            }
+                        }
+                    }, "exec").start();
+                }
+            });
+            bb.show();
+        } catch (Throwable e) {
+            setHud("原生播放器 · 命令面板不可用：" + e);
+        }
+    }
+
+    private void showTextDialog(String title, String text) {
+        try {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        android.widget.TextView tv = new android.widget.TextView(NativePlayerActivity.this);
+                        tv.setText(text);
+                        tv.setTextSize(12f);
+                        tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+                        android.widget.ScrollView sv = new android.widget.ScrollView(NativePlayerActivity.this);
+                        sv.addView(tv);
+                        new android.app.AlertDialog.Builder(NativePlayerActivity.this)
+                                .setTitle(title).setView(sv).setPositiveButton("好", null).show();
+                    } catch (Throwable ignored) { }
+                }
+            });
+        } catch (Throwable ignored) { }
+    }
+
+    /** 小窗：用系统画中画（Android 8+）。SurfaceView 在 PiP 里能正常显示，不需要改解码链。 */
+    private void enterMiniWindow() {
+        closeSheet();
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                // API 26+ 用带参数的版本（返回 boolean）；无参版本在 26 上返回 void，不能接 boolean
+                android.app.PictureInPictureParams.Builder pb = new android.app.PictureInPictureParams.Builder();
+                try { pb.setAspectRatio(new android.util.Rational(16, 9)); } catch (Throwable ignored) { }
+                boolean ok = enterPictureInPictureMode(pb.build());
+                setHud(ok ? "原生播放器 · 已进入小窗（可拖动/返回全屏）" : "原生播放器 · 系统不允许小窗");
+            } else {
+                setHud("原生播放器 · 这台系统不支持小窗（需要 Android 8+）");
+            }
+        } catch (Throwable e) {
+            setHud("原生播放器 · 小窗失败：" + e);
+        }
+    }
+
+    private void showAbout() {
+        closeSheet();
+        String ver = "2.0.278";
+        try {
+            ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) { }
+        int sw = streamW, sh = streamH, sf = streamFps;
+        try {
+            Decoder dd = decoder;
+            if (sw <= 0 && dd != null) { sw = dd.width; sh = dd.height; }
+            if (sf <= 0 && dd != null) sf = Math.round((float) dd.lastPresentFps);
+        } catch (Throwable ignored) { }
+        String info = "轻屏 原生播放器 " + ver + "\n"
+                + "服务端：" + base + "\n"
+                + "设备：" + android.os.Build.MODEL + " · Android " + android.os.Build.VERSION.RELEASE + "\n"
+                + "解码：" + (wantCodec == null ? "hevc" : wantCodec) + " · " + (chosenStream == 2 ? "第二路" : "主路") + "\n"
+                + "画面：" + sw + "×" + sh + " @ " + sf + "fps\n"
+                + "缩放：" + String.format("%.2f", viewScale) + "×"
+                + (viewScale > 1.01f ? "（单指拖动=平移，「缩放」按钮复位）" : "");
+        showTextDialog("关于", info);
+    }
+
+    private void showAddressDialog() {
+        closeSheet();
+        try {
+            final android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            box.setPadding(dp(14), dp(8), dp(14), dp(4));
+            final android.widget.EditText eBase = new android.widget.EditText(this);
+            eBase.setHint("wss://你的机器.tailnet.ts.net");
+            eBase.setText(base);
+            eBase.setTextSize(13f);
+            final android.widget.EditText eKey = new android.widget.EditText(this);
+            eKey.setHint("密钥");
+            eKey.setText(key);
+            eKey.setTextSize(13f);
+            android.widget.TextView tip = new android.widget.TextView(this);
+            tip.setText("改完会自动重连。地址在电脑上的「手机入口」里能看到。");
+            tip.setTextSize(11f);
+            box.addView(eBase);
+            box.addView(eKey);
+            box.addView(tip);
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("改地址")
+                    .setView(box)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("保存并重连", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            String nb = eBase.getText() == null ? "" : eBase.getText().toString().trim();
+                            String nk = eKey.getText() == null ? "" : eKey.getText().toString().trim();
+                            if (nb.length() == 0) { setHud("原生播放器 · 地址不能为空"); return; }
+                            try {
+                                getSharedPreferences("pa-native", MODE_PRIVATE).edit()
+                                        .putString("base", nb).putString("key", nk).apply();
+                            } catch (Throwable ignored) { }
+                            base = nb;
+                            key = nk;
+                            chosenStream = 0;
+                            chosenCodec = null;
+                            setHud("原生播放器 · 地址已更新，正在重连…");
+                            Surface s = surfaceView == null ? null : surfaceView.getHolder().getSurface();
+                            if (s != null && s.isValid()) startStream(s);
+                        }
+                    })
+                    .show();
+        } catch (Throwable e) {
+            setHud("原生播放器 · 改地址不可用：" + e);
+        }
+    }
+
+    /** 原生设置面板：用户显式选择才允许落盘（persist=true）。 */
+    private void openNativeSettings() {
+        closeSheet();
+        setHud("原生播放器 · 正在读取服务端档位…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final int[] c = fetchQualityCaps();
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            android.widget.LinearLayout box = new android.widget.LinearLayout(NativePlayerActivity.this);
+                            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+                            box.setPadding(dp(16), dp(10), dp(16), dp(4));
+                            android.widget.TextView head = new android.widget.TextView(NativePlayerActivity.this);
+                            int maxW = c[0] > 0 ? c[0] : 2368, maxF = c[1] > 0 ? c[1] : 90, maxK = c[2] > 0 ? c[2] : 50000;
+                            head.setText("这台电脑的上限：" + maxW + " 宽 · " + maxF + "fps · " + (maxK / 1000) + "M\n"
+                                    + "当前：" + (c[3] > 0 ? c[3] : streamW) + "×" + (c[4] > 0 ? c[4] : streamFps) + " · "
+                                    + ((c[5] > 0 ? c[5] : 0) / 1000) + "M");
+                            head.setTextSize(12f);
+                            head.setPadding(0, 0, 0, dp(8));
+                            box.addView(head);
+
+                            final String[] labels = {"清晰（拉满）", "流畅（1600 宽 · 8M）", "自动（按设备收敛）",
+                                    "分辨率：当前档位", "帧率：60 / 90 切换", "码率：20M / 50M 切换",
+                                    "声音：" + (audio != null && audio.isMuted() ? "关" : "开"),
+                                    "画面：铺满 / 完整", "缩放复位 1:1", "改地址", "关于", "打开网页设置"};
+                            android.widget.LinearLayout list = new android.widget.LinearLayout(NativePlayerActivity.this);
+                            list.setOrientation(android.widget.LinearLayout.VERTICAL);
+                            for (int i = 0; i < labels.length; i++) {
+                                final int idx = i;
+                                android.widget.Button bt = new android.widget.Button(NativePlayerActivity.this);
+                                bt.setText(labels[i]);
+                                bt.setAllCaps(false);
+                                bt.setTextSize(14f);
+                                bt.setOnClickListener(new View.OnClickListener() {
+                                    @Override public void onClick(View v) {
+                                        try { dlgRef[0].dismiss(); } catch (Throwable ignored) { }
+                                        onSettingsPick(idx);
+                                    }
+                                });
+                                list.addView(bt);
+                            }
+                            android.widget.ScrollView sv = new android.widget.ScrollView(NativePlayerActivity.this);
+                            sv.addView(list);
+                            box.addView(sv);
+                            dlgRef[0] = new android.app.AlertDialog.Builder(NativePlayerActivity.this)
+                                    .setTitle("设置").setView(box).setNegativeButton("关闭", null).show();
+                        } catch (Throwable e) {
+                            setHud("原生播放器 · 设置面板失败：" + e);
+                        }
+                    }
+                });
+            }
+        }, "settings").start();
+    }
+
+    private final android.app.AlertDialog[] dlgRef = new android.app.AlertDialog[1];
+
+    /** 2026-11-19：按钮回归入口（adb：--es action xxx）。只由测试参数触发，正常启动不跑。 */
+    private void runTestAction(String act) {
+        Log.i(TAG, "test-action " + act);
+        try {
+            switch (act) {
+                case "about": showAbout(); break;
+                case "cmd": showCommandDialog(); break;
+                case "addr": showAddressDialog(); break;
+                case "pip": enterMiniWindow(); break;
+                case "desktop": showDesktopNow(); break;
+                case "full": captureWholeScreen(); break;
+                case "settings": openNativeSettings(); break;
+                case "quality-crisp": setQualityTier(true); break;
+                case "quality-smooth": setQualityTier(false); break;
+                case "quality-auto": onSettingsPick(2); break;
+                case "clip-push": pushClipboardToPc(); break;
+                case "clip-pull": pullClipboardFromPc(); break;
+                case "reconnect": reconnectNow(); break;
+                case "fill": toggleFillMode(); break;
+                case "sound": toggleAudio(); break;
+                case "zoom-reset": resetZoom(); break;
+                default: setHud("原生播放器 · 未知测试动作 " + act); break;
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "test-action " + act + " 失败: " + e);
+        }
+    }
+
+    private void onSettingsPick(int idx) {
+        switch (idx) {
+            case 0: setQualityTier(true); break;
+            case 1: setQualityTier(false); break;
+            case 2: {
+                // 2026-11-19（实测修正）：服务端的 `auto:true` 只是**把请求值按设备上限夹**，
+                // 自己不会挑宽度 —— 只发 {auto:true} 什么也不会变（第一次就是这么点的，白点了）。
+                // 正确做法：按"这台电脑的上限"申请，再让服务端按**本机的档位记忆**夹下来。
+                new Thread(new Runnable() { @Override public void run() {
+                    int[] c = fetchQualityCaps();
+                    int hardW = c[0] > 0 ? c[0] : 2560;
+                    int memW = 0, memF = 0;
+                    try {
+                        memW = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodW", 0);
+                        memF = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodF", 0);
+                    } catch (Throwable ignored) { }
+                    // 有"跑稳过"的记忆就用它（这才是"按这台设备收敛"），没有才退回产品上限让服务端夹
+                    int w = memW > 0 ? Math.min(memW, hardW) : hardW;
+                    int hr = 90;
+                    try { hr = Math.round(getDisplay() == null ? 90f : getDisplay().getRefreshRate()); } catch (Throwable ignored) { }
+                    int f = memF > 0 ? Math.min(memF, c[1] > 0 ? c[1] : memF) : (c[1] > 0 ? Math.min(c[1], Math.max(60, hr)) : Math.max(60, hr));
+                    int k = c[2] > 0 ? c[2] : 50000;
+                    try {
+                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
+                                + ",\"kbps\":" + k + ",\"auto\":true,\"persist\":false}", false);
+                        setHud("原生播放器 · 已切到自动档：" + jNum(r, "width") + "×" + jNum(r, "fps")
+                                + " " + (jNum(r, "kbps") / 1000) + "M");
+                    } catch (Throwable e) { setHud("原生播放器 · 切自动失败：" + e.getMessage()); }
+                } }, "auto").start();
+                break;
+            }
+            case 3: {   // 分辨率：在当前宽度的上下档之间切
+                new Thread(new Runnable() { @Override public void run() {
+                    int[] c = fetchQualityCaps();
+                    int cur = c[3] > 0 ? c[3] : streamW;
+                    int maxW = c[0] > 0 ? c[0] : 2368;
+                    int[] ladder = {2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280};
+                    int next = 1600;
+                    for (int i = 0; i < ladder.length; i++) {
+                        if (ladder[i] <= maxW && ladder[i] < cur) { next = ladder[i]; break; }
+                    }
+                    if (cur <= 1280) next = Math.min(2368, maxW);
+                    int f = c[4] > 0 ? c[4] : streamFps;
+                    int k = c[5] > 0 ? c[5] : 30000;
+                    try {
+                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + next + ",\"fps\":" + f
+                                + ",\"kbps\":" + k + ",\"persist\":true}", false);
+                        setHud("原生播放器 · 分辨率 → " + jNum(r, "width") + "×" + jNum(r, "fps"));
+                    } catch (Throwable e) { setHud("原生播放器 · 改分辨率失败：" + e.getMessage()); }
+                } }, "res").start();
+                break;
+            }
+            case 4: {   // 帧率 60/90 切换
+                new Thread(new Runnable() { @Override public void run() {
+                    int[] c = fetchQualityCaps();
+                    int cur = c[4] > 0 ? c[4] : 90;
+                    int next = cur > 60 ? 60 : Math.min(c[1] > 0 ? c[1] : 90, 90);
+                    int w = c[3] > 0 ? c[3] : streamW;
+                    int k = c[5] > 0 ? c[5] : 30000;
+                    try {
+                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + next
+                                + ",\"kbps\":" + k + ",\"persist\":true}", false);
+                        setHud("原生播放器 · 帧率 → " + jNum(r, "fps") + "fps");
+                    } catch (Throwable e) { setHud("原生播放器 · 改帧率失败：" + e.getMessage()); }
+                } }, "fps").start();
+                break;
+            }
+            case 5: {   // 码率 20M/50M 切换
+                new Thread(new Runnable() { @Override public void run() {
+                    int[] c = fetchQualityCaps();
+                    int cur = c[5] > 0 ? c[5] : 50000;
+                    int next = cur > 30000 ? 20000 : Math.min(c[2] > 0 ? c[2] : 50000, 50000);
+                    int w = c[3] > 0 ? c[3] : streamW;
+                    int f = c[4] > 0 ? c[4] : 90;
+                    try {
+                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
+                                + ",\"kbps\":" + next + ",\"persist\":true}", false);
+                        setHud("原生播放器 · 码率 → " + (jNum(r, "kbps") / 1000) + "M");
+                    } catch (Throwable e) { setHud("原生播放器 · 改码率失败：" + e.getMessage()); }
+                } }, "kbps").start();
+                break;
+            }
+            case 6: toggleAudio(); break;
+            case 7: toggleFillMode(); break;
+            case 8: resetZoom(); setHud("原生播放器 · 缩放已复位（1:1）"); break;
+            case 9: showAddressDialog(); break;
+            case 10: showAbout(); break;
+            case 11: openWebSettings(); break;
+            default: break;
+        }
+    }
+
+    /** 网页设置（套餐/许可证/设备信息都在那边）。用系统浏览器打开，不再把播放器踢掉。 */
+    private void openWebSettings() {
+        try {
+            String u = joinHttp(base, "/") + "?k=" + enc(key) + "#settings";
+            android.content.Intent it = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u));
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+            setHud("原生播放器 · 已在浏览器打开网页设置");
+        } catch (Throwable e) {
+            setHud("原生播放器 · 打不开浏览器：" + e);
+        }
     }
 
     private void reconnectNow() {
@@ -1426,6 +1890,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         final Decoder d = decoder;
         if (d == null) return;
         final int upSec = streamStartNs > 0 ? (int) ((System.nanoTime() - streamStartNs) / 1000000000L) : 0;
+        // 2026-11-19（"自动档"要有依据）：服务端的 auto 只按**设备档案**夹，而原生端在服务端往往没有档案
+        // （第一次连的 client 什么记录都没有）→ 自动档会直接顶到产品上限（2560），这台平板解不动。
+        // 所以本地记一条"我最近一次跑稳的档位"，自动档按它申请；解失败时由 decodeFail 路径压下来。
+        try {
+            if (upSec > 12 && d.lastPresentFps > 5 && d.lastDropFps < 2 && streamW > 0) {
+                int ow = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodW", 0);
+                int of = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodF", 0);
+                if (streamW > ow || (streamW == ow && streamFps > of)) {
+                    getSharedPreferences("pa-native", MODE_PRIVATE).edit()
+                            .putInt("goodW", streamW).putInt("goodF", streamFps).apply();
+                }
+            }
+        } catch (Throwable ignored) { }
         final String body = "{\"client\":\"" + client + "\",\"arrGapMs\":" + maxMs
                 + ",\"badSec\":" + badSec
                 + ",\"upSec\":" + upSec
