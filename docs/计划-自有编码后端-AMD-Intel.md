@@ -82,3 +82,44 @@
 - 一台 **AMD** 机器（有 Radeon 核显或独显，装 Adrenalin 驱动）
 - 一台 **Intel** 机器（有核显，且 `libvpl.dll` 或 `libmfxhw64.dll` 存在 —— 探针会直接告诉我们）
 - 允许在这两台上跑我们的探针（**只读探测，不装服务、不改系统**）
+
+---
+
+## 7. 重大发现（2026-11-19）：这台开发机**其实有 AMD 核显**，只是被关掉了
+
+```
+FriendlyName : AMD Radeon(TM) 610M
+InstanceId   : PCI\VEN_1002&DEV_164E&SUBSYS_3E2617AA&REV_D8
+Status       : Unknown / Disconnected
+Problem      : CM_PROB_PHANTOM（Code 45：设备当前未连接）
+DriverStore  : u0196529.inf_amd64_...（AMD 显示驱动包**已经在系统里**）
+```
+
+含义（三条，都很重要）：
+
+1. **CPU 厂商和编码器无关**：这台是 **AMD CPU（Ryzen 9 8945HX）+ NVIDIA GPU（RTX 5070）**，
+   现在走 NVENC 完全正常 —— 证明"AMD CPU"不影响编码选路。决定后端的是 **GPU 厂商**。
+2. `DEV_164E` = Ryzen 7000/8000 系的 **Raphael iGPU（RDNA2，带 VCN 编码单元）**，
+   **硬件在、驱动包也在**，但设备处于 **Code 45（phantom / 未连接）** —— 典型是 BIOS 里设成了
+   "独显直连 / Discrete only"，核显被断电不枚举。
+3. 因此 `AMFInit` 在本机所有版本都返回 rc=1 —— **不是代码问题，是没有可用设备**（这条已用探针证实）。
+
+### 由此产生的新路径（能省掉"必须再找一台机器"）
+
+| 选项 | 做法 | 代价/风险 |
+|---|---|---|
+| **A. 开核显（最省事）** | 进 BIOS 把图形模式改成 **Hybrid / iGPU enabled**（联想机型通常在 `Advanced → Graphics Device`），重启后 610M 会枚举出来；`amfrt64.dll` 已在，AMF 应能初始化 | **要重启、要动 BIOS**；切回独显直连可复原；个别机型切 Hybrid 后亮度/刷新率设置会变（可改回） |
+| B. 另找一台 AMD 机器 | 用第 2 节方案 A 的测试包 | 需要第二台机器 |
+| C. 先写代码、硬锁关闭 | `amf-dual.cs` / `qsv-dual.cs` 写出来但配置默认 `false` | 违反第 2 节铁律①的精神，**只在用户明确同意时做** |
+
+> 若走 A：验证顺序是先跑 `enc-probe.exe amf`（30 秒），看到 `CreateComponent(HEVC) rc=0` 才开始写编码器；
+> 看不到就说明 iGPU 虽然枚举了但 VCN 不可用（例如 610M 是 2 CU 的低端核显，编码能力有限），
+> 那就直接判"这台只能测初始化，不能测性能"。
+
+### Intel 侧的现实
+
+本机**没有任何 Intel GPU**，所以 Intel 后端（oneVPL）在这里**无法验证**，只能：
+- 靠别人机器（测试包 / SSH）；或
+- 先写代码并硬锁关闭（同选项 C）。
+且注意：**很多 Intel 机器根本没装 oneVPL 运行时**（本机就 `libvpl.dll`、`libmfxhw64.dll` 都不存在），
+"补 Intel" 的工作量取决于"要不要我们自带运行时"（约 1~2MB），这个要单独决策。
