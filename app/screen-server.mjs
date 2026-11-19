@@ -528,6 +528,11 @@ function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
     // 之后页面"只降不升"就再也回不到 90/120（实测 App 就是这样被压到 60fps 的）。
     const _hzF = Number(dc.hz) > 0 ? fpsForHz(dc.hz, maxF) : maxF;
     let f = Math.min(_devF, _hzF);
+        // 2026-11-19（真机实测 · 90Hz 平板被压在 60fps 的根因）：WebView 里**测不到刷新率**（hz=0），
+        // 于是探测把 fps 报成 60；旧代码只在"fps 和 hz 都缺"时才判无效，这种"hz 缺、fps 有但只有 60"
+        // 的情况会照单全收 → 上限记成 60 → 之后页面怎么调都回不到 90（"只降不升"）。
+        // 规则：hz 没测到，且报上来的 ≤60 → 视为"帧率未知"，用服务端上限兜底（别拿 60 封顶）。
+        if (!(Number(dc.hz) > 0) && _devF <= 60) f = maxF;
     w = evenDown(Math.max(640, Math.round(w)));
     // 2026-11-16（保守修正）：WebCodecs 的能力探测并非所有实现都按分辨率查硬件
     // （本机桌面浏览器 9 个候选全部 supported），所以**探测最多把宽度降到 1920**；
@@ -545,7 +550,24 @@ function devProfCapFromDevCap(dc, pcMaxW, pcMaxF) {
 // 记录/更新"这台终端能吃的最大档"（两个入口都用它：/h264-quality POST 与 /h264-stream-pick）
 function devProfNoteCap(cid, devCap) {
   try {
-    const k = String(cid || '').slice(0, 40);
+    const id = String(cid || '').slice(0, 40);
+    if (!id || !devCap || typeof devCap !== 'object') return;
+    const p0 = devProfEntry(id);
+    // 2026-11-19（重连死循环）：把"本次上报"单独记下来 —— 它与历史 cap 是两个概念：
+    //   cap     = 这台设备**曾经**跑稳过的最高档（记忆，只按证据调整）
+    //   lastCap = **这一次**它自己说的能力上限（决策时优先，见 /h264-quality 的压制逻辑）
+    try {
+      const w0 = Number(devCap.w) || Number((devCap.max || {}).w) || 0;
+      const f0 = Number(devCap.fps) || Number((devCap.max || {}).f) || 0;
+      if (w0 > 0) { p0.lastCap = { w: w0, fps: f0 || 0, at: Date.now() }; devProfSave(); }
+    } catch { }
+    return devProfNoteCapInner(id, devCap, p0);
+  } catch { }
+}
+
+function devProfNoteCapInner(id, devCap, p0) {
+  try {
+    const k = String(id || '').slice(0, 40);
     if (!k || !devCap || typeof devCap !== 'object' || !devCap.max) return null;
     const e = devProfEntry(k);
     if (!e) return null;
@@ -558,6 +580,18 @@ function devProfNoteCap(cid, devCap) {
     const _oldW = Number(e.cap && e.cap.w) || 0;
     if (_oldW > (Number(cap.w) || 0) && _oldW <= Number(CAPTURE_W)) {
       e.devAt = Date.now(); e.at = Date.now();
+      // 2026-11-19（fps 被永久压在 60 的根因）：这里**提前 return** 了，于是新的帧率上限一起被丢掉 ——
+      // 现象：宽度保留实测值（对），但 cap.fps 永远停在 60（错），90Hz 屏从此"怎么调都回不到 90"。
+      // 现在：宽度保留实测值，帧率只向上修（与"只升不降"同一口径）。
+      try {
+        const _fOld = Number(e.cap && e.cap.fps) || 0;
+        const _fNew = Number(cap.fps) || 0;
+        if (_fNew > _fOld) {
+          e.cap.fps = _fNew;
+          devProfSave();
+          console.log('[devprof] ' + k.slice(0, 24) + ' 帧率上限 ' + _fOld + ' → ' + _fNew + '（宽度仍保留实测 ' + _oldW + '）');
+        }
+      } catch { }
       try { console.log('[devprof] ' + k.slice(0, 24) + ' 探测报 ' + cap.w + ' 宽，但实测上限已是 ' + _oldW + ' → 保留实测值（不被探测降回）'); } catch { }
       return e.cap;
     }
@@ -696,11 +730,23 @@ function devProfNoteOk(cid) {
       if (p.noProbeUntil && now < Number(p.noProbeUntil)) { p.capUpSince = 0; return; }
       if (!p.capUpSince) { p.capUpSince = now; }
       else if (now - Number(p.capUpSince) >= 120000) {
+        // 2026-11-19（"边界诚实" · 重连死循环的另一半）：这台设备**自己报过**它能吃多少（lastCap），
+        // 抬高上限绝不许离它太远（1.25 倍以内；探测偏保守，留点余量）。
+        // 事故现场：客户端自报 1920，却因为"进程连了 120 秒"被抬到 2560 → 之后每次重连都要 2560
+        // → 解不动 → 断 → 再要 = 无限重连（用户看到的"反复重连"）。
+        const _lc = p.lastCap;
+        const _limit = _lc && Number(_lc.w) > 0 && (now - Number(_lc.at || 0)) < 30 * 60 * 1000
+          ? Math.round(Number(_lc.w) * 1.25) : 0;
+        const _cur = _limit > 0 ? Math.min(curW, _limit) : curW;
+        if (_cur < curW) {
+          try { console.log('[devprof] ' + String(cid).slice(0, 24) + ' 提档被限：现场在跑 ' + curW
+            + '，但自报只有 ' + _lc.w + '（允许到 ' + _limit + '）→ 最多记到 ' + _cur); } catch { }
+        }
         const oldW = capW;
         const ratio = Number(CAPTURE_W) > 0 ? Number(CAPTURE_H) / Number(CAPTURE_W) : 0.625;
         p.cap = p.cap || {};
-        p.cap.w = curW;
-        p.cap.h = Math.round(curW * ratio);
+        p.cap.w = _cur;
+        p.cap.h = Math.round(_cur * ratio);
         p.capUpSince = 0;
         p.at = now;
         try { devProfSave(); } catch { }
@@ -9004,6 +9050,62 @@ async function handler(req, res) {
       if (_dpcid && m.devCap && typeof m.devCap === 'object') {
         try { devProfNoteCap(_dpcid, m.devCap); } catch { }
       }
+      // 2026-11-19（**重连死循环**的根因 · 用户现场）：设备档案里的 cap 是**历史记忆**（可能被一次
+      // 更强的环境抬高过），而客户端这一刻报的 devCap 才是"我现在真能吃多少"。
+      // 一旦记忆 > 实际：客户端每次重连都要一个自己解不动的宽度 → 解不动 → 断 → 再要 → **无限重连**。
+      // 现场证据：页面自己 devcap=1920x1200@90，档案却是 2560 → 主路被推到 2560 → 画面黑 + 反复重连。
+      // 规则：**非用户显式持久化**（persist!==true）的请求，一律压到本次上报的 devCap 以内。
+      try {
+        const _p2 = DEVPROF[_dpcid];
+        const lc = _p2 && _p2.lastCap;
+        if (lc && Number(lc.w) > 0 && (Date.now() - Number(lc.at || 0)) < 30 * 60 * 1000 && m.persist !== true) {
+          // 允许"比自报能力高一点"：探测（isConfigSupported）偏保守 —— 这台平板自报 1920，实测 2368 能跑。
+          // 但**高得离谱**就是这次事故：记忆 2560、自报 1920 → 解不动 → 断 → 再要 → 无限重连。
+          // 规则：上限 = 自报 × 1.25（1920 → 2400，于是 2368 放行、2432/2560 被挡），再按标准档位取整。
+          const limit = Math.round(Number(lc.w) * 1.25);
+          if (Number(m.width) > limit) {
+            const TIERS_W = [2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280];
+            let snap = 1280;
+            for (const tw of TIERS_W) { if (tw <= limit && tw > snap) snap = tw; }
+            try { console.log('[devprof] 客户端自报 ' + lc.w + ' 宽（上限按 1.25 倍算 ' + limit + '），请求 '
+              + m.width + ' → 压到 ' + snap + '（防重连死循环）client=' + String(_dpcid).slice(0, 24)); } catch { }
+            m.width = snap;
+          }
+          if (Number(lc.fps) > 0 && Number(m.fps) > Number(lc.fps) * 1.25) m.fps = Number(lc.fps);
+        }
+        // 2026-11-19（帧率不该被"历史记忆"压住）：设备档案里的 cap.fps 可能是某次会话留下的 60，
+        // 而这台设备是 90Hz、配置也是 90 → 页面请求 90 却被压到 60（真机实测：auto.from=90,to=60）。
+        // 规则：帧率**只受配置上限约束** —— 弱设备自己会请求更低，不需要记忆替它做决定。
+        try {
+          const cfgF0 = Number(cfgH264 && cfgH264.fps) || 0;
+          if (cfgF0 > 0 && m.auto === true && m.persist !== true) {
+            m.fps = Math.min(_reqFps > 0 ? _reqFps : cfgF0, cfgF0);
+          }
+        } catch { }
+        // 2026-11-19（重连死循环的最后一道闸）：自动请求不得超过配置宽度。
+        // 依据：product.config.json 的 width 是"人工验证过能用"的那条线；设备档案是历史记忆，
+        // 会被探测（isConfigSupported 报 2560）抬上去，而真实解码在 2560 上失败 —— 于是
+        // 「要 2560 → 解不动 → 断 → 再要 2560」无限重连（用户现场）。
+        // 用户显式选档（persist:true，设置面板）不受这条限制，那是人的决定。
+        try {
+          const cfgW = Number(cfgH264 && cfgH264.width) || 0;
+          if (cfgW > 0 && m.auto === true && m.persist !== true && Number(m.width) > cfgW) {
+            try { console.log('[devprof] 自动请求 ' + m.width + ' 超过配置宽度 ' + cfgW + ' → 压到配置宽度 client='
+              + String(_dpcid).slice(0, 24)); } catch { }
+            m.width = cfgW;
+            // 宽度压到配置线时，帧率也放回配置的帧率：设备档案里的 cap.fps 可能是旧的 60，
+            // 而这块屏是 90Hz、配置也是 90 —— 不一起放回就会白丢 30fps。
+            try {
+              const cfgF = Number(cfgH264 && cfgH264.fps) || 0;
+              if (cfgF > 0) m.fps = cfgF;
+            } catch { }
+          }
+        } catch { }
+      } catch { }
+      // 2026-11-19（记住原始请求）：下面的夹取会改写 m.fps/m.width，之后就再也拿不到"客户端到底要多少"了。
+      // 重连死循环那次就是因为丢了原值，只能一路往下压（90 → 60，而且回不来）。
+      const _reqW = Number(m.width) || 0;
+      const _reqFps = Number(m.fps) || 0;
       if (m.auto === true && _dpcid) {
         try {
           // 2026-11-17（真机实验开关）：带 forceW 的请求跳过"设备能力上限"。
