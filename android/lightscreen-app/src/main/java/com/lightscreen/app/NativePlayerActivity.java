@@ -729,7 +729,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 int w = crisp ? (memW0 > 0 ? Math.min(memW0, maxW) : maxW) : 1600;
                 int f = crisp ? (memF0 > 0 ? Math.min(memF0, maxF) : Math.min(maxF, 90)) : 60;
                 String body = "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
-                        + ",\"kbps\":" + k + ",\"persist\":true}";
+                        + ",\"kbps\":" + k + ",\"persist\":true" + screenAspectJson() + "}";
                 try {
                     String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
                     String r = httpPostBody(url, body, false);
@@ -1017,7 +1017,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     try {
                         String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
                         String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
-                                + ",\"kbps\":" + k + ",\"auto\":true,\"persist\":false}", false);
+                                + ",\"kbps\":" + k + screenAspectJson() + ",\"auto\":true,\"persist\":false}", false);
                         setHud("原生播放器 · 已切到自动档：" + jNum(r, "width") + "×" + jNum(r, "fps")
                                 + " " + (jNum(r, "kbps") / 1000) + "M");
                     } catch (Throwable e) { setHud("原生播放器 · 切自动失败：" + e.getMessage()); }
@@ -1227,6 +1227,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable e) {
             setHud("原生播放器 · 快捷键面板失败：" + e);
         }
+    }
+
+    /** 2026-11-19（A 方案·设备多样）：把本机**真实屏幕比例**报给服务端，让它按这个比例出流。 */
+    private String screenAspectJson() {
+        try {
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            android.view.WindowManager wm = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null) return "";
+            try { wm.getDefaultDisplay().getRealMetrics(dm); } catch (Throwable e) { wm.getDefaultDisplay().getMetrics(dm); }
+            int w = dm.widthPixels, h = dm.heightPixels;
+            if (w < 200 || h < 200) return "";
+            return ",\"vw\":" + w + ",\"vh\":" + h;
+        } catch (Throwable e) { return ""; }
     }
 
     private void reconnectNow() {
@@ -1977,7 +1990,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                             @Override public void run() {
                                 try {
                                     String u = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
-                                    httpPostBody(u, "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false"
+                                    httpPostBody(u, "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false" + screenAspectJson()
                                             + ",\"decodeFail\":true,\"failW\":" + fw + "}", false);
                                 } catch (Throwable ignored) { }
                             }

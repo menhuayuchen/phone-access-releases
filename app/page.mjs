@@ -1113,6 +1113,15 @@ function _qBody(obj) {
   // 结果 client 丢了、请求被服务端拒掉，页面启动时的自动画质预设就悄悄失效了）
   var cid = '';
   try { if (typeof paClientId === 'function') cid = paClientId() || ''; } catch (e) { }
+  // 2026-11-19（A 方案）：把**本机屏幕/视口比例**一起报上去 —— 服务端据此让出流比例贴合本机，
+  // 这样客户端 object-fit:contain 就正好满屏（无黑边），且画面是"保比例裁剪"而不是拉伸。
+  // 用 visualViewport 优先（地址栏收起/展开都算实际可见区），拿不到才退 innerWidth/Height。
+  try {
+    var vw = 0, vh = 0;
+    if (window.visualViewport) { vw = window.visualViewport.width; vh = window.visualViewport.height; }
+    if (!(vw > 0 && vh > 0)) { vw = window.innerWidth; vh = window.innerHeight; }
+    if (vw > 0 && vh > 0) { b.vw = Math.round(vw); b.vh = Math.round(vh); }
+  } catch (e) { }
   if (!cid) { try { cid = localStorage.getItem('pa-client') || ''; } catch (e) { } }
   if (!cid) {
     try {
@@ -1520,6 +1529,15 @@ async function hqGet() {
     // 页面据此把自动起步档压下来（平板设 2560 → 黑屏重连 → 下次直接落在低一档）。
     var cid = '';
     try { if (typeof paClientId === 'function') cid = paClientId() || ''; } catch (e) { }
+  // 2026-11-19（A 方案）：把**本机屏幕/视口比例**一起报上去 —— 服务端据此让出流比例贴合本机，
+  // 这样客户端 object-fit:contain 就正好满屏（无黑边），且画面是"保比例裁剪"而不是拉伸。
+  // 用 visualViewport 优先（地址栏收起/展开都算实际可见区），拿不到才退 innerWidth/Height。
+  try {
+    var vw = 0, vh = 0;
+    if (window.visualViewport) { vw = window.visualViewport.width; vh = window.visualViewport.height; }
+    if (!(vw > 0 && vh > 0)) { vw = window.innerWidth; vh = window.innerHeight; }
+    if (vw > 0 && vh > 0) { b.vw = Math.round(vw); b.vh = Math.round(vh); }
+  } catch (e) { }
     var u = '/h264-quality?k=' + encodeURIComponent(KEY) + (cid ? ('&client=' + encodeURIComponent(cid)) : '');
     return await (await fetch(u, { cache: 'no-store' })).json();
   } catch (e) { return null; }

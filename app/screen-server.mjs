@@ -2397,11 +2397,92 @@ function h264AttachEncoder(proc) {
   proc.on('error', (e) => { if (isCurrent()) h264.lastError = String(e.message || e); });
 }
 
+// ================= 2026-11-19：按客户端屏幕比例出流（A 方案） =================
+// 目标：客户端用 object-fit:contain 就正好满屏 —— 没有黑边、也没有拉伸变形。
+// 做法：把"输出尺寸"改成客户端屏幕比例，并让编码器对**源画面做保比例居中裁剪**
+//       （DXVA VideoProcessor 的 SetStreamSourceRect，不碰手搓的 NV_ENC_CONFIG）。
+// 设备多样：优先级只认"最近真正在用/在请求的那台"，且带 3% 阈值 + 20 秒冷却，避免互相抢。
+const H264_FIT = { aspect: 0, at: 0, by: '', lastChangeAt: 0, crop: null };
+function h264FitPlan(width, aspect) {
+  // 返回 { outW, outH, crop: {x,y,w,h} | null }
+  const wRaw = Number(width) || 0;
+  if (!(aspect >= 0.8 && aspect <= 5)) return null;      // 比例异常就当没报（竖屏/桌面都合法）
+  const capW = Number(CAP_W) || 2560, capH = Number(CAP_H) || 1600;
+  const outW = evenDown(Math.min(wRaw || capW, capW));
+  let outH = evenDown(Math.round(outW / aspect));
+  outH = Math.max(360, Math.min(outH, evenDown(capH)));
+  if (!(outW > 0) || !(outH > 0)) return null;
+  // 源裁剪：在 CAP_W×CAP_H 里取一个**同比例**的最大居中矩形
+  let cw = Math.round(capH * (outW / outH));
+  let ch = capH;
+  if (cw > capW) { cw = capW; ch = Math.round(capW * (outH / outW)); }
+  cw = evenDown(Math.min(cw, capW));
+  ch = evenDown(Math.min(ch, capH));
+  const cx = evenDown((capW - cw) / 2);
+  const cy = evenDown((capH - ch) / 2);
+  const crop = (cw >= capW - 2 && ch >= capH - 2) ? null : { x: cx, y: cy, w: cw, h: ch };
+  return { outW, outH, crop, aspect };
+}
+/** 客户端上报自己的屏幕比例（视口/物理屏都行，只取比例）。带防抖与"谁在说话"的记录。 */
+function h264NoteClientAspect(cid, vw, vh, why) {
+  const w = Number(vw) || 0, h = Number(vh) || 0;
+  if (!(w >= 200 && h >= 200)) return null;
+  const a = w / h;
+  if (!(a >= 0.8 && a <= 5)) return null;
+  // 2026-11-19（设备多样，防"两台不同比例互相抢"）：同时有多台在看时，**不**因为新请求就换比例，
+  // 只在"只有一台在看"（或本来没有比例）时才接受 —— 否则手机 20:9 和平板 16:10 会来回切，画面一直在变。
+  let _viewers = 0;
+  try { _viewers = (h264 && Number(h264.viewers)) || 0; } catch { }
+  const prev = H264_FIT.aspect;
+  if (prev && _viewers > 1) {
+    try { console.log('[fit] 当前有 ' + _viewers + ' 台在看，忽略 ' + String(cid || '').slice(0, 24) + ' 的 ' + a.toFixed(3) + '（保持 ' + prev.toFixed(3) + '，避免两台不同比例互相抢）'); } catch { }
+    H264_FIT.by = String(cid || '').slice(0, 24); H264_FIT.at = Date.now();
+    return { applied: false, aspect: prev, multi: true };
+  }
+  const changed = !prev || Math.abs(a - prev) / prev > 0.03;
+  const now = Date.now();
+  H264_FIT.by = String(cid || '').slice(0, 24);
+  H264_FIT.at = now;
+  if (!changed) return { applied: false, aspect: prev };
+  if (now - H264_FIT.lastChangeAt < 20000 && prev) {
+    try { console.log('[fit] ' + H264_FIT.by + ' 报比例 ' + a.toFixed(3) + '，但 20 秒内已切换过（' + prev.toFixed(3) + '）→ 这次不切'); } catch { }
+    return { applied: false, aspect: prev, cooldown: true };
+  }
+  H264_FIT.aspect = a;
+  H264_FIT.lastChangeAt = now;
+  try { console.log('[fit] 目标比例 ' + (prev ? prev.toFixed(3) + ' → ' : '') + a.toFixed(3) + '（来自 ' + H264_FIT.by + (why ? ' · ' + why : '') + '）'); } catch { }
+  return { applied: true, aspect: a };
+}
+/** 起编码器前把它落到 H264_W/H264_H 与裁剪矩形上（幂等：比例没变就不动）。 */
+function h264ApplyAspectToOutSize() {
+  const a = H264_FIT.aspect;
+  if (!(a >= 0.8 && a <= 5)) { H264_FIT.crop = null; return false; }
+  const plan = h264FitPlan(H264_W, a);
+  if (!plan) { H264_FIT.crop = null; return false; }
+  const changed = plan.outH !== H264_H;
+  if (changed) {
+    try { console.log('[fit] 输出尺寸 ' + H264_W + 'x' + H264_H + ' → ' + plan.outW + 'x' + plan.outH + '（比例 ' + a.toFixed(3) + '）'); } catch { }
+    H264_W = plan.outW; H264_H = plan.outH;
+  }
+  H264_FIT.crop = plan.crop;
+  if (plan.crop) {
+    try { console.log('[fit] 源裁剪 ' + plan.crop.x + ',' + plan.crop.y + ' ' + plan.crop.w + 'x' + plan.crop.h + '（居中，无拉伸）'); } catch { }
+  }
+  return true;
+}
+
 function h264Start() {
   // killPending：上一只 ffmpeg 还没退干净。**这时绝不能再 spawn**，
   // 否则会同时跑多只编码器、共用一个解析缓冲（2026-11-05 晚就是这样卡死 node 的）。
   // h264.cap：单窗口采集端正在启动（还没起 ffmpeg），也不能重复 spawn。
   if (!H264_ENABLED || h264.proc || h264.killPending || h264.cap) return;
+  // 2026-11-19（用户要 A 方案：按客户端屏幕比例出流，做到"无黑边且不变形"）：
+  // 把"目标比例"落到这一路的**输出尺寸**上，并算出源裁剪矩形交给编码器。
+  // 关键设计（设备多样 + 防抖）：
+  //   · 比例来自最有"话语权"的那台设备（见 h264NoteClientAspect），**不是**写死某台机器；
+  //   · 变化阈值 3% + 最短 20 秒一次，避免两个不同比例的设备互相抢；
+  //   · 只在**起编码器**时应用，运行中不重建（换比例靠下一次自然重启或用户点重新连接）。
+  try { h264ApplyAspectToOutSize(); } catch { }
   // 2026-11-12 HEVC P1：每一次真正起编码器都按"当前请求的 codec"落地。
   if (H264_WANT_CODEC === 'hevc' && !HEVC_AVAIL) H264_WANT_CODEC = 'h264';
   H264_CODEC = H264_WANT_CODEC;
@@ -2453,6 +2534,13 @@ function h264Start() {
       if (__p2) nargs.push('dual', String(__p2.w), String(__p2.h), String(__p2.fps), String(__p2.kbps), h264DualS2Codec());
       h264.dualProfile = __p2 || null;
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
+      // 2026-11-19（A 方案）：把源裁剪矩形交给编码器（具名参数，位置无关）
+      try {
+        var _fc = H264_FIT && H264_FIT.crop;
+        if (_fc && _fc.w > 0 && _fc.h > 0) {
+          nargs.push('--crop=' + _fc.x + ',' + _fc.y + ',' + _fc.w + ',' + _fc.h);
+        }
+      } catch { }
       console.log('h264: [native] args=' + nargs.join(' '));
       const np = spawn(NATIVE_ENC_EXE, nargs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       // 2026-11-17（N3）：stdin 留一条控制通道 —— 码率/帧率变化时热更新，不重启（换档中断 0ms）
@@ -9106,6 +9194,17 @@ async function handler(req, res) {
       // 重连死循环那次就是因为丢了原值，只能一路往下压（90 → 60，而且回不来）。
       const _reqW = Number(m.width) || 0;
       const _reqFps = Number(m.fps) || 0;
+      // 2026-11-19（A 方案）：客户端上报的屏幕/视口比例 → 决定"出流比例"（无黑边、不拉伸）。
+      // 只登记，不动当前流；真正生效在下次起编码器时（避免运行中重建导致闪断）。
+      try {
+        const _fit = h264NoteClientAspect(m.client || _dpcid, m.vw, m.vh, 'quality');
+        if (_fit && _fit.applied) {
+          // 已经登记了新比例：如果当前没有人正在看，立刻按新比例重启一次（没人看时切换无感）；
+          // 有人在看就等下次自然重启/用户点重新连接 —— 不打断画面。
+          const _viewers = (h264 && Number(h264.viewers)) || 0;
+          if (_viewers === 0) setTimeout(() => { try { h264ForceRestart('fit-aspect'); } catch { } }, 400);
+        }
+      } catch { }
       if (m.auto === true && _dpcid) {
         try {
           // 2026-11-17（真机实验开关）：带 forceW 的请求跳过"设备能力上限"。

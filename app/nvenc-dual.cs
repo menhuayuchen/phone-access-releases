@@ -187,6 +187,14 @@ class NvEncSpike
     static SharpDX.Direct3D11.VideoContext vctx;
     static int srcW, srcH;
 
+    // 2026-11-19（用户要求：服务端按客户端屏幕比例出流，做到"无黑边且不变形"）：
+    // 做法 = **在 DXVA 视频处理器里对源画面做保比例居中裁剪**，再把裁剪结果缩放到 outW×outH。
+    // 这样：①客户端拿到的是"屏幕比例"的流，contain 就正好满屏 → 没有黑边；
+    //      ②画面只是被裁掉多余的边，**不是拉伸** → 不变形；
+    //      ③完全不碰手搓的 NV_ENC_CONFIG（历史上改那里出过 rc=8 / 花屏），风险最低。
+    // 由服务端计算并传入（第 16 个参数）：crop = "L,T,W,H"，0/缺省 = 不裁（保持旧行为）。
+    static int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
+
     static string[] s_args;
     static string codecName = "hevc";
     static bool wsMode = false;
@@ -288,6 +296,25 @@ class NvEncSpike
                 };
                 vdev.CreateVideoProcessorEnumerator(ref cd, out venum);   // 每流一个（输出尺寸不同）
                 vdev.CreateVideoProcessor(venum, 0, out vproc);
+                // 2026-11-19：保比例居中裁剪（源矩形），由服务端按客户端屏幕比例算好传进来。
+                // 注意：**必须在 VideoProcessorBlt 之前**设置；SetStreamSourceRect 的 rect 是"右下开区间"。
+                if (cropW > 0 && cropH > 0)
+                {
+                    try
+                    {
+                        if (vctx == null) Console.WriteLine("[s" + idx + "] crop 跳过：vctx 还没就绪");
+                        else
+                        {
+                            int x = Math.Max(0, Math.Min(srcW - cropW, cropX));
+                            int y = Math.Max(0, Math.Min(srcH - cropH, cropY));
+                            vctx.VideoProcessorSetStreamSourceRect(vproc, 0, true,
+                                new SharpDX.Mathematics.Interop.RawRectangle(x, y, x + cropW, y + cropH));
+                            Console.WriteLine("[s" + idx + "] crop " + x + "," + y + " " + cropW + "x" + cropH
+                                + " -> " + outW + "x" + outH + "（保比例，无拉伸）");
+                        }
+                    }
+                    catch (Exception ex) { Console.WriteLine("[s" + idx + "] crop 设置失败（继续不裁）: " + ex.Message); }
+                }
                 nv12Tex = new SharpDX.Direct3D11.Texture2D(dev, new SharpDX.Direct3D11.Texture2DDescription
                 {
                     Width = outW, Height = outH, MipLevels = 1, ArraySize = 1,
@@ -1116,6 +1143,22 @@ class NvEncSpike
         if (!LoadNvenc()) return;
 
         var encs = new List<Enc>();
+        // 2026-11-19：源裁剪矩形用**具名参数** --crop=L,T,W,H（缺省/0 = 不裁，保持老行为）。
+        // 用具名而不是位置参数，是因为两路（dual）会改变参数个数，位置会错位。
+        foreach (var a in args)
+        {
+            if (a == null || !a.StartsWith("--crop=")) continue;
+            try
+            {
+                var p15 = a.Substring(7).Split(',');
+                if (p15.Length == 4)
+                {
+                    cropX = int.Parse(p15[0]); cropY = int.Parse(p15[1]);
+                    cropW = int.Parse(p15[2]); cropH = int.Parse(p15[3]);
+                }
+            }
+            catch { cropW = 0; cropH = 0; }
+        }
         // 2026-11-17（第二路改 H.264）：每路各自一个 codec。主路跟 argv[6]，第二路可选 argv[14]（默认 hevc，
         // 保持老行为；服务端需要"给吃不动 HEVC 的设备一条高清路"时才传 h264）。
         var e1 = new Enc { idx = 1, outW = w1, outH = h1, fps = fps1, kbps = kbps1, cbr = cbr, codec = codecName, logVerbose = true };
