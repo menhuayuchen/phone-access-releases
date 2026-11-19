@@ -8884,8 +8884,19 @@ async function handler(req, res) {
         // 而第二路编码器的档位由"当前真正在看第二路的人里最弱的那个"决定（h264DualReplan）。
         const ceil = devProfCeiling(String(m.client || '')) || null;
         const selfTier = ceil ? dualTierFromCap(ceil, H264_W) : null;
-        const capW = ceil && Number(ceil.w) > 0 ? Number(ceil.w) : 0;
-        const capF = ceil && Number(ceil.fps) > 0 ? Number(ceil.fps) : 0;
+        // 2026-11-19（用户现场："我又开设备又是 2 路"）：App 的 client id 是 native-<机型>，
+        // 它的档案 cap=2048 是**早期启发式留下的**（从来没自报过 devCap），而主路 2560 →
+        // 2048 < 容差 2355 → 被判成"低档"直接扔进第二路。设备根本没问题，是**陈旧档案在替它做决定**。
+        // 规则：只有"**自己报过能力**"（lastCap 存在）的档案才能当降档依据；否则一律视为未知 → 主路。
+        // 真解不动时客户端会带 needLow 回来（硬证据），届时再分第二路。
+        const _prof0 = (function () { try { return DEVPROF[String(m.client || '').slice(0, 40)]; } catch { return null; } })();
+        const _hasSelfCap = !!(_prof0 && _prof0.lastCap && Number(_prof0.lastCap.w) > 0);
+        const ceilUse = _hasSelfCap ? ceil : null;
+        const capW = ceilUse && Number(ceilUse.w) > 0 ? Number(ceilUse.w) : 0;
+        const capF = ceilUse && Number(ceilUse.fps) > 0 ? Number(ceilUse.fps) : 0;
+        if (ceil && !_hasSelfCap) {
+          try { console.log('rtc264: [分路] ' + String(m.client || '-').slice(0, 24) + ' 档案 cap=' + (ceil.w || '?') + ' 但从未自报能力 → 视为未知，保持主路'); } catch { }
+        }
         // 2026-11-19（二路护栏 ①：容差）——**只差一点点就别赶进第二路**。
         // 背景：needLow 原来拿"设备上限 < 主路宽度"直接判低。可这个上限是**探测/记忆值**，
         // 常常偏保守（实测这台平板 devcap 报 1920，但真机主路 2368 解 88fps 正常）。
@@ -8940,6 +8951,21 @@ async function handler(req, res) {
               console.log('rtc264: [单设备] 客户端自称只解 h264，但主路保持 HEVC（切编码会打断所有人）—— 若真解不动，客户端会自己回落');
             }
           } catch { }
+          // 2026-11-19（用户现场："开设备又是 2 路" 的反面）：单设备一般留在主路，
+          // 但**客户端明确说"我解不动主路"（needLow）时必须让它走第二路** ——
+          // 否则它永远停在解不动的流上（黑屏/花屏），还没有别的路可去。
+          if (m.needLow === true) {
+            const s2p = (function () { try { return h264EffectiveDualProfile(); } catch { return null; } })();
+            try { console.log('rtc264: [单设备] 客户端自报解不动主路 → 分到第二路 ' + (s2p ? s2p.w + 'x' + s2p.h : '1280x800')); } catch { }
+            jr(200, {
+              ok: true, stream: 2, dual: true, why: 'single-device-needlow',
+              s2codec: h264DualS2Codec(),
+              profile: s2p || { w: 1280, h: 800, fps: 60, kbps: 8000 },
+              main: { w: H264_W, h: H264_H, fps: H264_FPS },
+              cap: (ceil || null)
+            });
+            return;
+          }
           jr(200, {
             ok: true, stream: 1, dual: true, why: 'single-device-primary',
             s2codec: h264DualS2Codec(),
@@ -9129,6 +9155,24 @@ async function handler(req, res) {
         // 现场事故：服务端被临时降档到 30fps/8000kbps 后，页面按 HQMODE.pin 回放历史偏好，
         // 这个回放带了 auto=0（看起来像"手动改档"）→ 服务端把**临时降档**写进 product.config.json →
         // 从此永久 30fps/8000kbps，重启也回不来（配置被固化）。页面启动回放时必须带 persist:false。
+        // 2026-11-19（反复复发："自动档升不上去"真凶）：客户端显式持久化时，值里可能带着**过期的记忆**
+        // （App 的「清晰」以前用 pa-native.goodF=60 当目标）→ 每次都把全局配置写成 60，自动档天花板就变 60。
+        // 护栏：持久化请求**不得把配置降到当前值的一半以下**；要降必须带 explicitDown:true（设置面板手选）。
+        if (m.auto !== true && m.persist !== false && m.explicitDown !== true) {
+          try {
+            // 基线用**当前生效值**：cfgH264 是启动时读的对象，persist 后不同步，拿它当基线会永远读到旧值（实测踩过）
+            const cfgF1 = Number(H264_FPS) || 0;
+            if (cfgF1 > 0 && Number(m.fps) > 0 && Number(m.fps) < cfgF1) {
+              try { console.log('[persist-guard] 拒绝把配置帧率 ' + cfgF1 + ' 降成 ' + m.fps + '（客户端记忆过期？要降请带 explicitDown:true）'); } catch { }
+              m.fps = cfgF1;
+            }
+            const cfgW1 = Number(H264_W) || 0;
+            if (cfgW1 > 0 && Number(m.width) > 0 && Number(m.width) < cfgW1) {
+              try { console.log('[persist-guard] 拒绝把配置宽度 ' + cfgW1 + ' 降成 ' + m.width); } catch { }
+              m.width = cfgW1;
+            }
+          } catch { }
+        }
         if (m.auto !== true && m.persist !== false) {
           h264AbrReset();
           try { persistQualityToConfig.__cid = _dpcid; persistQualityToConfig('设置面板'); } catch { }

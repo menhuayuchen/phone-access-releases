@@ -727,7 +727,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 } catch (Throwable ignored) { }
                 int k = crisp ? Math.min(c[2] > 0 ? c[2] : 50000, 50000) : 8000;
                 int w = crisp ? (memW0 > 0 ? Math.min(memW0, maxW) : maxW) : 1600;
-                int f = crisp ? (memF0 > 0 ? Math.min(memF0, maxF) : Math.min(maxF, 90)) : 60;
+                // 2026-11-19（"自动档升不上去"的真凶之一）：以前「清晰」用 pa-native.goodF 记忆当目标，
+                // 而这台设备的记忆被录成 60 → 每次按「清晰」都把**全局配置**写成 60（persist:true），
+                // 自动档天花板跟着变 60。现在：「清晰」= 这台设备的**上限**（maxF），不吃过期记忆。
+                int f = crisp ? Math.max(1, maxF) : 60;
                 String body = "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
                         + ",\"kbps\":" + k + ",\"persist\":true" + screenAspectJson() + "}";
                 try {
@@ -1242,6 +1245,28 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable e) { return ""; }
     }
 
+    /**
+     * 2026-11-19（用户现场："开设备又是 2 路"）：把**这台设备真实的解码能力**报给服务端。
+     * 为什么必须有：以前 App 的 client 档案 cap 是早期启发式留下的 2048（从来自报过），
+     * 主路被推到 2560 时 `2048 < 容差 2355` → 被判"低档"直接扔进第二路 —— 设备明明没问题。
+     * 现在每次选路/调档都带上真实屏幕尺寸与刷新率，服务端就用"设备自报"而不是陈旧记忆。
+     */
+    private String screenCapJson() {
+        try {
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            android.view.WindowManager wm = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null) return "";
+            try { wm.getDefaultDisplay().getRealMetrics(dm); } catch (Throwable e) { wm.getDefaultDisplay().getMetrics(dm); }
+            int w = dm.widthPixels, h = dm.heightPixels;
+            int hz = 60;
+            try { float rr = getWindowManager().getDefaultDisplay().getRefreshRate(); if (rr > 1) hz = Math.round(rr); } catch (Throwable ignored) { }
+            if (w < 200 || h < 200) return "";
+            // max 用屏幕尺寸（解码输出最终要上屏，超过屏幕没有意义），fps 用屏幕刷新率
+            return ",\"devCap\":{\"w\":" + w + ",\"h\":" + h + ",\"fps\":" + hz
+                    + ",\"max\":{\"w\":" + w + ",\"f\":" + hz + ",\"hz\":" + hz + "}}";
+        } catch (Throwable e) { return ""; }
+    }
+
     private void reconnectNow() {
         try {
             // 2026-11-19：重新连接 = 重新问一次"我该走哪一路"（别的设备可能已经来了/走了，
@@ -1529,7 +1554,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     String url = joinHttp(base, "/h264-stream-pick") + "?k=" + enc(key);
                     String body = "{\"client\":\"" + client + "\",\"codec\":\"" + wantCodec + "\""
                             + ",\"width\":" + (streamW > 0 ? streamW : 1920)
-                            + ",\"fps\":" + 60 + ",\"kbps\":20000"
+                            + ",\"fps\":" + 60 + ",\"kbps\":20000" + screenCapJson()
                             + ",\"needLow\":" + (needLowPath ? "true" : "false") + "}";
                     String resp = httpPostForBody(url, body);
                     if (resp != null) {
