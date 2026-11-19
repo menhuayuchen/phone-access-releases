@@ -91,6 +91,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile AudioPlayer audio;
 
     private volatile int streamW = 0, streamH = 0, streamFps = 0;
+    // 2026-11-19：最近一次请求成功的码率（健康时写进 goodK，自动档据此收敛）
+    private volatile int lastReqKbps = 0;
     // 2026-11-18（触屏不准 · 实测 0.75 倍）：输入注入用的是**远程桌面（采集分辨率）**坐标系，
     // 不是推流分辨率。实测这台电脑 采集=2560x1600、流=1920x1200，按流宽算就只到 75%。
     // serverCapW = 启动时从 /h264-quality 拿到的 maxCapture；capH 按流的宽高比反算。
@@ -706,13 +708,23 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         setHud(crisp ? "原生播放器 · 正在切到「清晰」…" : "原生播放器 · 正在切到「流畅」…");
         new Thread(new Runnable() {
             @Override public void run() {
+                // 2026-11-19（现场事故）：「清晰（拉满）」原来取 caps.maxKbps（产品上限 100M）当目标 →
+                // VBR 吐出 1.1MB 关键帧 → 队头阻塞 + 整帧丢 → **画面直接黑**；而且它带 persist:true，
+                // 把这个 100M 写进了产品配置（所有设备跟着坏）。现在：
+                //   · 码率封在 50M（今天在这条链路上验证稳定的上限）
+                //   · 宽度取"这台设备跑稳过的最高档"（没有记忆才用产品上限）——"拉满"要拉这台设备的满，
+                //     不是拉产品的满；否则弱设备一按就黑。
                 int[] c = fetchQualityCaps();
                 int maxW = c[0] > 0 ? c[0] : 2368;
                 int maxF = c[1] > 0 ? c[1] : 90;
-                int maxK = c[2] > 0 ? c[2] : 50000;
-                int w = crisp ? maxW : 1600;
-                int f = crisp ? Math.min(maxF, 90) : 60;
-                int k = crisp ? maxK : 8000;
+                int memW0 = 0, memF0 = 0;
+                try {
+                    memW0 = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodW", 0);
+                    memF0 = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodF", 0);
+                } catch (Throwable ignored) { }
+                int k = crisp ? Math.min(c[2] > 0 ? c[2] : 50000, 50000) : 8000;
+                int w = crisp ? (memW0 > 0 ? Math.min(memW0, maxW) : maxW) : 1600;
+                int f = crisp ? (memF0 > 0 ? Math.min(memF0, maxF) : Math.min(maxF, 90)) : 60;
                 String body = "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
                         + ",\"kbps\":" + k + ",\"persist\":true}";
                 try {
@@ -983,17 +995,20 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 new Thread(new Runnable() { @Override public void run() {
                     int[] c = fetchQualityCaps();
                     int hardW = c[0] > 0 ? c[0] : 2560;
-                    int memW = 0, memF = 0;
+                    int memW = 0, memF = 0, memK = 0;
                     try {
                         memW = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodW", 0);
                         memF = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodF", 0);
+                        memK = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodK", 0);
                     } catch (Throwable ignored) { }
                     // 有"跑稳过"的记忆就用它（这才是"按这台设备收敛"），没有才退回产品上限让服务端夹
                     int w = memW > 0 ? Math.min(memW, hardW) : hardW;
                     int hr = 90;
                     try { hr = Math.round(getDisplay() == null ? 90f : getDisplay().getRefreshRate()); } catch (Throwable ignored) { }
                     int f = memF > 0 ? Math.min(memF, c[1] > 0 ? c[1] : memF) : (c[1] > 0 ? Math.min(c[1], Math.max(60, hr)) : Math.max(60, hr));
-                    int k = c[2] > 0 ? c[2] : 50000;
+                    // 码率**绝不**用产品上限（100M 会吐出 1.1MB 关键帧 → 队头阻塞 → 黑屏）。
+                    // 有记忆用记忆，否则封在 30M（今天在这条链路上稳定的量级）。
+                    int k = memK > 0 ? Math.min(memK, 50000) : Math.min(c[2] > 0 ? c[2] : 30000, 30000);
                     try {
                         String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
                         String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
@@ -1899,7 +1914,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 int of = getSharedPreferences("pa-native", MODE_PRIVATE).getInt("goodF", 0);
                 if (streamW > ow || (streamW == ow && streamFps > of)) {
                     getSharedPreferences("pa-native", MODE_PRIVATE).edit()
-                            .putInt("goodW", streamW).putInt("goodF", streamFps).apply();
+                            .putInt("goodW", streamW).putInt("goodF", streamFps)
+                            .putInt("goodK", lastReqKbps > 0 ? lastReqKbps : 30000).apply();
                 }
             }
         } catch (Throwable ignored) { }

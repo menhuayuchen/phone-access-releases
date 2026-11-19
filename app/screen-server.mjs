@@ -8703,6 +8703,24 @@ async function handler(req, res) {
       // 2026-11-16（P0-1/P0-3）：分流请求里也带 devCap（页面 stream-pick 发的），
       // 先把它记下来 —— 第二路档位要靠"设备能力上限"来算（s2PlanFor → devProfCeiling）。
       try { devProfNoteCap(String(m.client || ''), m.devCap); } catch { }
+      // 2026-11-19（黑屏根因 · 用户现场）：原生编码器开着、但第二路因为 `rc=8` 冷却/关闭时，
+      // **绝不能**把客户端送去第二路 —— 那一路根本没人编码，用户看到的就是纯黑屏。
+      // 现场就是这样：主路被推到 2560 → 页面（档位 1920）低于容差线 → 进第二路；
+      // 而第二路正在冷却（dualFailUntil）→ 页面黑屏，而且它会以为"我该走第二路"。
+      if (h264NativeWanted() && !h264NativeDualOn()) {
+        let capW0 = 0;
+        try { const c0 = devProfCeiling(String(m.client || '')); capW0 = c0 && Number(c0.w) > 0 ? Number(c0.w) : 0; } catch { }
+        try {
+          console.log('rtc264: [主路兜底] 第二路当前不可用（冷却/关闭）→ 一律主路 client=' + String(m.client || '-')
+            + (capW0 > 0 ? '（该设备上限 ' + capW0 + '，主路 ' + H264_W + '）' : ''));
+        } catch { }
+        return jr(200, {
+          ok: true, stream: 1, dual: false, why: 'native-single-dual-off',
+          s2codec: h264DualS2Codec(), capW: capW0,
+          tolW: Math.round((H264_W || 1920) * 0.92),
+          main: { w: H264_W, h: H264_H, fps: H264_FPS }
+        });
+      }
       // 2026-11-17（两路·原生）：服务端已在一个进程里编两路，直接按"这台设备吃得下主路吗"分路。
       if (h264NativeDualOn()) {
         // 2026-11-17（第二路换档）：这台设备**自己的**档位用来分路（吃得下主路就走主路），
