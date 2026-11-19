@@ -64,6 +64,8 @@
             "intraRefreshMs": 500,
             "_codec说明": "编码器默认：\"hevc\"（H.265，全局默认；设备不支持时页面自动按 H.264 回落，编码器/环境不支持 HEVC 时服务端也会回落 H.264 只留一行日志）| \"h264\"（全 H.264，行为与 1.0.22 完全一致）。页面也可用 ?codec=hevc / ?codec=h264 显式覆盖。切回 H.264 只改这一行。验收数据见 docs\\HEVC-P1-进展-2026-11-12.md。",
             "_nativeEncoder说明": "自研原生编码器（2026-11-17）：true 且机器有 NVENC + bin\\nvenc.exe 时，清晰模式走零拷贝 DXGI+NVENC（CPU ≈0.06 核、换档不重启、同进程两路编码）；没有 NVENC/缺 exe 会自动回退 ffmpeg（AMD/Intel 走 Media Foundation 硬件编码）。",
+            "_nativeDualS2Codec说明": "第二路编码（原生双路的第二条流）：\"h264\"（默认，所有设备都能解；2026-11-19 实测 init avc1.640028 1280x800、62.8fps）| \"hevc\"（同画质更省带宽，但只有 HEVC 设备能解）。\r\n之前这里默认 hevc，是因为手搓 NV_ENC_CONFIG 时 H.264 段漏了 chromaFormatIDC（偏移 192 必须=1）→ rc=8 'Unsupported color format'，被误判成\"本机 API 11 编不了 H.264\"；已修。",
+            "nativeDualS2Codec": "h264",
             "nativeEncoder": true,
             "codec": "hevc"
         },

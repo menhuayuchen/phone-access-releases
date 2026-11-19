@@ -61,7 +61,8 @@ class NvEncSpike
     static Guid GUID_CODEC_H264 = new Guid("6bc82762-4e63-4ca4-aa85-1e50f321f6bf");
     static Guid GUID_PROFILE_HEVC_MAIN = new Guid("b514c39a-b55b-40fa-878f-f1253b4dfdec");
     // 2026-11-17（第二路 H.264）：H.264 High profile —— 手搓配置时 profileGUID 必须和 codec 匹配
-    static Guid GUID_PROFILE_H264_HIGH = new Guid("e7cbc309-4f7a-4b89-af62-5370fb13d831");
+    // 2026-11-19 修正：原来写的是 af62-5370fb13d831（拼错），头文件里是 af2a-d537c92be310。
+    static Guid GUID_PROFILE_H264_HIGH = new Guid("e7cbc309-4f7a-4b89-af2a-d537c92be310");
     static Guid GUID_PRESET_P1 = new Guid("fc0a8d3e-45f8-4cf8-80c7-298871590ebf");
 
     // ---------- 版本号（结构体 version 字段） ----------
@@ -217,6 +218,10 @@ class NvEncSpike
         public volatile bool forceKeyNext;
         public int curFps, curKbps;
         public long lastEncodeAt = 0;
+        // 2026-11-19：每条流自己的**累计节拍**。原来用 lastEncodeAt=now 判断，
+        // 主路 90fps 时循环 11ms 一圈、第二路 60fps 要 16ms → 只能每 2 圈出一次 = 实测 43.6fps。
+        // 改成 nextDueAt 累加，快慢圈自动补回来，平均帧率才等于设定值。
+        public long nextDueAt = 0;
         public bool paused = false;   // 没人看这一路时暂停编码（会话保留，恢复即用）
         public bool logVerbose;
 
@@ -425,11 +430,29 @@ class NvEncSpike
                     // 这里原来写死 153（HEVC L5.1），而 L5.1 的码率上限约 40Mbps —— 用户把码率设到 50M，
                     // NVENC 立刻报 `rc=8 Invalid Level`，连续 4 次失败后整条流掉到 ffmpeg（CPU 暴涨、码率也不对）。
                     // 改成 0 = NVENC **自动选 level**（按分辨率 × 帧率 × 码率算），这样调到 50M/100M 也不会顶死。
-                    Marshal.WriteInt32(configBuf, _hv + 0, 0);     // level = AUTOSELECT（不再写死 5.1）
-                    Marshal.WriteInt32(configBuf, _hv + 4, 0);     // tier main
-                    Marshal.WriteInt32(configBuf, _hv + 8, 0);
-                    Marshal.WriteInt32(configBuf, _hv + 12, 0);
-                    Marshal.WriteInt32(configBuf, _hv + 16, (1 << 9) | (1 << 7));   // chromaFormatIDC=1 | repeatSPSPPS
+                    // 2026-11-19：**按 codec 分别写 codec 段**（两者 union 布局不同）。
+                    // 之前两个 codec 都按 HEVC 布局写 → H.264 初始化报 rc=8 "Unsupported color format"，
+                    // 一直被误判成"本机 API 11 编不了 H.264"。真因是 H.264 的 chromaFormatIDC 没写（必须 =1）。
+                    if (codec == "h264")
+                    {
+                        // H.264：union 首字段是 32bit 位域（repeatSPSPPS=bit12），level@4、idrPeriod@8、
+                        // entropyCodingMode@44（1=CABAC）、maxNumRefFrames@60、chromaFormatIDC@192（必须=1）。
+                        // 偏移来自 nv-codec-headers API 11 头文件逐字段累加，已在独立探针里实测 init rc=0。
+                        Marshal.WriteInt32(configBuf, _hv + 0, (1 << 12));                  // repeatSPSPPS
+                        Marshal.WriteInt32(configBuf, _hv + 4, 0);                          // level = AUTOSELECT
+                        Marshal.WriteInt32(configBuf, _hv + 8, Math.Max(1, fps * GOP_SEC)); // idrPeriod
+                        Marshal.WriteInt32(configBuf, _hv + 44, 1);                         // entropy = CABAC
+                        Marshal.WriteInt32(configBuf, _hv + 60, 1);                         // maxNumRefFrames
+                        Marshal.WriteInt32(configBuf, _hv + 192, 1);                        // chromaFormatIDC = 4:2:0（缺了就是 rc=8）
+                    }
+                    else
+                    {
+                        Marshal.WriteInt32(configBuf, _hv + 0, 0);     // level = AUTOSELECT（不再写死 5.1）
+                        Marshal.WriteInt32(configBuf, _hv + 4, 0);     // tier main
+                        Marshal.WriteInt32(configBuf, _hv + 8, 0);
+                        Marshal.WriteInt32(configBuf, _hv + 12, 0);
+                        Marshal.WriteInt32(configBuf, _hv + 16, (1 << 9) | (1 << 7));   // chromaFormatIDC=1 | repeatSPSPPS
+                    }
                     if (logVerbose) Console.WriteLine("自建 NV_ENC_CONFIG：rcOffset=" + _offRc0 + " rcSize=" + _rcSize + " codecOffset=" + _offCodec);
                 }
 
@@ -1095,9 +1118,24 @@ class NvEncSpike
             encs.Add(new Enc { idx = 2, outW = w2, outH = h2, fps = fps2, kbps = kbps2, cbr = cbr, codec = codec2, logVerbose = false });
         }
 
-        foreach (var e in encs)
+        // 2026-11-19：**第二路初始化失败不许拖垮主路**。
+        // 之前任意一路失败就 return（进程退出）→ 服务端重试几次后整体回落 ffmpeg，主路黑屏几秒。
+        // 现在：流 2 失败只放弃第二路（主路照常出画面），流 1 失败才退出。
+        for (int i = 0; i < encs.Count; i++)
         {
-            if (!e.Init()) { Console.Error.WriteLine("FAIL: init stream " + e.idx); return; }
+            var e = encs[i];
+            if (!e.Init())
+            {
+                if (e.idx == 2 && encs.Count > 1)
+                {
+                    Console.Error.WriteLine("FAIL: init stream 2（" + e.codec + "）→ 放弃第二路，主路继续");
+                    encs.RemoveAt(i);
+                    dualMode = false;
+                    break;
+                }
+                Console.Error.WriteLine("FAIL: init stream " + e.idx);
+                return;
+            }
         }
         StartControlReader(encs);
         Console.Error.WriteLine("encoder ready: " + (dualMode ? "dual " + encs[0].outW + "x" + encs[0].outH + "@" + encs[0].fps + " + " + encs[1].outW + "x" + encs[1].outH + "@" + encs[1].fps : "single " + encs[0].outW + "x" + encs[0].outH + "@" + encs[0].fps));
@@ -1158,9 +1196,11 @@ class NvEncSpike
                         // 两条流都没出齐参数集时，合并 init 发不出去，客户端会一帧都收不到。
                         if (e.paused && e.frames > 0) continue;
                         int intervalE = Math.Max(1, 1000 / Math.Max(1, e.fps));
-                        // 只按自己的节奏出帧：有变化也等间隔（否则 30fps 的第二路会跟着 60fps 的采集节奏狂编）
-                        bool dueE = (nowMs - e.lastEncodeAt) >= (intervalE - 2);
+                        // 只按自己的节奏出帧（累计节拍，快慢圈自动补）。
+                        if (e.nextDueAt == 0) e.nextDueAt = nowMs;
+                        bool dueE = nowMs >= (e.nextDueAt - 1);
                         if (!dueE) continue;
+                        e.nextDueAt = Math.Max(e.nextDueAt + intervalE, nowMs);
                         e.lastEncodeAt = nowMs;
                         // 2026-11-17：时间戳用**真实时刻**（µs），不再用 frames*1e6/fps。
                         // 后者有两个毛病：① 实际出帧节奏与名义 fps 差 1% 时，媒体时钟就越漂越远
@@ -1177,8 +1217,10 @@ class NvEncSpike
                         byte[] annexb = e.Encode(forceIdr, ts);
                         if (annexb != null) EmitFrame(e, annexb, ts);
                     }
-                    // 双路：两条流都拿到参数集后，发一次合并 init
-                    if (dualMode && !initAllSent && encs.TrueForAll(x => x.vps != null && x.sps != null && x.pps != null))
+                    // 双路：两条流都拿到参数集后，发一次合并 init。
+                    // 2026-11-19：H.264 没有 VPS（参数集只有 SPS/PPS），不能再要求 vps != null，
+                    // 否则第二路编 H.264 时合并 init 永远发不出去 → 客户端连 init 都拿不到 → 看门狗重启。
+                    if (dualMode && !initAllSent && encs.TrueForAll(x => x.sps != null && x.pps != null && (x.codec == "h264" || x.vps != null)))
                     {
                         EmitDualInit(encs);
                         initAllSent = true;

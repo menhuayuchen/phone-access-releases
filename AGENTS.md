@@ -198,6 +198,9 @@ cd D:\download\办共\phone-access-product
 | **生产 ffmpeg 是精简版**（`E45`） | 实测只有 **21 个 filter**、**没有 `libx264`**（只有 `hevc_nvenc` / `h264_mf`）。所以"合成源 A/B 台架"跑不起来，编码参数 A/B 只能走真抓屏（`enc-ab.mjs` + `scene-motion.html`）。 |
 | **安卓坐标与事件顺序**（`E42`/`E43`） | 输入坐标必须用**采集分辨率**（`/h264-quality` 的 `maxCapture`），不是流分辨率（用流尺寸 = 0.75 倍偏移）；事件顺序必须 **`move → down → move → up`**。 |
 | **`pack.ps1` / frame 协议改一处必须双端**（`E52`） | 帧头固定 9 字节：`ts u32BE ‖ flags u8 ‖ len u32BE`。历史上单边改成 13 字节 → 解码崩溃（`received 2671 / decoded 460`），已回退，别重试。 |
+| **手搓 NV_ENC_CONFIG 必须按 codec 写 codec 段**（2026-11-19，第二路 H.264） | H.264 与 HEVC 的 codec union 布局不同：H.264 的 **chromaFormatIDC 在 +192、必须=1**（HEVC 的 chroma 位在 +16），漏写就报 `rc=8 Unsupported color format`。<br>这个错误曾被误判成"本机 API 11 编不了 H.264"，实际是配置漏字段。**改完用独立探针 init 验证**：在 pwsh 里反复试失败会话再 Destroy 会 **AV 崩溃**（0xC0000005），要做成独立 exe。 |
+| **双路 init 的"参数集齐全"不能要求 VPS**（2026-11-19） | H.264 只有 SPS/PPS（无 VPS）。判据必须按 codec 分开：`sps && pps && (codec=="h264" \|\| vps)`。<br>否则合并 init 永远发不出去 → 客户端连 init 都拿不到 → 13 秒后被 `[h264-wdog]` 判定无帧并重启。 |
+| **每路出帧要用累计节拍**（2026-11-19） | 主路 90fps 时采集循环 11ms 一圈，第二路 60fps（16ms）若用 `lastEncodeAt=now` 判断，只能每 2 圈出一次 → 实测 **43.6fps**。<br>改成 `nextDueAt += interval`（落后多了对齐到现在）后 **62.8fps**。 |
 
 ---
 
@@ -207,6 +210,7 @@ cd D:\download\办共\phone-access-product
 
 | 旧规则（曾是对的） | 现状（已验证） | 为什么过时 |
 |---|---|---|
+| "**第二路 H.264 是硬件不支持**（本机 API 11 编不了），只能编 HEVC" | **已推翻并修复**（2026-11-19）：第二路默认编 H.264，实测 init `avc1.640028` 1280×800、**62.8fps**，主路 87fps 不受影响 | 真因是手搓 `NV_ENC_CONFIG` 漏了 H.264 的 `chromaFormatIDC`（+192 必须=1），不是驱动限制；见 §9 |
 | "`hevcOffAt` 存 sessionStorage、强杀清不掉、hw=1 也被禁" | **三处全修**：纯内存 `HEVC_OFF_AT_MEM`（`page.mjs:3267`）；hw=1 最多 30 秒再试；被拦写 `window.__hevcBlocked` | 2026-11-13 黑屏事故后改的 |
 | "`/wc264-diag` body 超 **2048** 字节会被 `req.destroy()`" | 阈值**已改成 8192**（`screen-server.mjs:8939`） | 正常 diag 有 2579B，2048 会把它整条断掉、诊断全丢 |
 | "判断 HEVC 要看侧车 answer SDP / `RTCRtpReceiver.getCapabilities`" | 主路是 **WS+WebCodecs**，依据是页面 `__hevcCap`(wc/hw/main10/rtp)；侧车 SDP 只对 RTC 路径有效 | 架构已从 RTC 侧车迁到 WS |

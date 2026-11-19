@@ -1745,18 +1745,17 @@ function h264NativeDualProfile() {
 //   · 档位真变了才重启编码器（防抖 12 秒，且重启后排 4 秒再动手，避免连接风暴）。
 // ============================================================================
 const DUAL_TIERS = [2560, 1920, 1600, 1280];
-// 2026-11-17（第二路改 H.264）：第二路固定编 H.264 —— H.264 天下所有设备都能解，
+// 2026-11-17（第二路改 H.264）：第二路编 H.264 —— H.264 天下所有设备都能解，
 // 所以第二路既能喂"解不动主路的弱设备"，也能喂"根本不吃 HEVC 的设备"（这类以前只能掉 5fps 兜底）。
 // 想回到老行为（第二路也编 HEVC）把配置 screen.h264.nativeDualS2Codec 设成 "hevc"。
 function h264DualS2Codec() {
-  // 2026-11-17（实测结论）：本机 nvEncodeAPI64.dll 是 **API 11**，老版 nvEncGetEncodePresetConfig
-  // 和新版 Ex 变体**都不认 P1 preset**（rc=15），所以编码器一直走""手搓 NV_ENC_CONFIG""那条路；
-  // 而手搓的布局是按 HEVC 写的，H.264 的 codec 段是另一个 union → InitializeEncoder 报
-  // ""rc=8 Unsupported color format""（实测第二路就死在这）。所以第二路暂**仍编 HEVC**；
-  // 吃不动 HEVC 的设备改走""唯一观众时允许整体切 ffmpeg H.264""那条路（见 h264Ensure）。
-  // 将来要开：先把 P1 preset 这条路打通（换新版 DLL 或用经典 preset GUID），再把默认值改成 h264。
-  try { return String((cfgH264 && cfgH264.nativeDualS2Codec) || '').toLowerCase() === 'h264' ? 'h264' : 'hevc'; }
-  catch { return 'hevc'; }
+  // 2026-11-19 **更正历史结论**：之前记的是"本机 API 11 编不了 H.264"——错的。
+  // 真因是手搓 NV_ENC_CONFIG 时 H.264 的 codec 段按 HEVC 布局写，漏了 chromaFormatIDC（H.264 结构
+  // 偏移 192，必须=1），驱动才报 rc=8 "Unsupported color format"。补上后实测：
+  //   init ok → init avc1.640028 1280x800 → 第二路 62.8fps（主路 87fps 不受影响）。
+  // 现在默认编 H.264（全设备可解）；要省带宽/回到老行为可配成 "hevc"。
+  try { return String((cfgH264 && cfgH264.nativeDualS2Codec) || '').toLowerCase() === 'hevc' ? 'hevc' : 'h264'; }
+  catch { return 'h264'; }
 }
 function dualTierFromCap(cap, curW) {
   const mainW = Number(curW) > 0 ? Number(curW) : (H264_W || 1920);
