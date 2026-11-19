@@ -498,6 +498,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // 2026-11-19（剪贴板）：与网页版同一个服务端接口（GET/POST /clipboard，≤64KB），语义也一致：
         //   ①「粘贴到电脑」= 把本机剪贴板写进电脑剪贴板（然后电脑上 Ctrl+V）
         //   ②「取电脑剪贴板」= 把电脑剪贴板读回本机（然后在本机任意输入框粘贴）
+        // 2026-11-19（移植补齐）：网页端有的「来源选择」「键盘快捷键」原生也要有
+        g.addView(makeSheetBtn("来源", new Runnable() { public void run() { showSourcesDialog(); } }));
+        g.addView(makeSheetBtn("快捷键", new Runnable() { public void run() { showKeysDialog(); } }));
         g.addView(makeSheetBtn("粘贴到电脑", new Runnable() { public void run() { pushClipboardToPc(); } }));
         g.addView(makeSheetBtn("取电脑剪贴板", new Runnable() { public void run() { pullClipboardFromPc(); } }));
         // 第四行
@@ -971,6 +974,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "quality-crisp": setQualityTier(true); break;
                 case "quality-smooth": setQualityTier(false); break;
                 case "quality-auto": onSettingsPick(2); break;
+                case "sources": showSourcesDialog(); break;
+                case "keys": showKeysDialog(); break;
                 case "clip-push": pushClipboardToPc(); break;
                 case "clip-pull": pullClipboardFromPc(); break;
                 case "reconnect": reconnectNow(); break;
@@ -1093,6 +1098,134 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             setHud("原生播放器 · 已在浏览器打开网页设置");
         } catch (Throwable e) {
             setHud("原生播放器 · 打不开浏览器：" + e);
+        }
+    }
+
+    // ---------------- 来源选择（显示器 / 窗口）· 2026-11-19 补齐网页端已有能力 ----------------
+
+    private void showSourcesDialog() {
+        closeSheet();
+        setHud("原生播放器 · 正在读取来源列表…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String r = null;
+                try {
+                    String url = joinHttp(base, "/sources") + "?k=" + enc(key);
+                    try { r = httpGet(url, false); }
+                    catch (Throwable e1) {
+                        if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) r = httpGet(url, true);
+                        else throw e1;
+                    }
+                } catch (Throwable e) {
+                    setHud("原生播放器 · 读取来源失败：" + e.getMessage());
+                    return;
+                }
+                final java.util.List<String> labels = new java.util.ArrayList<>();
+                final java.util.List<String> bodies = new java.util.ArrayList<>();
+                labels.add("全部屏幕（整个桌面）");
+                bodies.add("{\"window\":0}");
+                int mon = 0, win = 0;
+                try {
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("\"i\"\\s*:\\s*(\\d+)\\s*,\\s*\"x\"\\s*:\\s*-?\\d+\\s*,\\s*\"y\"\\s*:\\s*-?\\d+\\s*,\\s*\"w\"\\s*:\\s*(\\d+)\\s*,\\s*\"h\"\\s*:\\s*(\\d+)")
+                            .matcher(r == null ? "" : r);
+                    while (m.find() && mon < 8) {
+                        mon++;
+                        labels.add("显示器 " + m.group(1) + "（" + m.group(2) + "×" + m.group(3) + "）");
+                        bodies.add("{\"monitor\":" + m.group(1) + "}");
+                    }
+                } catch (Throwable ignored) { }
+                try {
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("\"id\"\\s*:\\s*(\\d+)\\s*,\\s*\"title\"\\s*:\\s*\"([^\"]{0,60})\"")
+                            .matcher(r == null ? "" : r);
+                    while (m.find() && win < 20) {
+                        win++;
+                        labels.add(m.group(2));
+                        bodies.add("{\"window\":" + m.group(1) + "}");
+                    }
+                } catch (Throwable ignored) { }
+                final int nMon = mon, nWin = win;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        final String[] arr = labels.toArray(new String[0]);
+                        new android.app.AlertDialog.Builder(NativePlayerActivity.this)
+                                .setTitle("选择显示来源（显示器 " + nMon + " · 窗口 " + nWin + "）")
+                                .setItems(arr, new android.content.DialogInterface.OnClickListener() {
+                                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                                        callApiPost("/mode", bodies.get(which));
+                                        setHud("原生播放器 · 已切换来源：" + arr[which]);
+                                    }
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                });
+            }
+        }, "sources").start();
+    }
+
+    // ---------------- 键盘虚拟键（退格 / 回车 / Esc / Tab / 方向键 / Ctrl+Z）· 2026-11-19 补齐 ----------------
+
+    /** 与网页端同一个协议：{t:'key', vk, down}（网页端 keyBtnDown → queueKey）。 */
+    private void sendVk(int vk, int down) {
+        sendEvJson("{\"t\":\"key\",\"vk\":" + vk + ",\"down\":" + down + "}");
+    }
+
+    private void sendVkTap(int vk) {
+        sendVk(vk, 1);
+        sendVk(vk, 0);
+        setHud("原生播放器 · 已发送按键 " + vk);
+    }
+
+    private void showKeysDialog() {
+        closeSheet();
+        try {
+            final int[] vks = {8, 46, 13, 27, 9, 37, 38, 40, 39};
+            final String[] names = {"退格", "删除", "回车", "Esc", "Tab", "←", "↑", "↓", "→"};
+            android.widget.GridLayout g = new android.widget.GridLayout(this);
+            g.setColumnCount(3);
+            g.setPadding(dp(10), dp(6), dp(10), dp(2));
+            for (int i = 0; i < vks.length; i++) {
+                final int vk = vks[i];
+                android.widget.Button b = new android.widget.Button(this);
+                b.setText(names[i]);
+                b.setAllCaps(false);
+                b.setTextSize(14f);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { sendVkTap(vk); }
+                });
+                android.widget.GridLayout.LayoutParams lp = new android.widget.GridLayout.LayoutParams();
+                lp.width = 0;
+                lp.columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f);
+                lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+                g.addView(b, lp);
+            }
+            android.widget.Button undo = new android.widget.Button(this);
+            undo.setText("撤销（Ctrl+Z）");
+            undo.setAllCaps(false);
+            undo.setTextSize(14f);
+            undo.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    // 组合键必须按顺序发：Ctrl 下 → Z 下/上 → Ctrl 上
+                    sendVk(17, 1); sendVk(90, 1); sendVk(90, 0); sendVk(17, 0);
+                    setHud("原生播放器 · 已发送 Ctrl+Z");
+                }
+            });
+            android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            box.addView(g);
+            android.widget.LinearLayout.LayoutParams ulp = new android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+            ulp.setMargins(dp(13), dp(0), dp(13), dp(8));
+            box.addView(undo, ulp);
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("键盘快捷键")
+                    .setView(box)
+                    .setNegativeButton("关闭", null)
+                    .show();
+        } catch (Throwable e) {
+            setHud("原生播放器 · 快捷键面板失败：" + e);
         }
     }
 

@@ -6905,8 +6905,13 @@ function releaseZoomCtrl() {
 }
 
 overlay.addEventListener('touchstart', (e) => {
-  if (!state.control) return;
-  if (e.touches.length >= 2) multiGesture = true;   // 双指/三指手势：抬手后不能算单点
+  // 2026-11-19（"有时生效有时不生效"的真凶之一）：画面缩放是**本机**操作，不该受「控制」开关限制。
+  // 原来这里无条件 return，用户只要点过「控制」把遥控关掉，三指就完全没反应。
+  if (!state.control && !(zoomMode === 'view' && e.touches.length >= 3)) return;
+  if (e.touches.length >= 2) multiGesture = true;
+  // 2026-11-19：手势进行中又有手指落下/抬起时，浏览器会再发一次 touchstart。
+  // 这里必须**保留当前会话**，否则起始锚点被重置（画面跳一下）或掉进 pinch 分支（缩放中断）。
+  if (viewG && e.touches.length >= 2) return;
   if (e.touches.length === 2) {
     const pts = touchPoints(e);
     const c = pointsCenter(pts);
@@ -6958,10 +6963,11 @@ overlay.addEventListener('touchstart', (e) => {
 }, { passive: true });
 
 overlay.addEventListener('touchmove', (e) => {
-  if (!state.control) return;
+  // 2026-11-19：画面缩放是本机操作 —— 已在进行中的缩放（viewG）不受「控制」开关限制。
+  if (!state.control && !viewG) return;
 
   // 画面缩放（默认）：以手心为锚点缩放，并跟随手心平移；光标也钉在手心（点哪指哪）
-  if (viewG && e.touches.length >= 3) {
+  if (viewG && e.touches.length >= 2) {
     const pts = touchPoints(e);
     const c = pointsCenter(pts);
     const d = pointsSpread(pts, c);
@@ -7018,7 +7024,8 @@ overlay.addEventListener('touchmove', (e) => {
 }, { passive: true });
 
 overlay.addEventListener('touchend', (e) => {
-  if (e.touches.length < 3 && viewG) viewG = null;
+  // 2026-11-19：**剩 2 根仍继续**（真实手指会短暂抬起一根改姿势）；少于 2 根才算结束。
+  if (e.touches.length < 2 && viewG) viewG = null;
   if (e.touches.length < 3 && zoomG) {
     zoomG = null;
     releaseZoomCtrl();
@@ -12335,7 +12342,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-19.4';
+export const PAGE_VER = '2026-11-19.6';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
