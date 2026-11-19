@@ -98,6 +98,18 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile long lastArriveNs = 0;
     private volatile long arrGapMaxNs = 0;
     private volatile int arrJank = 0;
+    // 2026-11-19：给服务端 ABR 的"到达空档"上报，5 秒一个窗口（与 ABR tick 对齐）。
+    // 必须**抗噪**：实测 2368×1480@90 即使在 22M 也会有偶发 90~104ms 的单次空档（链路抖动/服务端丢帧等），
+    // 只看"5 秒内最大值"会把码率一路扣到 16M（真跑过，画质白降）。
+    // 所以上报两个数：最近 5 秒的**最大**空档 + 其中 **≥120ms 的秒数**，由服务端判"是不是持续卡"。
+    private volatile long hGapMaxNs = 0;
+    private volatile int hJank = 0;
+    private final int[] hSecGapMs = new int[5];   // 最近 5 个 1 秒窗口各自的最大到达空档
+    private int hSecIdx = 0;
+    // 2026-11-19：本路从"开始拉流"到现在的秒数，跟着上报走。
+    // 必须报：编码器重启/等关键帧会造出 1 秒以上的空档（实测 1286ms），服务端如果当真，
+    // 会把它当成"持续卡"把码率砸到 8M 并锁 3 分钟 —— 用户看到的就是"一进就糊"。
+    private volatile long streamStartNs = 0;
     private volatile boolean swallowGesture = false;   // 本次手势只用来"叫出操作条"，不下发
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -704,6 +716,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private synchronized void startStream(Surface surface) {
         stopStream();
+        streamStartNs = System.nanoTime();
         decoder = new Decoder(surface);
         String url = joinWs(base, "/ws-h264")
                 + "?k=" + enc(key) + "&client=" + enc(client)
@@ -739,6 +752,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // 现在：输入/音频在 onCreate 建一次，视频重连只碰视频。
         ui.removeCallbacks(statsTick);
         ui.postDelayed(statsTick, 1000);
+        ui.removeCallbacks(healthTick);
+        ui.postDelayed(healthTick, 5000);
     }
 
     private synchronized void stopStream() {
@@ -750,6 +765,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try { if (decoder != null) decoder.release(); } catch (Throwable ignored) { }
         decoder = null;
         try { ui.removeCallbacks(statsTick); } catch (Throwable ignored) { }
+        try { ui.removeCallbacks(healthTick); } catch (Throwable ignored) { }
+        hGapMaxNs = 0;
+        hJank = 0;
     }
 
     @Override protected void onDestroy() {
@@ -844,6 +862,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 long g = now - prev;
                 if (g > arrGapMaxNs) arrGapMaxNs = g;
                 if (g > 33000000L) arrJank++;
+                if (g > hGapMaxNs) hGapMaxNs = g;
+                if (g > 33000000L) hJank++;
             }
         } catch (Throwable ignored) { }
         try {
@@ -938,10 +958,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     // 机器可读的一行（纯 ASCII，方便脚本/CI 断言"帧率够不够、有没有卡"）。
                     // arrgap/arrjank = 帧**到达**的缺口（网络+服务端），gapmax/jank = 帧**呈现**的缺口（客户端）。
                     // 两者差不多 → 锅在上游；只有呈现有缺口 → 锅在解码/上屏。
+                    long thisSecGap = arrGapMaxNs;
                     Log.i(TAG, String.format(java.util.Locale.US,
                             "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d rebuild=%d sz=%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
-                            arrGapMaxNs / 1000000L, arrJank, d.rebuilds, d.width, d.height));
+                            thisSecGap / 1000000L, arrJank, d.rebuilds, d.width, d.height));
+                    // 记进"最近 5 秒"环形表（给 ABR 上报用）
+                    hSecGapMs[hSecIdx] = (int) (thisSecGap / 1000000L);
+                    hSecIdx = (hSecIdx + 1) % hSecGapMs.length;
                     arrGapMaxNs = 0;
                     arrJank = 0;
                 } catch (Throwable ignored) { }
@@ -949,6 +973,88 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             ui.postDelayed(this, 1000);
         }
     };
+
+    /**
+     * 2026-11-19（"让自动档自己收敛到不卡的码率"）：每 5 秒把**帧到达空档**报给服务端。
+     *
+     * 为什么只能由客户端报：服务端唯一的弱网信号是"发送队列满"，那是迟到信号；等它出现，
+     * 帧已经堆在 socket 里了，而且 5 秒窗口里常常是 0 → ABR 以为链路很好，一直往码率上限爬。
+     * 平板实测：2368×1480@90 下，45M/40M/30M 的码率上限会让客户端出现 p50 106~139ms 的到达空档，
+     * 25M 时只有 55~66ms。ABR 拿到这个数才能停在"不卡的那一档"。
+     */
+    private final Runnable healthTick = new Runnable() {
+        @Override public void run() {
+            if (decoder != null) postClientHealth();
+            ui.postDelayed(this, 5000);
+        }
+    };
+
+    private void postClientHealth() {
+        // 最近 5 个 1 秒窗口的最大到达空档 + 其中 ≥120ms 的秒数（抗噪口径，见字段注释）
+        int maxMs = 0;
+        int badSec = 0;
+        for (int i = 0; i < hSecGapMs.length; i++) {
+            int v = hSecGapMs[i];
+            if (v > maxMs) maxMs = v;
+            if (v >= 120) badSec++;
+            hSecGapMs[i] = 0;
+        }
+        hSecIdx = 0;
+        final int jankAll = hJank;
+        hGapMaxNs = 0;
+        hJank = 0;
+        final Decoder d = decoder;
+        if (d == null) return;
+        final int upSec = streamStartNs > 0 ? (int) ((System.nanoTime() - streamStartNs) / 1000000000L) : 0;
+        final String body = "{\"client\":\"" + client + "\",\"arrGapMs\":" + maxMs
+                + ",\"badSec\":" + badSec
+                + ",\"upSec\":" + upSec
+                + ",\"arrJank\":" + jankAll
+                + ",\"presentFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastPresentFps)
+                + ",\"dropFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastDropFps) + "}";
+        final String url = joinHttp(base, "/h264-client-health") + "?k=" + enc(key) + "&client=" + enc(client);
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (!httpPost(url, body, false)) {
+                        // 局域网自签证书：与 fetchCaptureSpace 同一套"只对私有地址放宽一次"的规则
+                        if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) {
+                            httpPost(url, body, true);
+                        }
+                    }
+                } catch (Throwable ignored) { }
+            }
+        }, "health-post");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean httpPost(String url, String body, boolean insecureTls) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(4000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("content-type", "application/json");
+        if (insecureTls && c instanceof javax.net.ssl.HttpsURLConnection) {
+            javax.net.ssl.HttpsURLConnection h = (javax.net.ssl.HttpsURLConnection) c;
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[] { new AllowAllTrust() }, new SecureRandom());
+            h.setSSLSocketFactory(ctx.getSocketFactory());
+            h.setHostnameVerifier(new AllowAllHost());
+        }
+        byte[] b = body.getBytes("UTF-8");
+        c.setFixedLengthStreamingMode(b.length);
+        try {
+            java.io.OutputStream o = c.getOutputStream();
+            o.write(b);
+            o.flush();
+            o.close();
+        } catch (Throwable ignored) { }
+        int code = c.getResponseCode();
+        try { c.disconnect(); } catch (Throwable ignored) { }
+        return code == 200;
+    }
 
     private void setHud(final String s) {
         ui.post(new Runnable() {

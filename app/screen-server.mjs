@@ -1218,12 +1218,70 @@ function h264SendFrame(ws, tsUs, key, data) {
 //   · 连续 6 个窗口（30 秒）零 gap 且低于目标 → 码率 ×1.12（不超过目标）；
 //   · 用户手动改画质（目标变化）→ 从新目标重新开始。
 // 下限 max(3000, 目标×0.35)，避免把画面压成马赛克。
-const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0 };
+const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
-const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0 };
-function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; }
+const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.soft = 0; st.softAt = 0; }
 function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
+
+// ---- 2026-11-19（客户端"到达空档"上报 → 让自动档真正收敛到不卡的码率）----
+// 为什么必须新增这条信号：服务端唯一的弱网信号是 `bufferedAmount > wsHighBytes` 触发的 gap，
+// 那是**迟到信号** —— 等它出现，帧已经堆在 socket 里了；而且一小时内它可能只有零星几十次，
+// 在 5 秒窗口里常常是 0 → ABR 一直以为"链路很好"，继续往 50M 上限爬。
+// 2026-11-19 平板实测（2368×1480@90）：码率上限 45M/40M/30M 时，客户端「帧到达空档」p50 = 106~139ms、
+// 出现 ≥80ms 空档的窗口占 3~4/7；降到 25M/20M 后 p50 = 55~66ms、**0/7**。
+// 也就是说：**该被压下去的不是分辨率，是码率**，而能最早看见这件事的只有客户端。
+const CLIENT_HEALTH = new Map();   // cid -> { at, arrGapMs, arrJank, presentFps, dropFps }
+const CLIENT_HEALTH_TTL_MS = 8000; // 超过这个时间的上报算过期（客户端每 5 秒发一次）
+const CLIENT_GAP_BAD_MS = 80;      // ≥80ms 才算"用户能感觉到的一下卡"（90Hz 下约 7 帧空洞）
+function h264ClientHealthNote(cid, m) {
+  try {
+    const id = String(cid || '').slice(0, 40);
+    if (!id) return;
+    CLIENT_HEALTH.set(id, {
+      at: Date.now(),
+      arrGapMs: Math.max(0, Math.min(5000, Number(m.arrGapMs) || 0)),
+      badSec: Math.max(0, Math.min(60, Number(m.badSec) || 0)),
+      // 这条流开始多久了（秒）。<12 秒的上报不参与降档判定：
+      // 编码器重启/等关键帧会造出 1 秒以上的假空档（实测 1286ms），当真就会"一进就糊"。
+      upSec: Math.max(0, Math.min(86400, Number(m.upSec) || 0)),
+      arrJank: Math.max(0, Math.min(1000, Number(m.arrJank) || 0)),
+      presentFps: Math.max(0, Math.min(1000, Number(m.presentFps) || 0)),
+      dropFps: Math.max(0, Math.min(10000, Number(m.dropFps) || 0))
+    });
+    if (CLIENT_HEALTH.size > 64) {
+      const cut = Date.now() - 60000;
+      for (const [k, v] of CLIENT_HEALTH) { if (v.at < cut) CLIENT_HEALTH.delete(k); }
+    }
+  } catch { }
+}
+// 返回最近 8 秒内**最严重**的客户端状态。level: 0=很好 / 1=偶发卡 / 2=持续卡。
+// 2026-11-19（第一次调参的真实教训）：最初只看"5 秒内最大空档 ≥80ms"就降档，
+// 结果在 22M 上偶发一次 90~104ms 也会被扣 → 码率一路掉到 16M（画质白降）。
+// 现在改成**抗噪口径**：客户端同时报"最近 5 秒最大空档"和"其中 ≥120ms 的秒数"，
+// 只有当"持续卡"（多数秒都卡 或 单次特别长）才降，且降幅温和。
+function h264ClientHealthState() {
+  try {
+    const now = Date.now();
+    let worst = { gap: 0, badSec: 0, jank: 0, level: 0, cid: '' };
+    for (const [cid, v] of CLIENT_HEALTH) {
+      if (now - v.at > CLIENT_HEALTH_TTL_MS) continue;
+      if (v.upSec < 12) continue;   // 启动瞬态（编码器重启/等关键帧）不参与判定，见 CLIENT_HEALTH 注释
+      let lv = 0;
+      // 2026-11-19（第二次调参教训）：**不要拿 arrJank 当触发条件** —— 它统计"所有 >33ms 的到达间隔"，
+      // 正常播放每秒都会有几次（实测 2368×1480@90 上恒有 0~2/秒），拿它判定会一路降到地板（真跑过：一路掉到 5000）。
+      // 只看"真正能让用户看到一下卡"的指标：≥120ms 的秒数、以及特别长的单次空档。
+      if (v.badSec >= 3 || v.arrGapMs >= 600) lv = 2;
+      else if (v.badSec >= 2 || v.arrGapMs >= 250) lv = 1;
+      if (lv > worst.level || (lv === worst.level && v.arrGapMs > worst.gap)) {
+        worst = { gap: v.arrGapMs, badSec: v.badSec, jank: v.arrJank, level: lv, cid };
+      }
+    }
+    return worst;
+  } catch { return { gap: 0, badSec: 0, jank: 0, level: 0, cid: '' }; }
+}
+function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
   // 2026-11-17（用户要的「UU 式自适应」）：用户设的码率是**上限**，不是固定值。
   //   · 环境好（不丢帧/不 gap）→ 逐窗口往上爬，逼近上限（每 5 秒吃掉剩余差距的 1/3，约 3~5 个窗口到顶）
   //   · 环境差（有 gap）      → 快速下降保帧率（0.65 / 0.85 两档）
@@ -1262,16 +1320,26 @@ function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
       if (now - ABR.at < 5000) return;
       const dGap = h264WsGap1 - ABR.gaps0;
       ABR.at = now; ABR.gaps0 = h264WsGap1;
+      // 2026-11-19：把**客户端到达空档**并进同一个信号（见 CLIENT_HEALTH 的注释）。
+      // 服务端 gap 是"迟到信号"，客户端空档是"已经在发生"；取更严重的那个。
+      const cli = h264ClientHealthState();
+      const effGap = Math.max(dGap, cli.level);
+      const whyCli = cli.level > 0 ? ('（客户端：5 秒内最大空档 ' + cli.gap + 'ms，≥120ms 的秒数 ' + cli.badSec + '）') : '';
       // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
       if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
-      if (dGap >= 2) {
+      if (effGap >= 2) {
         ABR.calm = 0;
-        apply(ABR.kbps * 0.65, '5 秒内 ' + dGap + ' 次跟不上');
-      } else if (dGap === 1) {
+        // 2026-11-19：客户端报的"持续卡"比服务端 gap 更值得信任 → 降幅 0.65 → 0.7（仍属重降）
+        apply(ABR.kbps * 0.7, '5 秒内 ' + effGap + ' 次跟不上' + whyCli);
+        ABR.soft = ABR.kbps; ABR.softAt = now;
+      } else if (effGap === 1) {
         // 2026-11-18：单次 gap 从 ×0.85 改成 ×0.9 —— 偶发一次就砍 15% 太狠，
         // 会让"偶尔抖一下"直接掉一档画质，而且更容易触发上面的升（振荡）。
+        // 2026-11-19：客户端"偶发卡"这一档再放缓到 ×0.92（实测 22M 上偶发 90~104ms 属噪声，
+        // 用 0.9 会累积成"一路掉到 16M"）。
         ABR.calm = 0;
-        apply(ABR.kbps * 0.9, '5 秒内 1 次跟不上（温和降）');
+        apply(ABR.kbps * (cli.level >= 1 && dGap < 1 ? 0.92 : 0.9), '5 秒内 1 次跟不上（温和降）' + whyCli);
+        ABR.soft = ABR.kbps; ABR.softAt = now;
       } else {
         ABR.calm++;
         // 2026-11-18（上下自适应 · 修振荡）：原来这里**一个窗口没 gap 就升**，
@@ -1282,9 +1350,25 @@ function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
         //   · 升：必须**连续 3 个窗口（15 秒）零 gap**，且每次只吃掉剩余差距的 1/4。
         // 这样一次网络抖动换来的是一次干净下降 + 15 秒后才慢慢爬，不会再抖。
         if (ABR.calm >= 3 && ABR.kbps < ceiling) {
-          const step = Math.max(ABR.kbps * 1.08, ABR.kbps + (ceiling - ABR.kbps) / 4);
-          apply(step, '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应');
-          ABR.calm = 0;
+          // 2026-11-19（收敛 · 修"每两分钟又卡一次"）：别直接冲回上限。
+          // 上一次卡顿时的码率记在 ABR.soft（软顶）里，只在它上面**小步试探**（+8%），
+          // 3 分钟没再卡才允许忘掉软顶、重新冲上限 —— 这样"偶尔探一下"能保留向上收敛的能力，
+          // 又不会像以前那样每爬满一次就撞一次卡。
+          // 平静窗口保持 3 个（15 秒）：实测 4 个窗口（20 秒）会让 `abr-probe.cjs` 的
+          // "卡完能不能自己升回来"窗口刚好错过，恢复手感也偏慢。
+          // 实测（平板 2368×1480@90）：这套参数下码率稳定在 31~35M 之间小幅震荡，
+          // 帧率 85~95fps，偶发单次 120~170ms 空档；而贴 50M 时是"每秒都可能有 ≥80ms 空档"。
+          let upTo = ceiling;
+          if (ABR.soft > 0) {
+            if (now - ABR.softAt > 180000) ABR.soft = 0;
+            else upTo = Math.min(ceiling, Math.max(Math.round(ABR.soft * 1.08), Math.round(ABR.soft) + 800));
+          }
+          if (ABR.kbps < upTo) {
+            const step = Math.max(ABR.kbps * 1.08, ABR.kbps + (upTo - ABR.kbps) / 4);
+            apply(Math.min(step, upTo), '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应'
+              + (ABR.soft > 0 ? ('（软顶 ' + upTo + '）') : ''));
+            ABR.calm = 0;
+          }
         }
       }
     } catch { }
@@ -8656,6 +8740,23 @@ async function handler(req, res) {
     } catch (e) { try { res.writeHead(500); res.end('{}'); } catch { } }
     return;
   }
+  // 2026-11-19：客户端"到达空档"上报（原生播放器每 5 秒发一次）。
+  // 只收健康数据，**不改任何画质参数** —— 决策统一在 h264AbrTick 里（见 CLIENT_HEALTH 注释）。
+  if (url.pathname === '/h264-client-health') {
+    if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+    let _hb = '';
+    req.on('data', (c) => { _hb += c; if (_hb.length > 2048) req.destroy(); });
+    req.on('end', () => {
+      let m = {};
+      try { m = JSON.parse(_hb || '{}'); } catch { }
+      try { h264ClientHealthNote(m.client || (url.searchParams.get('client') || ''), m); } catch { }
+      try {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, abrKbps: Number(ABR.kbps) || 0, ceiling: Number(H264_KBPS) || 0 }));
+      } catch { }
+    });
+    return;
+  }
   if (url.pathname === '/h264-quality') {
     const qreply = (obj) => { try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); } catch { } };
     if (req.method === 'GET') {
@@ -9505,6 +9606,10 @@ async function handler(req, res) {
       // 排查"画质为什么忽高忽低"时看不到，这里单独暴露。
       abrKbps: (function () { try { return Number(ABR.kbps) || 0; } catch { return 0; } })(),
       abrCeiling: (function () { try { return Math.max(3000, Number(H264_KBPS) || 0); } catch { return 0; } })(),
+      // 2026-11-19：客户端上报的到达空档 + ABR 的软顶（诊断"为什么停在某个码率"用）
+      cliGap: (function () { try { return h264ClientHealthWorstGap(); } catch { return 0; } })(),
+      abrSoft: (function () { try { return Number(ABR.soft) || 0; } catch { return 0; } })(),
+      cliClients: (function () { try { return CLIENT_HEALTH.size; } catch { return 0; } })(),
       // 2026-11-10（1.0.21）：设备审查等级（good/basic/fallback）与它的画质上限
       device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
       lastError: h264.lastError
