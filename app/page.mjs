@@ -3074,8 +3074,17 @@ function __devCapStepHz(hz) {
 // 而上面注释早就实测过这块 SoC 的真实上限是 2368，阶梯却只有 1920/1600/1280 —— 2368 从来没加进去。
 // 注意：上限取 **2368** 而不是 2560 —— 上面注释已实测"2560/2432 会持续 Decoding error"，
 // 2560 是已知的解码陷阱。等有设备真的验证过 2560 再改这一行（改一处即可）。
-var PA_MAX_W = 2368;                                                   // 硬上限（实测安全值，不在这里收紧设备能力）
-var PA_WS_WIDTHS = [2560, 2368, 2304, 2048, 1920, 1600, 1440, 1280];   // 从高到低的降档阶梯
+// 2026-11-19（产品口径修正，用户明确）：**2560 是我们的产品上限，不是这台平板的上限**。
+// 原来这里写死 2368，理由见下（那是**这块 SoC** 的实测上限）。但产品要面对很多种设备：
+// 只在"本机验证过"的能力上加全局顶，等于把所有更强的设备也一起锁死。
+// 现在的分工：
+//   · 全局顶 = 产品能力 = 2560 / 240fps / 100Mbps（服务端 caps 也是这三个数）；
+//   · 每台设备的上限 = 它自己的证据（解码失败记忆 paWsCapW + 服务端 provenW/device-profiles）；
+//   · 解不动就按阶梯降一档并记住（paWsCapSet，8 次解码错误触发），下次不再撞。
+// 历史：这块平板（TB335FC）实测 2368x1480 ✔ 解 88fps、2432x1520 ✘、2560x1600 ✘，
+// 所以它自己的记忆会把上限压到 2368 —— 这是**设备记忆该干的事**，不该由全局常量代劳。
+var PA_MAX_W = 2560;                                                   // 全局顶 = 产品上限（设备证据在下面逐台收紧）
+var PA_WS_WIDTHS = [2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280];   // 从高到低的降档阶梯
 // 2026-11-17：记忆键加版本号。老的 paWsCapW=1920 是当年"2560 解码失败"留下的，
 // 那个结论现在已被推翻（真失败的是 2560；2368 是好的），旧值必须作废一次，否则永远上不去。
 var PA_WS_CAP_KEY = 'paWsCapW2';
@@ -3203,7 +3212,9 @@ function __devCapPick(capF, capK, capW) {
     if (w >= 2300) f = Math.min(f, Math.max(30, Number(mx.f) || 90));
     f = Math.max(30, Math.round(f));
     var k = Math.round(w * f * 0.12 / 1000) * 1000;      // 经验：0.12 bit/像素/帧（1920x1200@60 ≈ 14M）
-    k = Math.max(8000, Math.min(20000, k));
+    // 2026-11-19（产品口径修正）：上限不再写死 20000 —— 那等于把 2560@240 这种设备永远压在 20M，
+    // 而我们的产品上限是 100Mbps（服务端 caps.maxKbps）。起步仍用经验值，跑不动由 ABR 双向自适应降。
+    k = Math.max(8000, Math.min(Number(capK) > 0 ? Number(capK) : 100000, k));
     if (Number(capK) > 0) k = Math.min(k, Number(capK));
     return { w: w, fps: f, kbps: k, hz: d.hz | 0, max: mx };
   } catch (e) { return null; }
@@ -4855,7 +4866,18 @@ async function startH264() {
       if (wNow > 1920) {
         setNote('这台设备解不动 ' + wNow + ' 宽，已自动降到 1920');
         try { h264.decoder.close(); } catch (e2) { }
-        fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ width: 1920, fps: 60 }) })
+        // 2026-11-19（真事故 · 必须这样改）：这里原来是**硬编码** {width:1920, fps:60}，
+        // 不带 client、不带 auto、不带 persist:false —— 服务端把它当成"用户手动改档"，
+        // 于是**直接写进 product.config.json**。后果：任何一台设备解不动当前宽度，
+        // 都会把整个产品（所有设备、包括能跑 2560 的）永久降到 1920x1200@60。
+        // 当天就复现了：平板遇到 2560 解码失败 → 生产配置变成 1920/60。
+        // 正确做法：①带自己的 client（只影响这台设备的记忆）②auto=true（服务端按设备上限夹、且不落盘）
+        //          ③persist:false（双保险，绝不写配置）④本机记忆也降到下一档，下次不再撞。
+        try { paWsCapSet(wNow); } catch (e3) { }
+        fetch('/h264-quality', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(_qBody({ width: 1920, fps: 60, auto: true, persist: false }))
+        })
           .catch(function () { })
           .then(function () { setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 300); });
         return;
@@ -12291,7 +12313,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-18.95';
+export const PAGE_VER = '2026-11-19.2';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
