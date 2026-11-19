@@ -1503,10 +1503,15 @@ function hqApply(j) {
   // 2026-11-18：服务端可能把编码格式从 HEVC 切成 H.264（单设备回落），
   // 而 HUD 的模式徽标只在连接时写一次 —— 这里跟着状态刷新，别再显示错的格式。
   try {
-    var __c = (j && j.codec) ? String(j.codec).toLowerCase() : '';
-    if (__c && __c !== String(h264.codec || '').toLowerCase()) {
-      h264.codec = __c;
-      try { setStat('高清 · ' + (__c === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket·页面解码）'); } catch (e1) { }
+    // 2026-11-19：**第二路不看这个字段**。j.codec 是服务端「主路」的编码，而第二路可能是另一种
+    // （主 HEVC + 第二路 H.264）。照它同步会把第二路的徽标改回 HEVC（真机实测踩到）。
+    // 第二路的真实编码以 WS 的 h264-init 为准（见 init 处理里按 codec 更新徽标）。
+    if (Number(h264.stream) !== 2) {
+      var __c = (j && j.codec) ? String(j.codec).toLowerCase() : '';
+      if (__c && __c !== String(h264.codec || '').toLowerCase()) {
+        h264.codec = __c;
+        try { setStat('高清 · ' + (__c === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket·页面解码）'); } catch (e1) { }
+      }
     }
   } catch (e) { }
   if (!j || !j.ok) return;
@@ -4909,6 +4914,11 @@ async function startH264() {
           // 2026-11-17（第二路改 H.264）：按服务端实际下发的编码更新本地 codec ——
           // 走到第二路（avc1）时 HUD/诊断必须显示 H.264，否则排障会被误导。
           try { if (m.codec) h264.codec = /^avc1/i.test(String(m.codec)) ? 'h264' : 'hevc'; } catch (e0) { }
+          // 2026-11-19（第二路 HUD）：WS 初始化到了就按**实际编码**刷新模式徽标。
+          // 只动 WS 这条路径（state.mode 必须是 h264），WebRTC / RTC264 / 低频画面各自有标签，不碰。
+          try {
+            if (state.mode === 'h264') setStat('高清 · ' + (h264.codec === 'h264' ? 'H.264' : 'HEVC') + '（WebSocket·页面解码）');
+          } catch (e1) { }
           // 2026-11-17（平板实测踩到的真 bug）：VideoDecoder 在 configure()/flush() 之后**必须先喂关键帧**，
           // 否则抛 "A key frame is required after configure() or flush()"，一连串错误又被判成"解不了"。
           // 我们接的是**运行中的实时流**，连上的瞬间多半是 delta 帧 —— 所以这里标记"等关键帧"，
