@@ -284,6 +284,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         hud.setVisibility(View.GONE);
 
         setContentView(root);
+        // 2026-11-19：每次窗口尺寸变化都重算（PiP/小窗/分屏/旋转都走这里）
+        try {
+            root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v, int l2, int t2, int r2, int b2, int ol, int ot, int or, int ob) {
+                    updateUiScale();
+                }
+            });
+        } catch (Throwable ignored) { }
         buildSheet(root);   // 2026-11-18：更多抽屉（网页版 #paSheet 的移植）
         applyImmersive();
         startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
@@ -327,6 +335,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private LinearLayout buildBar() {
         LinearLayout l = new LinearLayout(this);
+        barRef = l;   // 缩放时统一调整
         l.setOrientation(LinearLayout.HORIZONTAL);
         l.setGravity(Gravity.CENTER);
         l.setBackgroundColor(0x99000000);
@@ -446,6 +455,72 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile boolean zoomViewMode = false;
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    // ---- 2026-11-19（用户：按画面自行调整按钮比例，特别是小窗模式）----
+    // 参考 800dp（平板横屏最短边≈800dp → 1.0，保持"看着正好"的比例）；
+    // 小窗/PiP/分屏时最短边变小 → 系数变小，按钮跟着缩，不会在小窗里挤成一坨。
+    private float uiScale = 1f;
+    private LinearLayout barRef = null;
+    private final java.util.List<Button> sheetBtnList = new java.util.ArrayList<>();
+    private int lastUiW = 0, lastUiH = 0;
+
+    private int dpu(int v) { return Math.round(v * getResources().getDisplayMetrics().density * uiScale); }
+
+    private void updateUiScale() {
+        try {
+            View root = findViewById(android.R.id.content);
+            if (root == null) return;
+            int w = root.getWidth(), h = root.getHeight();
+            if (w < 2 || h < 2) return;
+            if (w == lastUiW && h == lastUiH) return;
+            lastUiW = w; lastUiH = h;
+            float d = getResources().getDisplayMetrics().density;
+            float s = Math.min(w / d, h / d) / 800f;
+            if (s < 0.6f) s = 0.6f;
+            if (s > 1.15f) s = 1.15f;
+            if (Math.abs(s - uiScale) < 0.02f) return;
+            uiScale = s;
+            applyUiScale();
+        } catch (Throwable ignored) { }
+    }
+
+    private void applyUiScale() {
+        try {
+            if (hud != null) hud.setTextSize(11f * uiScale);
+            if (barRef != null) {
+                barRef.setPadding(dpu(8), dpu(5), dpu(8), dpu(5));
+                for (int i = 0; i < barRef.getChildCount(); i++) {
+                    View c = barRef.getChildAt(i);
+                    if (!(c instanceof Button)) continue;
+                    Button b = (Button) c;
+                    b.setTextSize(15f * uiScale);
+                    b.setPadding(dpu(22), dpu(8), dpu(22), dpu(8));
+                }
+            }
+            if (handle != null) {
+                handle.setTextSize(16f * uiScale);
+                handle.setPadding(0, dpu(26), 0, dpu(26));
+                android.view.ViewGroup.LayoutParams hl = handle.getLayoutParams();
+                if (hl != null) { hl.width = dpu(24); handle.setLayoutParams(hl); }
+            }
+            for (Button b : sheetBtnList) {
+                b.setTextSize(14f * uiScale);
+                b.setPadding(dpu(6), dpu(10), dpu(6), dpu(10));
+                android.view.ViewGroup.LayoutParams lp = b.getLayoutParams();
+                if (lp instanceof GridLayout.LayoutParams) {
+                    GridLayout.LayoutParams gl = (GridLayout.LayoutParams) lp;
+                    gl.width = dpu(104); gl.height = dpu(52);
+                    gl.setMargins(dpu(3), dpu(3), dpu(3), dpu(3));
+                    b.setLayoutParams(gl);
+                } else if (lp != null) {
+                    lp.width = dpu(104); lp.height = dpu(52);
+                    b.setLayoutParams(lp);
+                }
+            }
+            Log.i(TAG, "ui-scale=" + uiScale + " 画面=" + lastUiW + "x" + lastUiH + "px");
+        } catch (Throwable ignored) { }
+    }
+
 
     // ---------------- 更多抽屉（对齐网页版 #paSheet） ----------------
     //
@@ -1661,6 +1736,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
      *
      * 输入通道**故意不停**：它是常驻的（见 startAux 注释），回来立刻能点，不会丢第一批触摸。
      */
+    @Override
+    public void onPictureInPictureModeChanged(boolean inPip, android.content.res.Configuration cfg) {
+        try { super.onPictureInPictureModeChanged(inPip, cfg); } catch (Throwable ignored) { }
+        try { getWindow().getDecorView().post(new Runnable() { public void run() { updateUiScale(); } }); } catch (Throwable ignored) { }
+    }
+
     @Override protected void onPause() {
         super.onPause();
         try {
