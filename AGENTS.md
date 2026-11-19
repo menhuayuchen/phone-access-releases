@@ -201,6 +201,9 @@ cd D:\download\办共\phone-access-product
 | **手搓 NV_ENC_CONFIG 必须按 codec 写 codec 段**（2026-11-19，第二路 H.264） | H.264 与 HEVC 的 codec union 布局不同：H.264 的 **chromaFormatIDC 在 +192、必须=1**（HEVC 的 chroma 位在 +16），漏写就报 `rc=8 Unsupported color format`。<br>这个错误曾被误判成"本机 API 11 编不了 H.264"，实际是配置漏字段。**改完用独立探针 init 验证**：在 pwsh 里反复试失败会话再 Destroy 会 **AV 崩溃**（0xC0000005），要做成独立 exe。 |
 | **双路 init 的"参数集齐全"不能要求 VPS**（2026-11-19） | H.264 只有 SPS/PPS（无 VPS）。判据必须按 codec 分开：`sps && pps && (codec=="h264" \|\| vps)`。<br>否则合并 init 永远发不出去 → 客户端连 init 都拿不到 → 13 秒后被 `[h264-wdog]` 判定无帧并重启。 |
 | **每路出帧要用累计节拍**（2026-11-19） | 主路 90fps 时采集循环 11ms 一圈，第二路 60fps（16ms）若用 `lastEncodeAt=now` 判断，只能每 2 圈出一次 → 实测 **43.6fps**。<br>改成 `nextDueAt += interval`（落后多了对齐到现在）后 **62.8fps**。 |
+| **第二路档位要取"不超过上限的最大档"**（2026-11-19） | `for (tw of 降序数组) if (tw <= cap) w2 = tw` 的最后一次赋值永远是 1280 → 第二路不管设备多强都锁在 1280×800（实测发现）。<br>改成 `if (tw <= cap && tw > w2)`；与主路相等时**只退一档**（1920→1600），别掉到 1280。 |
+| **热改（Reconfigure）必须带本路 max 尺寸 + frameFieldMode=1**（2026-11-19） | 第二路初始化只申请 `outW×outH`，热改却传 `Math.Max(outW,2560)` → `rc=8 MaxWidth 超限`；`frameFieldMode` 留 0 时 init 能过、reconfigure 报 `rc=8 frame field mode not supported`。<br>两处都修后 `[s2] reconfigure ok kbps=... fps=...（未重启）`，且第二路真实帧率随之变化。 |
+| **第二路换宽要给主路让路**（2026-11-19） | 宽度变了必须重建编码器；主路有观众时**不重启**，只记 `dualPending`，等主路观众走光再应用（`h264DualApplyPending`）。<br>帧率/码率变化走热改，不重启。gap 也必须按流分开（`h264WsGap1/2` + `ABR2`），否则第二路卡顿会压低主路码率。 |
 
 ---
 

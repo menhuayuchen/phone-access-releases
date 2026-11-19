@@ -1147,7 +1147,11 @@ const H264_WS_HIGH = (() => {
   catch { return 96 * 1024; }
 })();
 let h264WsDropCount = 0;      // 因为客户端跟不上而丢掉的帧数
-let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数
+let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数（总数，保留给 /h264-status）
+// 2026-11-19：**gap 要按流分开计**。以前只有一个全局计数，第二路的设备一卡，
+// 主路的 ABR 会跟着降码率 —— 这正是"第二路影响主路"的耦合点。
+let h264WsGap1 = 0;           // 主路（stream=1）的 gap 次数
+let h264WsGap2 = 0;           // 第二路（stream=2）的 gap 次数
 let h264WsKeyReqAt = 0;       // 上次向编码器请求 IDR 的时刻（限频用）
 
 function h264WsNeedKey(ws) {
@@ -1170,6 +1174,7 @@ function h264SendFrame(ws, tsUs, key, data) {
     ws.__gap = true;
     ws.__gapAt = Date.now();
     h264WsGapCount++;
+    if (ws.__stream === 2) h264WsGap2++; else h264WsGap1++;
     h264WsDropCount++;
     // 2026-11-17（可观测性）：**谁**在掉队、掉了多少、缓冲多大。
     // 现场只看到 /h264-status 里一个总 wsDrops，根本定位不到是哪台设备在拖（限频 10 秒一条）。
@@ -1214,7 +1219,11 @@ function h264SendFrame(ws, tsUs, key, data) {
 //   · 用户手动改画质（目标变化）→ 从新目标重新开始。
 // 下限 max(3000, 目标×0.35)，避免把画面压成马赛克。
 const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0 };
-function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0; }
+// 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
+// 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
+const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0 };
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; }
+function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
   // 2026-11-17（用户要的「UU 式自适应」）：用户设的码率是**上限**，不是固定值。
   //   · 环境好（不丢帧/不 gap）→ 逐窗口往上爬，逼近上限（每 5 秒吃掉剩余差距的 1/3，约 3~5 个窗口到顶）
   //   · 环境差（有 gap）      → 快速下降保帧率（0.65 / 0.85 两档）
@@ -1242,7 +1251,7 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
         console.log('h264: [abr] ' + why + ' → 码率 ' + v + 'kbps（上限 ' + ceiling + '，不重启）');
       };
       if (!ABR.at) {
-        ABR.at = now; ABR.gaps0 = h264WsGapCount; ABR.target = ceiling;
+        ABR.at = now; ABR.gaps0 = h264WsGap1; ABR.target = ceiling;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
         // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
@@ -1251,8 +1260,8 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
         return;
       }
       if (now - ABR.at < 5000) return;
-      const dGap = h264WsGapCount - ABR.gaps0;
-      ABR.at = now; ABR.gaps0 = h264WsGapCount;
+      const dGap = h264WsGap1 - ABR.gaps0;
+      ABR.at = now; ABR.gaps0 = h264WsGap1;
       // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
       if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
       if (dGap >= 2) {
@@ -1280,7 +1289,51 @@ function h264AbrReset() { ABR.at = 0; ABR.calm = 0; ABR.kbps = 0; ABR.target = 0
       }
     } catch { }
   }
+  // 2026-11-19（第二路独立自适应）：只在"有人在看第二路 + 编码器在双路模式"时跑。
+  // 信号用第二路自己的 gap 计数（h264WsGap2），上限 = 当前第二路档位的 kbps，地板 10%（最低 2000）。
+  // 与主路完全隔离：不读主路的 gap、不写主路的码率。
+  function h264Abr2Tick() {
+    try {
+      if (!h264.proc || !h264.proc.__native || !h264.dualMode) { h264AbrResetOne(ABR2); ABR2.gaps0 = h264WsGap2; return; }
+      let n = 0;
+      try { for (const ws of h264.clients) { if (ws.__stream === 2) n++; } } catch { }
+      if (!n) { h264AbrResetOne(ABR2); ABR2.gaps0 = h264WsGap2; return; }
+      const p2 = h264.dualProfile || (typeof h264EffectiveDualProfile === 'function' ? h264EffectiveDualProfile() : null);
+      if (!p2 || !(Number(p2.kbps) > 0)) return;
+      const ceiling = Math.max(3000, Number(p2.kbps) || 0);
+      const floor = Math.max(2000, Math.round(ceiling * 0.1));
+      const now = Date.now();
+      const apply = (next, why) => {
+        const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
+        if (v === ABR2.kbps) return;
+        ABR2.kbps = v;
+        try {
+          h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: Math.max(1, Number(p2.fps) || 60), s2: true }) + '\n');
+        } catch { }
+        console.log('h264: [abr2] ' + why + ' → 第二路码率 ' + v + 'kbps（上限 ' + ceiling + '，不重启）');
+      };
+      if (!ABR2.at) {
+        ABR2.at = now; ABR2.gaps0 = h264WsGap2; ABR2.target = ceiling; ABR2.kbps = ceiling;
+        apply(ceiling * 0.7, '缓启动（起步 70%）');
+        return;
+      }
+      if (now - ABR2.at < 5000) return;
+      const dGap = h264WsGap2 - ABR2.gaps0;
+      ABR2.at = now; ABR2.gaps0 = h264WsGap2;
+      if (ABR2.target !== ceiling) { ABR2.target = ceiling; ABR2.kbps = ceiling; ABR2.calm = 0; return; }
+      if (dGap >= 2) { ABR2.calm = 0; apply(ABR2.kbps * 0.65, '5 秒内 ' + dGap + ' 次跟不上'); }
+      else if (dGap === 1) { ABR2.calm = 0; apply(ABR2.kbps * 0.9, '5 秒内 1 次跟不上（温和降）'); }
+      else {
+        ABR2.calm++;
+        if (ABR2.calm >= 3 && ABR2.kbps < ceiling) {
+          apply(Math.max(ABR2.kbps * 1.08, ABR2.kbps + (ceiling - ABR2.kbps) / 4), '连续 ' + ABR2.calm + ' 个窗口无卡顿，向上自适应');
+          ABR2.calm = 0;
+        }
+      }
+    } catch { }
+  }
 setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
+setInterval(() => { try { h264Abr2Tick(); } catch { } }, 2000);
 
   // ---- 2026-11-17（配置热重载）：改 product.config.json 不用重启就生效 ----
   // 用户反馈「我能改配置但好像不生效」：原来配置只在进程启动时 readFileSync 一次。
@@ -1725,8 +1778,14 @@ function h264NativeDualProfile() {
   } catch { }
   if (!want) want = Math.min(1920, curW);
   let w2 = 1280;
-  for (const tw of TIERS) { if (tw <= want) w2 = tw; }
-  if (w2 >= curW) w2 = 1280;
+  // 2026-11-19：同 dualTierFromCap —— 降序数组里不能用"最后一次赋值"，要取最大满足档。
+  for (const tw of TIERS) { if (tw <= want && tw > w2) w2 = tw; }
+  // 同上：与主路相等时只退一档，别掉到 1280
+  if (w2 >= curW) {
+    let fb = 1280;
+    for (const tw of TIERS) { if (tw < curW && tw > fb) fb = tw; }
+    w2 = fb;
+  }
   const ratio = (H264_W && H264_H) ? (H264_H / H264_W) : 0.625;
   const h2 = evenDown(Math.max(360, Math.round(w2 * ratio)));
   const fps2 = Math.max(30, Math.min(60, H264_FPS || 60));
@@ -1763,9 +1822,17 @@ function dualTierFromCap(cap, curW) {
   const cw = Number(cap && cap.w) > 0 ? Number(cap.w) : 1280;
   const cf = Number(cap && cap.fps) > 0 ? Number(cap.fps) : 60;
   // 宽度：取设备能吃的最接近的标准档，且必须**严格小于主路**（否则开第二路没意义）
+  // 2026-11-19（真 bug）：以前写 `for (tw of DUAL_TIERS) if (tw <= cw) w2 = tw` —— DUAL_TIERS 是
+  // **降序**，最后赋值的永远是 1280，于是第二路不管设备多强都被锁在 1280×800。
+  // 现在取"不超过设备上限的最大档"。
   let w2 = 1280;
-  for (const tw of DUAL_TIERS) { if (tw <= cw) w2 = tw; }
-  if (w2 >= mainW) w2 = 1280;
+  for (const tw of DUAL_TIERS) { if (tw <= cw && tw > w2) w2 = tw; }
+  // 必须严格小于主路；相等时**只退一档**（主路 1920 → 1600 / 主路 2368 → 1920），不再直接掉到 1280
+  if (w2 >= mainW) {
+    let fb = 1280;
+    for (const tw of DUAL_TIERS) { if (tw < mainW && tw > fb) fb = tw; }
+    w2 = fb;
+  }
   // 帧率：设备上限、60、主路帧率 三者取小（第二路只喂解不动主路的设备）
   const fps2 = Math.max(30, Math.min(60, cf, mainF || 60));
   const ratio = (H264_W && H264_H) ? (H264_H / H264_W) : 0.625;
@@ -1802,6 +1869,10 @@ function h264EffectiveDualProfile() {
   return h264NativeDualProfile();                          // 从没跑过：老的启发式（保证首次可用）
 }
 let h264DualReplanAt = 0;
+// 2026-11-19（第二路不许影响主路）：换档分三种情况
+//   · 只变帧率 → 热改第二路（{...s2:true}），不重启、主路零影响；
+//   · 变宽度 + 主路没人看 → 重启编码器（只影响第二路自己）；
+//   · 变宽度 + 主路有人看 → **推迟**，等主路观众走了再应用（绝不打断正在看主路的人）。
 function h264DualReplan(why) {
   try {
     if (!h264NativeWanted()) return;
@@ -1810,12 +1881,38 @@ function h264DualReplan(why) {
     const want = h264EffectiveDualProfile();
     if (!want) return;
     const cur = h264.dualProfile;
-    // 只按"宽度/帧率"判断要不要重启；kbps 变化不值得重启一次（热更新就能改）
-    const same = !!(cur && Number(cur.w) === want.w && Number(cur.fps) === want.fps);
-    if (same) return;
+    if (!cur) return;
+    const sameW = Number(cur.w) === Number(want.w);
+    const sameF = Number(cur.fps) === Number(want.fps);
     const now = Date.now();
     if (now - h264DualReplanAt < 12000) return;             // 防抖：12 秒内最多换一次
+    if (sameW && !sameF) {
+      // 只换帧率：热改（编码器支持 reconfigure，不重启）
+      // 码率用 ABR2 当前值（如果第二路正在自适应降码率，别把它抬回名义值）
+      const kbpsNow = Number(ABR2.kbps) || Number(cur.kbps) || 0;
+      h264DualReplanAt = now;
+      h264.dualProfile = Object.assign({}, cur, { fps: want.fps });
+      h264.lastDualProfile = h264.dualProfile;
+      try {
+        h264.proc.stdin.write(JSON.stringify({ kbps: kbpsNow, fps: want.fps, s2: true }) + '\n');
+        console.log('h264: [native] 第二路热改帧率 ' + cur.fps + '→' + want.fps + '（不重启，主路不受影响）');
+      } catch { }
+      return;
+    }
+    if (sameW && sameF) return;
+    // 宽度变了：要重建编码器。主路有人看就推迟，绝不为第二路打断主路。
+    let mainViewers = 0;
+    try { for (const ws of h264.clients) { if (ws.__stream !== 2) mainViewers++; } } catch { }
+    if (mainViewers > 0) {
+      h264.dualPending = want;
+      if (!h264.dualPendingLogAt || now - h264.dualPendingLogAt > 30000) {
+        h264.dualPendingLogAt = now;
+        console.log('h264: [native] 第二路换宽 ' + cur.w + '→' + want.w + ' 推迟：主路还有 ' + mainViewers + ' 个观众（不动主路；等他们走了再应用）');
+      }
+      return;
+    }
     h264DualReplanAt = now;
+    h264.dualPending = null;
     h264.lastDualProfile = want;
     console.log('h264: [native] 第二路换档 ' + (cur ? (cur.w + 'x' + cur.h + '@' + cur.fps) : '未开')
       + ' → ' + want.w + 'x' + want.h + '@' + want.fps + '（' + why + '）');
@@ -1824,6 +1921,19 @@ function h264DualReplan(why) {
       try { if (h264AnyViewer()) h264ForceRestart('dual-profile:' + why); } catch { }
     }, 4000);
     if (h264.dualRestartTimer.unref) h264.dualRestartTimer.unref();
+  } catch { }
+}
+// 主路观众走光后，把推迟的第二路换档补上（只有确认没有主路观众时才会真正重启）
+function h264DualApplyPending(why) {
+  try {
+    if (!h264.dualPending) return;
+    let mainViewers = 0;
+    try { for (const ws of h264.clients) { if (ws.__stream !== 2) mainViewers++; } } catch { }
+    if (mainViewers > 0) return;
+    const p = h264.dualPending;
+    h264.dualPending = null;
+    console.log('h264: [native] 主路观众已走，应用推迟的第二路档位 ' + p.w + 'x' + p.h + '@' + p.fps);
+    h264DualReplan('pending:' + why);
   } catch { }
 }
 
@@ -4019,6 +4129,8 @@ function attachH264Ws(server, key) {
       console.log('h264: viewer closed (' + h264.clients.size + ')');
       // 2026-11-17（第二路换档）：走的人可能是第二路唯一的观众 → 剩下的观众可能吃得起更高档
       if (ws.__stream === 2) setTimeout(() => { try { h264DualReplan('stream2-leave'); } catch { } }, 800);
+      // 2026-11-19：主路观众走了 → 之前为"不打扰主路"而推迟的第二路换档可以补上了
+      if (ws.__stream !== 2) setTimeout(() => { try { h264DualApplyPending('stream1-leave'); } catch { } }, 900);
       // 2026-11-17（两路）：走的人可能是第二路唯一的观众 → 让它暂停编码
       setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
       if (h264.clients.size === 0) {
@@ -9352,6 +9464,12 @@ async function handler(req, res) {
       active: { cid: String(h264.activeCid || ''), ageMs: h264.activeAt ? (Date.now() - h264.activeAt) : -1 },
       // 2026-11-17（弱网自适应）：当前 ABR 实际在用的码率 / 目标码率
       abr: { kbps: ABR.kbps | 0, target: ABR.target | 0, calm: ABR.calm | 0 },
+      // 2026-11-19（第二路独立自适应）：第二路自己的码率状态（与主路完全隔离）
+      abr2: { kbps: ABR2.kbps | 0, target: ABR2.target | 0, calm: ABR2.calm | 0 },
+      // 2026-11-19：gap 按流分开，排障时能看出是主路还是第二路在掉队
+      wsGaps1: h264WsGap1, wsGaps2: h264WsGap2,
+      // 2026-11-19：被推迟的第二路换档（主路有观众时不动主路，等他们走）
+      dualPending: h264.dualPending ? { w: h264.dualPending.w, h: h264.dualPending.h, fps: h264.dualPending.fps } : null,
       dualFrames: { s1: (h264.frames1 | 0), s2: (h264.frames2 | 0) },
       // 2026-11-17（输入阶段 0）：输入事件来源计数（ws = 复用视频 WS 的新通道，http = 老的 /input）
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },

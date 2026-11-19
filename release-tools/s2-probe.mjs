@@ -53,5 +53,14 @@ for (const x of [A, B]) {
   console.log(`   frames=${s.frames} fps=${dur ? (s.frames / dur).toFixed(1) : 0} keys=${s.keys} KB=${(s.bytes / 1024) | 0} sample=${JSON.stringify(s.sample)} NAL=${JSON.stringify(s.nal)}`);
 }
 
+// 2026-11-19：顺手把自适应状态打出来（主路 abr / 第二路 abr2 / 分路 gap / 推迟中的换档）
+try {
+  const st = await fetch(`http://127.0.0.1:8660/h264-status?k=${encodeURIComponent(key)}`).then((r) => r.json());
+  console.log('\nstatus:', JSON.stringify({
+    abr: st.abr, abr2: st.abr2, wsGaps1: st.wsGaps1, wsGaps2: st.wsGaps2,
+    dual: st.dual, dualPending: st.dualPending, dualFrames: st.dualFrames
+  }));
+} catch (e) { console.log('status failed', String(e)); }
+
 A.ws.close(); B.ws.close();
 process.exit(0);

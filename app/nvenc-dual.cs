@@ -204,6 +204,10 @@ class NvEncSpike
         // 吃不动 HEVC 的设备也能走第二路拿到高清（不用再掉 5fps 兜底）。
         public string codec = "hevc";
         public int outW, outH, fps, kbps;
+        // 2026-11-19：本路初始化时**真正申请的** max 尺寸。热改（Reconfigure）必须原样带回去 ——
+        // 第二路当初只申请了 outW×outH，热改却传 Math.Max(outW,2560) 会被驱动拒（rc=8 MaxWidth 超限），
+        // 表现是"日志说热改成功、实际帧率没变"。
+        public uint maxW, maxH;
         public bool cbr;
         public SharpDX.Direct3D11.VideoProcessor vproc;
         public SharpDX.Direct3D11.VideoProcessorEnumerator venum;
@@ -422,6 +426,10 @@ class NvEncSpike
                     int _rcSize = Marshal.SizeOf(typeof(RcParamsHead));
                     int _offCodec = _offRc0 + _rcSize;
                     Marshal.WriteInt32(configBuf, 0, unchecked((int)(NVENCAPI_VERSION | (9u << 16) | (0x7u << 28) | (1u << 31))));
+                    // 2026-11-19（第二路热改 rc=8 "Reconfiguration of frame field mode not supported"）：
+                    // frameFieldMode 必须显式写 FRAME(1)。留 0 时初始化能过，但热改时驱动会严格比较并拒绝
+                    // → 码率/帧率热更新整个失败（日志却已先打印"热改"）。
+                    Marshal.WriteInt32(configBuf, (int)Marshal.OffsetOf(typeof(ConfigHead), "frameFieldMode"), 1);
                     // 2026-11-17：profileGUID 按本路 codec 选（H.264 用 HIGH，HEVC 用 MAIN）
                     Marshal.Copy((codec == "h264" ? GUID_PROFILE_H264_HIGH : GUID_PROFILE_HEVC_MAIN).ToByteArray(), 0, IntPtr.Add(configBuf, _offProf0), 16);
                     Marshal.WriteInt32(configBuf, _offRc0 + _offRcVer, unchecked((int)(NVENCAPI_VERSION | (1u << 16) | (0x7u << 28))));
@@ -492,8 +500,9 @@ class NvEncSpike
                         encodeConfig = configBuf,
                         // 2026-11-17：第二路不留 2560x1600 的余量 —— 实测主路 2560 时两路同时
                         // 预留大余量会导致第二路 MapInputResource rc=8（显存）。
-                        maxEncodeWidth = (uint)(idx == 2 ? outW : Math.Max(outW, 2560)),
-                        maxEncodeHeight = (uint)(idx == 2 ? outH : Math.Max(outH, 1600)),
+                        // 2026-11-19：把这次真正申请的 max 记下来（maxW/maxH），热改要用同一组值。
+                        maxEncodeWidth = (maxW = (uint)(idx == 2 ? outW : Math.Max(outW, 2560))),
+                        maxEncodeHeight = (maxH = (uint)(idx == 2 ? outH : Math.Max(outH, 1600))),
                         tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                         bufferFormat = NV_ENC_BUFFER_FORMAT_NV12
                     };
@@ -677,8 +686,11 @@ class NvEncSpike
                         enableEncodeAsync = 1,
                         enablePTD = 1,
                         encodeConfig = configBufKeep,
-                        maxEncodeWidth = (uint)Math.Max(outW, 2560),
-                        maxEncodeHeight = (uint)Math.Max(outH, 1600),
+                        // 2026-11-19：必须用**本路初始化时申请的** max 尺寸；以前对第二路也传
+                        // Math.Max(outW,2560) → 超过它当初申请的 1280×800 → 驱动 rc=8，
+                        // 整个 reconfigure 失败（码率/帧率一起不生效）。
+                        maxEncodeWidth = (maxW != 0 ? maxW : (uint)Math.Max(outW, 2560)),
+                        maxEncodeHeight = (maxH != 0 ? maxH : (uint)Math.Max(outH, 1600)),
                         tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                         bufferFormat = NV_ENC_BUFFER_FORMAT_NV12
                     };
