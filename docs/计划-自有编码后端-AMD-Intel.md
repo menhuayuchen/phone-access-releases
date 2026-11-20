@@ -428,3 +428,32 @@ init 行实拍：
 
 ### mf 模式已知限制
 1. **不支持双路**（强制单路）；2. stdin 只认 `{"key":1}`，**不认 `{kbps,fps}`** → ABR/配置热改对 mf 只记录不生效，等下次起流；3. `nativeEncoder` 语义仍是 nvenc（mf 模式下为 false），页面分路逻辑未改；4. `deploy.ps1` 不识别 `mf-dual.exe`，装到生产要手动复制。
+---
+
+## 17. 2026-11-20 自查审计（用户要求："仔细查查有没有问题 / 是否守规则 / 有无 bug"）
+
+### 逐条对照今天的改动
+
+| 项 | 结论 |
+|---|---|
+| **GOP 仍 2 秒**（AGENTS §2 硬规则） | ✅ `smoke --gop` 实测"关键帧间隔≈2s"，`irMs=500` 未动 |
+| **零拷贝路径未改** | ✅ `encoder=nvenc`、`native=True`、`2368×1480@90`、`dual=True`、`kf.keyAvgKB=211`（比 §2 记的 350KB 更健康） |
+| **mf 默认关闭** | ✅ 代码默认 false；`mfWhy="nvenc 可用（优先用 nvenc，mf 不参与）"` |
+| **mf 不做双路** | ✅ mf 分支里 `h264.dualMode=false`（单路），`h264WantDual()` 对 mf 返回 false |
+| **失败回落** | ✅ 三态实测过（nvenc→mf→ffmpeg 各自回落有日志） |
+| **bufsize 0.5×**（今天为降延迟改的） | ⚠️ 不是 §2 登记项，但**需要观察**：`maxrate=1.5×码率` 时 `bufsize=0.5×码率` 偏小，理论上会造成运动画面质量起伏（quality pumping）。当前实测 87~90fps、`kf.keyAvgKB=211`、bpp≈0.158，没有异常。**若用户报"运动时画质忽好忽坏"，把它调到 0.75~1×** |
+
+### 自查发现的**真 bug（我引入的）并已修
+`h264.nativeFailStrikes` **只加不减**：两次相隔很久的偶发失败（各自都已恢复）会累加到 2，
+导致第二次误触发"10 分钟冷却"。**修法**：见到 `session ok / nvenc init ok / PASS / resource mapped ok`
+就清零。已部署，`smoke` 全绿、GOP 仍 2s。
+
+### 发现的**不一致**（不算 bug，但记下来）
+页面用 `status.nativeEncoder === true` 决定两件事：HUD 显示"零拷贝/直连"，以及两处回落判断
+（`page.mjs:4737` / `4955`）。**mf 模式下服务端报 `nativeEncoder=false`**（它是"非零拷贝的自研硬编"），
+页面会把它当"直连"处理 —— 功能上不影响（都是 WS+HEVC），但语义不准。
+**如果 mf 未来要成为 AMD/Intel 的默认后端，应加一个 `encBackend: 'nvenc'|'mf'|'ffmpeg'` 字段给页面用**，
+而不是复用 `nativeEncoder`。现在 mf 默认关，不动页面（改页面风险大于收益）。
+
+### 遗留限制（已在上文 §16 记录）
+mf：不支持双路、stdin 不认 `kbps/fps` 热改、`deploy.ps1` 不识别 `mf-dual.exe`。

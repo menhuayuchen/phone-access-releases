@@ -2576,6 +2576,10 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
       // 关键判断：这类失败是**确定性设备不匹配**，不是 MapInputResource 那种瞬时资源问题 -> 重试无意义。
       // 所以：第一次见到就立刻上层冷却 10 分钟并改用 ffmpeg（用户马上有画面），原因写进 lastError 便于归因。
       try {
+        // 2026-11-20（审计自查发现）：strikes 只在失败时 +1、从不重置 →
+        // 两次相隔很久的偶发失败（各自都已恢复）会累加到 2，让第二次误触发 10 分钟冷却。
+        // 见到成功标志就清零。
+        if (/session ok|nvenc init ok|PASS|resource mapped ok/.test(ln)) h264.nativeFailStrikes = 0;
         if (/FAIL: init stream|OpenEncodeSessionEx|FAIL: init/.test(ln)) {
           // 2026-11-20（我自己的过判 · 实测纠正）：NVENC 会话在"连续快速启停"时可能短暂失败
           // （实测：同一 exe 连续跑 4 次，第 4 次 rc=15；等几秒再跑就 PASS）。
