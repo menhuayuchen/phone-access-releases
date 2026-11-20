@@ -306,3 +306,41 @@ CPU 只有 0.07 核 → **纯等待**，不是算力不够。解法：**双 stag
 生产 ffmpeg 是 `--disable-everything`：**没有 raw HEVC demuxer**（`-f hevc` 报 Unknown input format）。
 所以裸 `.h265` 不能用它解码验证；本轮的替代验证 = 全文件 NAL 扫描
 （363 NAL、bad header 0、`AUD=180`/`TRAIL_R=179`/`CRA=1`/VPS+SPS+PPS 各 1）。**后续要真解码验证，得换完整 ffmpeg 或先封 MP4。**
+---
+
+## 13. 2026-11-20 `mf-dual` 在独显上达到 60fps（并修掉两个真 bug）
+
+**环境**：显卡模式切回独显，显示输出 = NVIDIA RTX 5070 2560×1600；MFT = `NVIDIA HEVC Encoder MFT`。
+
+### 实测（同一份自研代码，独显）
+
+| 档位 | fps | CPU（均值/峰值） |
+|---|---|---|
+| **2560×1600@60** | **59.2（loop 60.0）** | **0.23 / 0.34 核** |
+| 1280×800@60 | 59.2（loop 60.0） | 0.15 / 0.21 核 |
+| 2560×1600@**120** | 197fps 上限 | 0.54 核 |
+
+对比生产 ffmpeg 同档位（2560×1600@60 ≈ **6.82 核**）→ **CPU 低约 30 倍**，且这是我们自己的代码。
+NAL 验证：984 NAL / 480 帧，`AUD=480`、`TRAIL_R=472`、VPS/SPS/PPS 各 8、IRAP 8、**bad_header=0**。
+
+### 修掉的两个真 bug（都会在生产里咬人）
+1. **死 MFT 被优先选中**：AMD 核显消失后，`AMDh265Encoder` 仍在 `MFTEnumEx` 列表里，但
+   `ActivateObject=0x8007000E`。原来"按名字优先级选"→ 直接失败。
+   **改成：按优先级逐个真 `ActivateObject`，失败顺延**。
+2. **`MF_E_NOTACCEPTING` 常量写错**：代码写成 `0xC00D36DA`，实际是 **`0xC00D36B5`**。
+   异步 MFT 的"忙"被当成致命错误 → 第 2 帧就 `FAIL ProcessInput`。
+
+### 双 staging 的实际收益（比预期小，但结论清楚）
+`Map` 从 1.10ms → 0.76ms，>2ms 阻塞帧 49~68 → 29~44，@200fps 时 CPU 0.69 → 0.54 核。
+**残留 0.7~1.0ms 是驱动每帧固定成本**，双槽只能削掉约 0.3ms 纯等待。
+（历史 45.8fps 复现不了 —— 那是 AMD 610M 的 VP+MFT 路径，NVIDIA 上 Map 只要 1.1ms。）
+
+### 接入生产还缺的四件事（清单，别漏）
+1. **WS 协议模式**：现在只有 `test` 模式写文件；要按 nvenc-dual 的方式把帧打到 stdout
+   （9 字节头 `ts u32BE ‖ flags u8 ‖ len u32BE` + 首帧 init JSON）。
+2. **GOP**：MFT 默认 1 秒；生产要求 **2 秒**，需显式设 IDR 周期（对应 `nvenc-dual.cs:57` 那条结论）。
+3. **按厂商选后端 + 默认关闭**：`nvidia → nvenc`（不动）、`amd/intel → mf-dual`（`screen.h264.encoders.mf=false` 灰度），
+   任何失败回落 ffmpeg `h264_mf`。
+4. **异步 MFT 用事件而非轮询**：目前每帧 1 次无效重试（`not_accept ≈ 480/480`），
+   应改用 `METransformNeedInput/HaveOutput`；不改也能跑，但白费 CPU。
+5. （可选）D3D11 纹理直喂 MFT，彻底消掉回读。

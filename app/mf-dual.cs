@@ -86,7 +86,9 @@ internal static class MfDual
     // 常用 HRESULT
     private const int MF_E_TRANSFORM_NEED_MORE_INPUT = unchecked((int)0xC00D6D72);
     private const int MF_E_TRANSFORM_STREAM_CHANGE = unchecked((int)0xC00D6D61);
-    private const int MF_E_NOTACCEPTING = unchecked((int)0xC00D36DA);
+    // 2026-11-20 实测更正：MF_E_NOTACCEPTING = 0xC00D36B5（原值 0xC00D36DA 是错的 →
+    // 异步 MFT 忙时的返回值从来没被识别，直接当致命错误，NVIDIA MFT 第 2 帧就失败）
+    private const int MF_E_NOTACCEPTING = unchecked((int)0xC00D36B5);
     // 坑 2：AMDh265Encoder 在"暂时没有输出"时返回 E_UNEXPECTED，而非文档说的 NEED_MORE_INPUT
     private const int E_UNEXPECTED_HR = unchecked((int)0x8000FFFF);
 
@@ -302,18 +304,21 @@ internal static class MfDual
         return list;
     }
 
-    // 选型优先级（本阶段要求）：AMD > Intel > Microsoft HEVC DX12 > 其它（跳过 HEVCVideoExtension）
-    private static Candidate PickEncoder(List<Candidate> all)
+    // 选型顺序：AMD > Intel > NVIDIA > Microsoft HEVC DX12 > 其它（HEVCVideoExtension 永远最后）。
+    //
+    // 2026-11-20 实测坑：**枚举里的 MFT ≠ 能用**。换成独显直连后（AMD 610M 已经不在系统里），
+    // AMDh265Encoder 仍然留在 MFTEnumEx 列表里，但 ActivateObject 直接返回 0x8007000E(E_OUTOFMEMORY)。
+    // 所以这里只给出"尝试顺序"，真正选谁由 InitEncoder 的激活 + 配置结果决定（见 Main 里的循环）。
+    private static List<Candidate> OrderEncoders(List<Candidate> all)
     {
-        foreach (var c in all) if (Has(c.Name, "AMD")) return c;
-        foreach (var c in all) if (Has(c.Name, "Intel")) return c;
-        foreach (var c in all) if (Has(c.Name, "HEVC DX12") || Has(c.Name, "Microsoft HEVC")) return c;
-        foreach (var c in all)
-        {
-            if (Has(c.Name, "VideoExtension")) continue;
-            return c;
-        }
-        return all.Count > 0 ? all[0] : null;
+        var order = new List<Candidate>();
+        string[] prefs = new string[] { "AMD", "Intel", "NVIDIA" };
+        foreach (var p in prefs)
+            foreach (var c in all) if (Has(c.Name, p) && !order.Contains(c)) order.Add(c);
+        foreach (var c in all) if (Has(c.Name, "HEVC DX12") || Has(c.Name, "Microsoft HEVC")) if (!order.Contains(c)) order.Add(c);
+        foreach (var c in all) if (!Has(c.Name, "VideoExtension") && !order.Contains(c)) order.Add(c);
+        foreach (var c in all) if (!order.Contains(c)) order.Add(c);
+        return order;
     }
 
     private static bool Has(string s, string sub)
@@ -361,7 +366,13 @@ internal static class MfDual
     private static SharpDX.Direct3D11.VideoProcessor vproc;
     private static SharpDX.Direct3D11.VideoProcessorEnumerator venum;
     private static SharpDX.Direct3D11.Texture2D nv12Tex;      // VideoProcessor 输出（GPU 上，NV12，内容跨帧保留）
-    private static SharpDX.Direct3D11.Texture2D staging;      // 回读用 staging（NV12）
+    // 双 staging 轮换（2026-11-20）：处理第 N 帧时 Map 第 N-1 帧那块，消除"Map 纯等 GPU"的串行等待。
+    // 单槽时 2560x1600 的 map 等待约 10.6ms/帧，是 45.8fps 的唯一瓶颈。
+    private static SharpDX.Direct3D11.Texture2D[] stagings = new SharpDX.Direct3D11.Texture2D[2];
+    private static int stageNow;                              // 本轮 CopyResource 的目标槽
+    private static int stagePrev = -1;                        // 上一轮已拷好、本轮回读的槽
+    private static long mapStall;                             // Map 阻塞 >2ms 的帧数（双槽生效后应≈0）
+    private static long mapTicksMax;                          // 单帧 Map 最长耗时
     private static SharpDX.Direct3D11.VideoProcessorOutputView outView;
     private static int srcW, srcH;
     private static string vpNote = "否";
@@ -376,6 +387,7 @@ internal static class MfDual
     // 统计
     private static long encFrames, encBytes, firstFrameBytes, keyFrames, outSoft;
     private static long capGrabbed, dupFrames;
+    private static long notAccept, notAcceptRetry, drops;   // 异步 MFT 的忙/重试/丢帧计数
 
     // ================================================================ DXGI：选"有显示输出"的适配器
     // 判据（不用写死索引）：EnumOutputs(0) 拿得到输出 **且** DuplicateOutput 成功。
@@ -444,7 +456,7 @@ internal static class MfDual
     private static readonly string[] VpStepName = new string[]
     {
         "?", "VideoDevice QI", "VideoContext QI", "CreateVideoProcessorEnumerator", "CreateVideoProcessor",
-        "-", "create nv12Tex", "create staging", "-", "CreateVideoProcessorOutputView"
+        "-", "create nv12Tex", "create staging x2", "-", "CreateVideoProcessorOutputView"
     };
 
     private static bool InitVideoProc()
@@ -478,12 +490,14 @@ internal static class MfDual
                 SharpDX.Direct3D11.ResourceUsage.Default,
                 SharpDX.Direct3D11.BindFlags.RenderTarget,
                 SharpDX.Direct3D11.CpuAccessFlags.None);
-            // 回读：staging（全链路唯一一次 CPU 可见的读）
+            // 回读：两块 staging 轮换（全链路唯一一次 CPU 可见的读）。
+            // 两块的作用：本轮把画面拷进 A，同时回读上一轮已经拷好（GPU 早已完成）的 B → Map 不再纯等。
             step = 7;
-            staging = MakeTex(outW, outH, SharpDX.DXGI.Format.NV12,
-                SharpDX.Direct3D11.ResourceUsage.Staging,
-                SharpDX.Direct3D11.BindFlags.None,
-                SharpDX.Direct3D11.CpuAccessFlags.Read);
+            for (int i = 0; i < 2; i++)
+                stagings[i] = MakeTex(outW, outH, SharpDX.DXGI.Format.NV12,
+                    SharpDX.Direct3D11.ResourceUsage.Staging,
+                    SharpDX.Direct3D11.BindFlags.None,
+                    SharpDX.Direct3D11.CpuAccessFlags.Read);
 
             step = 9;
             var outDesc = new SharpDX.Direct3D11.VideoProcessorOutputViewDescription
@@ -628,19 +642,30 @@ internal static class MfDual
         }
     }
 
-    // 回读 NV12：staging.Map → 逐平面 RtlMoveMemory 到 MF 的 memory buffer（唯一一次回读拷贝）
+    // 回读第一步：把 GPU 上的 NV12 渲染目标拷进 staging 槽（**只提交 GPU 命令，不等**）。
     // 分段计时进 tg[]：0=CopyResource 1=Map 2=memcpy 3=Unmap，便于定位驱动慢在哪一步
     private static long[] tg = new long[4];
     private static readonly Stopwatch TgSw = Stopwatch.StartNew();
 
-    private static void DownloadTo(IntPtr dst, out int rowPitch, out int copied)
+    private static void StageCopy(int slot)
     {
         long t = TgSw.ElapsedTicks;
-        dev.ImmediateContext.CopyResource(nv12Tex, staging);
-        tg[0] += TgSw.ElapsedTicks - t; t = TgSw.ElapsedTicks;
-        DataBox box = dev.ImmediateContext.MapSubresource(staging, 0,
+        dev.ImmediateContext.CopyResource(nv12Tex, stagings[slot]);
+        tg[0] += TgSw.ElapsedTicks - t;
+    }
+
+    // 回读第二步：Map 那个**上一轮就发起过拷贝**的槽 → 逐平面 RtlMoveMemory 进 MF 的 memory buffer。
+    // 双槽轮换的关键就是这里：Map 等的是上一帧的拷贝（16.6ms 前提交，早完成）→ 不再阻塞。
+    private static void DownloadFrom(int slot, IntPtr dst, out int rowPitch, out int copied)
+    {
+        long t = TgSw.ElapsedTicks;
+        DataBox box = dev.ImmediateContext.MapSubresource(stagings[slot], 0,
             SharpDX.Direct3D11.MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
-        tg[1] += TgSw.ElapsedTicks - t; t = TgSw.ElapsedTicks;
+        long mapTicks = TgSw.ElapsedTicks - t;
+        tg[1] += mapTicks;
+        if (mapTicks > 20000) mapStall++;      // >2ms 记为"真的在等 GPU"
+        if (mapTicks > mapTicksMax) mapTicksMax = mapTicks;
+        t = TgSw.ElapsedTicks;
         try
         {
             rowPitch = box.RowPitch;
@@ -666,16 +691,16 @@ internal static class MfDual
         finally
         {
             tg[2] += TgSw.ElapsedTicks - t; t = TgSw.ElapsedTicks;
-            dev.ImmediateContext.UnmapSubresource(staging, 0);
+            dev.ImmediateContext.UnmapSubresource(stagings[slot], 0);
             tg[3] += TgSw.ElapsedTicks - t;
         }
     }
 
     // ================================================================ 喂一帧给 MF
     // 拆成两段，便于把"抓帧+缩放+回读"的 CPU 单独量出来（不含 MF 编码本身）：
-    //   PrepareNv12 : MFCreateMemoryBuffer → Lock → 回读 NV12 → SetCurrentLength → 建 sample
-    //   Submit      : ProcessInput（必要时先 Drain）
-    private static bool PrepareNv12(long sampleTime, long sampleDur, out IntPtr buf, out IntPtr sample, out string err)
+    //   PrepareNv12 : MFCreateMemoryBuffer → Lock → 回读 NV12(slot) → SetCurrentLength → 建 sample
+    //   SubmitEx    : ProcessInput（异步 MFT 的 MF_E_NOTACCEPTING 要边取输出边重试）
+    private static bool PrepareNv12(int slot, long sampleTime, long sampleDur, out IntPtr buf, out IntPtr sample, out string err)
     {
         buf = IntPtr.Zero; sample = IntPtr.Zero; err = null;
         int size = outW * outH * 3 / 2;
@@ -685,10 +710,10 @@ internal static class MfDual
         rc = Fn<LockFn>(buf, B_LOCK)(buf, out p, out maxLen, out curLen);
         if (rc != 0) { err = "IMFMediaBuffer.Lock=" + Hr(rc); return false; }
         int rowPitch, copied;
-        try { DownloadTo(p, out rowPitch, out copied); }
-        catch (Exception ex) { err = "DownloadTo: " + ex.GetType().Name + ": " + ex.Message; return false; }
+        try { DownloadFrom(slot, p, out rowPitch, out copied); }
+        catch (Exception ex) { err = "DownloadFrom: " + ex.GetType().Name + ": " + ex.Message; return false; }
         finally { Fn<UnlockFn>(buf, B_UNLOCK)(buf); }
-        if (copied <= 0) { err = "DownloadTo copied=0"; return false; }
+        if (copied <= 0) { err = "DownloadFrom copied=0"; return false; }
         Fn<SetCurrentLengthFn>(buf, B_SET_CURRENT_LENGTH)(buf, (uint)copied);
 
         rc = MFCreateSample(out sample);
@@ -699,17 +724,25 @@ internal static class MfDual
         return true;
     }
 
-    private static bool Submit(IntPtr sample, out string err)
+    // 0 = 已喂进去   1 = 本帧丢掉（编码器一直忙，不致命）   2 = 致命错误
+    //
+    // 2026-11-20 实测：NVIDIA HEVC Encoder MFT 是**异步 MFT**（QI 能拿到 IMFMediaEventGenerator），
+    // 输入队列一满 ProcessInput 就返回 MF_E_NOTACCEPTING(0xC00D36B5)。原来"先 Drain 再重试一次"
+    // 的第二帧就失败（ProcessInput=0xC00D36B5）。这里改成"边取输出边重试"，最多等一个约 3 帧的预算。
+    private static int SubmitEx(IntPtr sample, out string err)
     {
         err = null;
-        int rc = Fn<ProcessInputFn>(transform, T_PROCESS_INPUT)(transform, 0, sample, 0);
-        if (rc == MF_E_NOTACCEPTING)
+        var swSub = Stopwatch.StartNew();
+        for (int attempt = 0; ; attempt++)
         {
+            int rc = Fn<ProcessInputFn>(transform, T_PROCESS_INPUT)(transform, 0, sample, 0);
+            if (rc == 0) { if (attempt > 0) notAcceptRetry++; return 0; }
+            if (rc != MF_E_NOTACCEPTING) { err = "ProcessInput=" + Hr(rc); return 2; }
+            notAccept++;
             DrainOutputs();
-            rc = Fn<ProcessInputFn>(transform, T_PROCESS_INPUT)(transform, 0, sample, 0);
+            if (swSub.Elapsed.TotalMilliseconds > 50.0) { err = "ProcessInput 持续 MF_E_NOTACCEPTING"; return 1; }
+            if (attempt < 8) Thread.Sleep(0); else Thread.Sleep(1);
         }
-        if (rc != 0) { err = "ProcessInput=" + Hr(rc); return false; }
-        return true;
     }
 
     // ================================================================ 取输出（写成 Annex-B）
@@ -873,10 +906,21 @@ internal static class MfDual
             List<Candidate> all = EnumHevcEncoders(out enumRc);
             L("MFTEnumEx(HEVC encoder) rc=" + Hr(enumRc) + " count=" + all.Count);
             for (int i = 0; i < all.Count; i++) L("  [" + i + "] " + (all[i].Name ?? "(name unreadable)"));
-            Candidate pick = PickEncoder(all);
+            // 按优先级逐个**真试**：第一个能激活 + 配置成功的才是入选者。
+            // （MFT 注册表里可能挂着"硬件已经不在"的编码器，例如 AMD 核显消失后的 AMDh265Encoder）
+            List<Candidate> order = OrderEncoders(all);
+            Candidate pick = null;
+            for (int i = 0; i < order.Count; i++)
+            {
+                L("尝试 MFT[" + i + "] = " + (order[i].Name ?? "?"));
+                if (InitEncoder(order[i])) { pick = order[i]; break; }
+                L("  → 该 MFT 不可用（激活/配置失败），换下一个");
+                Release(transform);
+                transform = IntPtr.Zero;
+            }
             if (pick == null) { L("!! 没有可用的 HEVC 编码 MFT"); return 1; }
             mftName = pick.Name ?? "?";
-            L("选中 MFT = " + mftName + "（优先级 AMD > Intel > Microsoft HEVC DX12）");
+            L("选中 MFT = " + mftName + "（优先级 AMD > Intel > NVIDIA > Microsoft HEVC DX12，激活失败自动顺延）");
             foreach (var c in all) if (!object.ReferenceEquals(c, pick)) Release(c.Ptr);
 
             // 2) DXGI：选有显示输出的适配器
@@ -885,8 +929,7 @@ internal static class MfDual
             // 3) VideoProcessor + NV12 纹理
             if (!InitVideoProc()) return 1;
 
-            // 4) MF 编码器（先输出后输入）
-            if (!InitEncoder(pick)) { L("!! 编码器配置失败"); return 1; }
+            // 4) MF 编码器已在选型循环里完成（先输出后输入）
 
             // 5) 输出文件
             outFile = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
@@ -928,12 +971,23 @@ internal static class MfDual
 
                 bool got = GrabAndBlit(0, out capErr);
                 if (got) capGrabbed++; else dupFrames++;
+
+                // ★ 双 staging 第 1 步：本帧画面拷进 staging[stageNow]。
+                //   CopyResource 只是把命令丢进 GPU 队列就返回（不等），所以这一步 CPU 几乎不花时间。
+                StageCopy(stageNow);
                 long t1 = sw.Elapsed.Ticks; tgGrab += t1 - t0;
+
+                // ★ 双 staging 第 2 步：本轮回读的是**上一轮**已经拷好的那块（GPU 早在 ~16ms 前就完成了，
+                //   Map 不会再阻塞）。内容因此滞后 1 帧，但吞吐不受影响（尾帧在循环外补发）。
+                int readSlot = stagePrev;
+                stagePrev = stageNow;
+                stageNow ^= 1;
+                if (readSlot < 0) continue;    // 第 1 帧没有"上一帧"可读，只把拷贝排进队列
 
                 long sampleTime = sw.Elapsed.Ticks;
                 IntPtr buf, sample;
                 string feedErr;
-                if (!PrepareNv12(sampleTime, frameDur, out buf, out sample, out feedErr))
+                if (!PrepareNv12(readSlot, sampleTime, frameDur, out buf, out sample, out feedErr))
                 {
                     if (buf != IntPtr.Zero) Release(buf);
                     if (sample != IntPtr.Zero) Release(sample);
@@ -942,11 +996,12 @@ internal static class MfDual
                 long t3 = sw.Elapsed.Ticks; tgDl += t3 - t1;
                 long cCapEnd = proc.TotalProcessorTime.Ticks;
 
-                bool okSubmit = Submit(sample, out feedErr);
+                int submitRc = SubmitEx(sample, out feedErr);
                 Release(sample);
                 Release(buf);
                 long t4 = sw.Elapsed.Ticks; tgMf += t4 - t3;
-                if (!okSubmit) { fail = feedErr; break; }
+                if (submitRc == 2) { fail = feedErr; break; }
+                if (submitRc == 1) { drops++; continue; }
                 fed++;
 
                 capCpuTicks += cCapEnd - c0;
@@ -963,6 +1018,19 @@ internal static class MfDual
                     if (cores > peakCpu) peakCpu = cores;
                     winCpu = proc.TotalProcessorTime;
                     winAt = nowSec;
+                }
+            }
+            double loopWall = sw.Elapsed.TotalSeconds;   // 定速循环自己的时长（不含下面的冲尾）
+
+            // 6b) 尾帧：最后一轮那个 CopyResource 还没被回读过，补发一帧（内容 = 最后一帧）
+            if (fail == null && stagePrev >= 0)
+            {
+                IntPtr fbuf, fsample; string ferr;
+                if (PrepareNv12(stagePrev, sw.Elapsed.Ticks, frameDur, out fbuf, out fsample, out ferr))
+                {
+                    int frc = SubmitEx(fsample, out ferr);
+                    Release(fsample); Release(fbuf);
+                    if (frc == 0) fed++; else if (frc == 2) fail = ferr;
                 }
             }
 
@@ -994,8 +1062,12 @@ internal static class MfDual
             L("mode         = " + outW + "x" + outH + "@" + targetFps + " " + kbps + "kbps");
             L("frames_fed   = " + fed + "  frames_out = " + encFrames + "  keyframes(rough) = " + keyFrames);
             L("target_fps   = " + targetFps + "  actual_fps = " + (wall > 0.0001 ? (encFrames / wall).ToString("F1") : "?")
+              + "  fps_loop = " + (loopWall > 0.0001 ? (fed / loopWall).ToString("F1") : "?")
               + "  capture_fps = " + (wall > 0.0001 ? (capGrabbed / wall).ToString("F1") : "?")
               + "  (grabbed=" + capGrabbed + " dup=" + dupFrames + ")");
+            L("staging      = 双槽轮换 x2  map_stall(>2ms) = " + mapStall
+              + "  map_max_ms = " + (mapTicksMax / 10000.0).ToString("F2")
+              + "  not_accept = " + notAccept + "  retried_ok = " + notAcceptRetry + "  drops = " + drops);
             L("bytes        = " + encBytes + "  first_frame = " + firstFrameBytes);
             L("cpu_avg_cores= " + cpuAvg.ToString("F2") + "  cpu_peak_cores = " + peakCpu.ToString("F2")
               + "  cap_stage_cores = " + capCores.ToString("F2") + "  (capture+scale+readback only)");
