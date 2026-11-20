@@ -123,3 +123,54 @@ DriverStore  : u0196529.inf_amd64_...（AMD 显示驱动包**已经在系统里*
 - 先写代码并硬锁关闭（同选项 C）。
 且注意：**很多 Intel 机器根本没装 oneVPL 运行时**（本机就 `libvpl.dll`、`libmfxhw64.dll` 都不存在），
 "补 Intel" 的工作量取决于"要不要我们自带运行时"（约 1~2MB），这个要单独决策。
+---
+
+## 8. 2026-11-20 实测：核显开启成功，但 **AMF 手搓走到死路 → 改走 Media Foundation**
+
+### 8.1 用户操作
+Legion Zone → 显卡模式：**独显 → 智能**（要求重启）。重启后：
+
+```
+AMD Radeon(TM) 610M   Status=OK      ← 之前是 Unknown / Code 45
+```
+
+**关键进展**：AMF 运行时初始化成功
+
+```
+[amf] AMFInit(1.4.36.0) -> rc=0（成功）      ← 之前全版本 rc=1
+[amf] CreateComponent(HEVC) -> rc=11665408   ← 0x00B20000
+```
+
+### 8.2 AMF 为什么走不通（实测证据，不是猜）
+1. **vtable 槽位对不上**：`enc-probe2.exe ver` 逐个槽试 `GetAMFVersion`，
+   slot3 返回非零、slot4~6 返回 0 但写出来的是**指针值**（如 1888706528），
+   说明 AMF 1.4.36 的 `AMFFactory` 布局**不是**我假设的 `[QI,AddRef,Release,CreateComponent,...]`。
+2. `System32` 里**只有 `amfrt64.dll`（144KB 加载器）**，没有 `amdh264enc64.dll` / `amdh265enc64.dll`。
+3. GitHub raw / jsdelivr 取 AMF 头文件都失败（超时 / 403）→ **没有权威头文件就要继续猜 ABI**。
+
+结论：**手搓 AMF = 赌博**，与"不能被用户当试验品"的铁律冲突。**暂停 AMF 路线**。
+
+### 8.3 改走 Media Foundation（更稳、且一套覆盖 AMD + Intel）
+实测：**AMD 610M 的 MF 硬件 H.264 编码可用**（这是生产 ffmpeg `h264_mf` 用的同一条路）：
+
+```
+ffmpeg -f lavfi -i color=black:s=1280x720:r=60 -t 2 -pix_fmt nv12 \
+       -c:v h264_mf -hw_encoding 1 -b:v 6000k -f null -      → 退出码 0
+```
+
+| 维度 | 手搓 AMF | Media Foundation MFT |
+|---|---|---|
+| 接口文档 | 未公开、无头文件 | **微软官方文档** |
+| 覆盖 | 只 AMD | **AMD + Intel**（两家都把编码器注册成 MF 变换） |
+| 本机可测 | 只有初始化通 | **已有可用证据**（h264_mf 硬件编码成功） |
+| 包体 | ~40KB | 同样几十 KB（自己写 exe，不塞 ffmpeg） |
+| 缺口 | 需要魔改 ABI | 需要写 MFT 枚举/配置/送帧（工作量中等，但可控） |
+
+**新计划**：写 `mfenc.exe`（DXGI 抓帧 → VideoProcessor → NV12 → MF HEVC/H.264 编码 MFT），
+一套后端同时解决 AMD 与 Intel；NVIDIA 继续走现有 `nvenc.exe`（一行不改）。
+第一步是 `mf-probe.exe`：`MFTEnumEx` 列出所有视频编码器 MFT，确认**有没有 AMD/Intel 的 HEVC 编码 MFT**
+（有 → 2K HEVC 可做；没有 → AMD 只能 H.264 1080p，和现在 `h264_mf` 能力相同，就没必要自研了）。
+
+### 8.4 仍未验证的风险
+`/health` 显示 `mode=mjpeg`、`nvenc 未运行`、`viewers=0` —— 那是**没有观众时的正常空闲态**，
+不能据此判断"混合模式把 NVENC 零拷贝搞坏了"。要验证必须有一个真实观众连上再看帧率。
