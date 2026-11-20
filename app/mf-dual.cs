@@ -34,7 +34,39 @@
 //   mf-dual.exe test <W> <H> <fps> <kbps> <outPath> <seconds>
 //   例：mf-dual.exe test 1280 800 60 12000 D:\temp\a.h265 3
 //
+//   mf-dual.exe x <W> <H> <seconds> <fps> <kbps> <hevc|h264> <vbr|cbr> ws
+//   例：mf-dual.exe x 1280 800 86400 60 12000 hevc vbr ws > ws.bin
+//
 // 说明：只做原型验证，不连生产服务、不碰 8660 / capture.exe / nvenc.exe。
+//
+// ============================================================================
+// 2026-11-20 新增两个能力（本次改动）：
+//
+// ① ws 模式 —— 与 app/nvenc-dual.cs 的 ws 模式**字节级一致**，可直接接服务端：
+//    · 首帧前先写一行 init JSON（UTF-8 + '\n'），字段与顺序照抄 nvenc-dual：
+//        {"type":"h264-init","codec":"hvc1.1.6.L153.90","kind":"hevc",
+//         "sampleEntry":"hvc1","description":"<base64 hvcC>",
+//         "timescale":90000,"width":W,"height":H}
+//      HEVC 用 hvcC（VPS/SPS/PPS 三数组），H.264 用 avcC（SPS/PPS）+ avc1.PPCCLL。
+//    · 每帧：9 字节头 + 负载（与 nvenc-dual 同一行代码逻辑）
+//        ts u32BE ‖ flags u8 ‖ len u32BE       ts = 启动后经过的**微秒**（低 32 位）
+//        flags bit0 = 1 表示关键帧（HEVC 19/20、H.264 5）；参数集不进负载（只在 init 里）
+//      负载是 AVCC（4 字节大端长度前缀），Annex-B 的起始码在这里全部剥掉。
+//    · stdout 只写二进制协议；日志一律 stderr（沿用 nvenc-dual 的
+//      `Console.SetOut(Console.Error)` + `Console.OpenStandardOutput()` 做法）。
+//    · seconds 给个很大的数（如 86400）= 常驻，直到 stdin 关闭或被 kill。
+//      另外支持 stdin 收 {"key":1} → 立刻强制一个 IDR（服务端切换/丢包恢复用）。
+//
+// ② GOP = fps×2（生产硬要求，2 秒一个 IDR）：
+//    用 ICodecAPI::SetValue(CODECAPI_AVEncMPVGOPSize = fps*2) 设 MFT 的周期 IDR；
+//    若该 MFT 不支持（IsSupported 返回非 S_OK / SetValue 失败），自动退化成
+//    "每 fps*2 帧主动强制一个 IDR"（ICodecAPI AVEncVideoForceKeyFrame），保证间隔仍是 2 秒。
+//    test 模式同样生效，所以 `test` 出的 .h265 可以直接扫 NAL 验证 IRAP 间隔。
+//    可选参数：--gop-seconds N（默认 2）。
+//
+// 不变的东西：适配器选择（有显示输出 + DuplicateOutput 成功）、MFT 选型顺延、
+// 双 staging 回读、GPU VideoProcessor 缩放、test 模式的 Annex-B 文件输出。
+// ============================================================================
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -115,6 +147,24 @@ internal static class MfDual
 
     private static readonly Guid MFVideoFormat_NV12 = new Guid("3231564E-0000-0010-8000-00AA00389B71");
     private static readonly Guid MFVideoFormat_HEVC = FourCC("HEVC");
+    private static readonly Guid MFVideoFormat_H264 = FourCC("H264");
+
+    // ---- ICodecAPI（GOP 控制 + 强制 IDR）----
+    // 槽位：0-2 IUnknown，3 IsSupported，4 IsModifiable，5 GetParameterRange，6 GetParameterValues，
+    //       7 GetDefaultValue，8 GetValue，9 SetValue，10 RegisterForEvent …
+    private const int C_IS_SUPPORTED = 3;
+    private const int C_GET_VALUE = 8;
+    private const int C_SET_VALUE = 9;
+    private const short VT_UI4 = 19;
+    private const short VT_BOOL = 11;
+
+    private static readonly Guid IID_ICodecAPI = new Guid("901DB4C7-31CE-41A2-85DC-8FA0BF41B8DA");
+    // CODECAPI_AVEncMPVGOPSize：周期 IDR 间隔（单位 = 帧）
+    private static readonly Guid CODECAPI_AVEncMPVGOPSize = new Guid("95F31B26-95A4-41AA-9303-246A7FC6EEF1");
+    // CODECAPI_AVEncVideoForceKeyFrame：让"下一帧"成为关键帧
+    private static readonly Guid CODECAPI_AVEncVideoForceKeyFrame = new Guid("398C1B98-08D5-475A-9EF2-267548C0B8E8");
+    // CODECAPI_AVEncCommonRateControlMode：0=CBR 2=UnconstrainedVBR
+    private static readonly Guid CODECAPI_AVEncCommonRateControlMode = new Guid("1C0608E9-370C-4710-8A58-CB6181C42423");
 
     private static Guid FourCC(string cc)
     {
@@ -194,6 +244,12 @@ internal static class MfDual
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetSampleTimeFn(IntPtr self, long t);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetSampleDurationFn(IntPtr self, long d);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int ConvertToContiguousBufferFn(IntPtr self, out IntPtr buf);
+    // IUnknown::QueryInterface（槽 0） —— 从 IMFTransform 拿到 ICodecAPI
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int QueryInterfaceFn(IntPtr self, ref Guid riid, out IntPtr ppv);
+    // ICodecAPI 的三个方法（VARIANT 用裸内存传，见下面的 VariantAllocU32）
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int IsSupportedFn(IntPtr self, ref Guid api);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int SetValueVariantFn(IntPtr self, ref Guid api, IntPtr variant);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetValueVariantFn(IntPtr self, ref Guid api, IntPtr variant);
 
     // ================================================================ 通用 COM 小工具
     private static IntPtr Slot(IntPtr obj, int index)
@@ -277,11 +333,11 @@ internal static class MfDual
     // ================================================================ 选 MFT
     private sealed class Candidate { public IntPtr Ptr; public string Name; public int Score; }
 
-    private static List<Candidate> EnumHevcEncoders(out int rc)
+    private static List<Candidate> EnumEncoders(Guid subtype, out int rc)
     {
         rc = 0;
         var list = new List<Candidate>();
-        var info = new MFT_REGISTER_TYPE_INFO { guidMajorType = MFMediaType_Video, guidSubtype = MFVideoFormat_HEVC };
+        var info = new MFT_REGISTER_TYPE_INFO { guidMajorType = MFMediaType_Video, guidSubtype = subtype };
         IntPtr buf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MFT_REGISTER_TYPE_INFO)));
         IntPtr activates = IntPtr.Zero; uint count = 0;
         try
@@ -331,14 +387,20 @@ internal static class MfDual
     {
         IntPtr mt; if (MFCreateMediaType(out mt) != 0) return IntPtr.Zero;
         SetGuidAttr(mt, MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        SetGuidAttr(mt, MF_MT_SUBTYPE, MFVideoFormat_HEVC);
+        SetGuidAttr(mt, MF_MT_SUBTYPE, SubtypeOf(codecName));
         SetU32Attr(mt, MF_MT_AVG_BITRATE, (uint)bitrate);
         SetU64Attr(mt, MF_MT_FRAME_SIZE, ((ulong)(uint)w << 32) | (uint)h);
         SetU64Attr(mt, MF_MT_FRAME_RATE, ((ulong)(uint)fps << 32) | 1u);
         SetU32Attr(mt, MF_MT_INTERLACE_MODE, 2);
         SetU64Attr(mt, MF_MT_PIXEL_ASPECT_RATIO, (1UL << 32) | 1UL);
-        if (withProfile) SetU32Attr(mt, MF_MT_MPEG2_PROFILE, 1);   // eAVEncH265VProfile_Main_420_8
+        // HEVC: eAVEncH265VProfile_Main_420_8 = 1（H.264 的 profile 取值不同，这里不硬塞）
+        if (withProfile && codecName != "h264") SetU32Attr(mt, MF_MT_MPEG2_PROFILE, 1);
         return mt;
+    }
+
+    private static Guid SubtypeOf(string codec)
+    {
+        return codec == "h264" ? MFVideoFormat_H264 : MFVideoFormat_HEVC;
     }
 
     private static IntPtr BuildInType(int w, int h, int fps)
@@ -384,10 +446,59 @@ internal static class MfDual
     private static FileStream outFile;
     private static readonly byte[] StartCode4 = new byte[] { 0, 0, 0, 1 };
 
+    // ---- 模式 / ws 协议状态（2026-11-20）----
+    private static bool wsMode;                 // true = ws 模式（stdout 出协议）
+    private static bool cbrMode;                // <vbr|cbr>（只在 cbr 时显式设码控模式）
+    private static string codecName = "hevc";   // hevc | h264
+    private static Stream wsOut;                // 真 stdout（Console.SetOut 之后 OpenStandardOutput 仍是真句柄）
+    private static bool wsInitSent;             // init JSON 是否已写
+    private static string wsInitJson = "";      // 报告用（不含 description 正文）
+    private static long wsInitBytes;            // init 那一行占的字节数
+    private static byte[] psVps, psSps, psPps;  // 从码流里抓到的参数集（NALU 含头部）
+    private static byte[] wsAvccBuf = new byte[1 << 20];
+    // ts：喂进去时按输入顺序记账（µs），取输出时按顺序取 → 时间戳 = 真实时刻（nvenc-dual 同口径）。
+    // 用 List + 读指针而不是 Queue：丢帧（MF_E_NOTACCEPTING 超预算）时要把"最后一条"撤掉，
+    // Queue 只能从头删，会把顺序搞错。
+    private static readonly List<long> tsList = new List<long>();
+    private static int tsHead;
+
+    private static void TsPush(long ts) { tsList.Add(ts); }
+
+    private static long TsPop()
+    {
+        long now = (LoopSw != null ? LoopSw.Elapsed.Ticks : RunSw.Elapsed.Ticks) / 10;
+        if (tsHead >= tsList.Count) return now;
+        long v = tsList[tsHead++];
+        if (tsHead > 8192) { tsList.RemoveRange(0, tsHead); tsHead = 0; }
+        return v;
+    }
+
+    private static void TsDropLast()
+    {
+        if (tsList.Count > tsHead) tsList.RemoveAt(tsList.Count - 1);
+    }
+
+    // ---- GOP 控制（2026-11-20）----
+    private static IntPtr codecApi = IntPtr.Zero;
+    private static int gopFrames;               // fps * gopSeconds（默认 fps*2）
+    private static double gopSeconds = 2.0;
+    private static bool gopByCodecApi;          // true = GOPSize 设置成功；false = 退化到周期性强制 IDR
+    private static volatile bool forceKeyNext;  // stdin {"key":1} 或周期强制
+    private static int feedIndex;               // 已成功喂入的帧号（强制 IDR 的位置判据）
+    private static long wsKeyForceOk, wsKeyForceFail;
+
     // 统计
     private static long encFrames, encBytes, firstFrameBytes, keyFrames, outSoft;
     private static long capGrabbed, dupFrames;
     private static long notAccept, notAcceptRetry, drops;   // 异步 MFT 的忙/重试/丢帧计数
+    // ws 模式 / GOP 实测（本次新增）
+    private static long wsFrames, wsKeyFrames, wsBytes;
+    private static long outFrameIdx;                        // 输出序号（1 起）
+    private static readonly List<long> irapAt = new List<long>();   // 每个 IRAP 是第几帧（输出序号）
+    private static volatile bool stdInClosed;               // stdin 关闭 = 该收尾了
+    private static double stdinEofAt = -1;                  // EOF 发生的时刻（秒）
+    private static readonly Stopwatch RunSw = Stopwatch.StartNew();
+    private static Stopwatch LoopSw;                        // 主循环的 sw（ts 的时间基准，和 nvenc-dual 一致）
 
     // ================================================================ DXGI：选"有显示输出"的适配器
     // 判据（不用写死索引）：EnumOutputs(0) 拿得到输出 **且** DuplicateOutput 成功。
@@ -426,7 +537,22 @@ internal static class MfDual
 
                     d = new SharpDX.Direct3D11.Device(a, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
                     try { dp = o1.DuplicateOutput(d); }
-                    catch (Exception ex) { L("      该适配器 DuplicateOutput 失败: " + ex.Message); continue; }
+                    catch (Exception ex)
+                    {
+                        // 生产正在跑零拷贝（2368x1480@90）时，DuplicateOutput 可能报"已被占用"
+                        // （E_ACCESSDENIED / 0x80070005）。按约定：**报错并停止，不反复重试**。
+                        int hrc = 0;
+                        try { hrc = Marshal.GetHRForException(ex); } catch { }
+                        if (hrc == unchecked((int)0x80070005) || ex.Message.IndexOf("already", StringComparison.OrdinalIgnoreCase) >= 0
+                            || ex.Message.IndexOf("access is denied", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            L("!! DuplicateOutput 被拒绝（HRESULT=" + Hr(hrc) + "）= 桌面复制已被占用/无权限。");
+                            L("!! 可能是生产 capture 正在抓同一块桌面。按约定停止，不重试。");
+                            return false;
+                        }
+                        L("      该适配器 DuplicateOutput 失败: " + ex.Message);
+                        continue;
+                    }
 
                     dup = dp; dp = null;
                     dev = d; d = null;
@@ -560,6 +686,10 @@ internal static class MfDual
             Release(attrs);
         }
 
+        // ★ GOP 必须在这里设（SetOutputType 之前）：MF 编码器通常在提交输出类型时就把 CODECAPI
+        //   配置快照下来，之后再 SetValue 会返回 S_OK 但被静默忽略（实测回读仍是默认 60 帧）。
+        CodecApiInitEarly();
+
         // 先输出后输入（MF 的顺序要求）
         IntPtr outType = BuildOutType(outW, outH, targetFps, kbps * 1000, true);
         int rcOut = Fn<SetTypeFn>(transform, T_SET_OUTPUT_TYPE)(transform, 0, outType, 0);
@@ -570,7 +700,7 @@ internal static class MfDual
             rcOut = Fn<SetTypeFn>(transform, T_SET_OUTPUT_TYPE)(transform, 0, outType, 0);
         }
         Release(outType);
-        L("  SetOutputType(HEVC/" + outW + "x" + outH + "@" + targetFps + " " + kbps + "kbps) rc=" + Hr(rcOut));
+        L("  SetOutputType(" + codecName.ToUpperInvariant() + "/" + outW + "x" + outH + "@" + targetFps + " " + kbps + "kbps) rc=" + Hr(rcOut));
         if (rcOut != 0) return false;
 
         IntPtr inType = BuildInType(outW, outH, targetFps);
@@ -592,7 +722,150 @@ internal static class MfDual
 
         Fn<ProcessMessageFn>(transform, T_PROCESS_MESSAGE)(transform, MSG_NOTIFY_BEGIN_STREAMING, IntPtr.Zero);
         Fn<ProcessMessageFn>(transform, T_PROCESS_MESSAGE)(transform, MSG_NOTIFY_START_OF_STREAM, IntPtr.Zero);
+
+        // GOP 相关设置分两段：
+        //   early（在 SetOutputType **之前**，见本函数开头）—— 多数 MF 编码器在这一步就把
+        //        CODECAPI 快照进配置，之后再 SetValue 会被静默忽略（2026-11-20 实测踩到）。
+        //   late（流已启动、第一帧之前）—— 少数 MFT 只认这里；顺手再确认一次回读。
+        CodecApiSetGop("late");
+        CodecApiSetRateControl();
         return true;
+    }
+
+    // ================================================================ ICodecAPI：GOP = fps*2
+    private static IntPtr VariantAllocU32(uint v)
+    {
+        // VARIANT 在 x64 上是 24 字节：vt 在 +0（VARTYPE=2 字节），联合体按 8 字节对齐 → 数据在 +8
+        IntPtr p = Marshal.AllocHGlobal(32);
+        for (int i = 0; i < 32; i++) Marshal.WriteByte(p, i, 0);
+        Marshal.WriteInt16(p, 0, VT_UI4);
+        Marshal.WriteInt32(p, 8, unchecked((int)v));
+        return p;
+    }
+
+    private static IntPtr VariantAllocBool(bool v)
+    {
+        IntPtr p = Marshal.AllocHGlobal(32);
+        for (int i = 0; i < 32; i++) Marshal.WriteByte(p, i, 0);
+        Marshal.WriteInt16(p, 0, VT_BOOL);
+        Marshal.WriteInt16(p, 8, v ? (short)-1 : (short)0);   // VARIANT_TRUE = -1
+        return p;
+    }
+
+    private static bool VariantReadU32(IntPtr p, out uint v)
+    {
+        v = 0;
+        short vt = Marshal.ReadInt16(p, 0);
+        if (vt == VT_UI4) { v = unchecked((uint)Marshal.ReadInt32(p, 8)); return true; }
+        if (vt == VT_BOOL) { v = unchecked((uint)Marshal.ReadInt16(p, 8)); return true; }
+        if (vt == 3 /*VT_I4*/) { v = unchecked((uint)Marshal.ReadInt32(p, 8)); return true; }
+        return false;
+    }
+
+    private static bool CodecApiSupported(Guid api, out int rc)
+    {
+        rc = -1;
+        if (codecApi == IntPtr.Zero) return false;
+        Guid g = api;
+        rc = Fn<IsSupportedFn>(codecApi, C_IS_SUPPORTED)(codecApi, ref g);
+        return rc == 0;
+    }
+
+    private static int CodecApiSetU32(Guid api, uint val, out bool readBack, out uint backVal)
+    {
+        readBack = false; backVal = 0;
+        if (codecApi == IntPtr.Zero) return unchecked((int)0x80004005);   // E_FAIL
+        Guid g = api;
+        IntPtr v = VariantAllocU32(val);
+        IntPtr rv = VariantAllocU32(0);
+        try
+        {
+            int rc = Fn<SetValueVariantFn>(codecApi, C_SET_VALUE)(codecApi, ref g, v);
+            if (rc == 0)
+            {
+                int rcGet = Fn<GetValueVariantFn>(codecApi, C_GET_VALUE)(codecApi, ref g, rv);
+                if (rcGet == 0) readBack = VariantReadU32(rv, out backVal);
+            }
+            return rc;
+        }
+        finally { Marshal.FreeHGlobal(v); Marshal.FreeHGlobal(rv); }
+    }
+
+    private static void CodecApiInitEarly()
+    {
+        Guid riid = IID_ICodecAPI;
+        IntPtr p;
+        int rcQi;
+        try { rcQi = Fn<QueryInterfaceFn>(transform, 0)(transform, ref riid, out p); }
+        catch (Exception ex) { L("  QI(ICodecAPI) 异常: " + ex.GetType().Name); rcQi = -1; p = IntPtr.Zero; }
+        if (rcQi != 0 || p == IntPtr.Zero)
+        {
+            L("  QI(ICodecAPI) rc=" + Hr(rcQi) + " → 拿不到 ICodecAPI，GOP 尽力而为（见报告回读值）");
+            codecApi = IntPtr.Zero;
+            return;
+        }
+        codecApi = p;
+        CodecApiSetGop("early");
+        // 强制 IDR 能力（周期兜底 + stdin {"key":1} 都用它；有的 MFT 直接 E_NOTIMPL）
+        int fkRc;
+        bool fkSup = CodecApiSupported(CODECAPI_AVEncVideoForceKeyFrame, out fkRc);
+        L("  IsSupported(AVEncVideoForceKeyFrame) rc=" + Hr(fkRc) + (fkSup ? "（支持）" : "（不支持）"));
+    }
+
+    // 设 GOPSize 并**回读**。rc==0 不代表生效 —— 2026-11-20 实测 NVIDIA HEVC MFT：
+    // SetValue(GOPSize=120) 返回 S_OK，回读却是 60（默认 1 秒）→ 只有回读值可信。
+    private static void CodecApiSetGop(string when)
+    {
+        if (codecApi == IntPtr.Zero) return;
+        int supRc;
+        bool sup = CodecApiSupported(CODECAPI_AVEncMPVGOPSize, out supRc);
+        if (!sup)
+        {
+            L("  [" + when + "] IsSupported(GOPSize) rc=" + Hr(supRc) + "（不支持）");
+            return;
+        }
+        bool back; uint backVal;
+        int rcSet = CodecApiSetU32(CODECAPI_AVEncMPVGOPSize, (uint)gopFrames, out back, out backVal);
+        bool ok = (rcSet == 0) && (!back || backVal == (uint)gopFrames);
+        L("  [" + when + "] SetValue(GOPSize=" + gopFrames + " = " + gopSeconds.ToString("F1") + "s@" + targetFps
+          + "fps) rc=" + Hr(rcSet) + "  回读=" + (back ? backVal.ToString() : "?")
+          + (ok ? "  ✔ 生效" : "  ✘ 未生效（返回成功但没采纳）"));
+        if (ok) gopByCodecApi = true;
+        else if (when == "late")
+            L("  → GOPSize 最终未生效；退化为每 " + gopFrames + " 帧强制 IDR（若 ForceKeyFrame 也不支持，则间隔由 MFT 默认决定）");
+    }
+
+    // 码控模式：只在 cbr 时显式设（vbr 保持 MFT 默认，避免 UnconstrainedVBR 吐巨帧 → 队头阻塞）
+    private static void CodecApiSetRateControl()
+    {
+        if (!cbrMode || codecApi == IntPtr.Zero) return;
+        int rcv;
+        bool sup = CodecApiSupported(CODECAPI_AVEncCommonRateControlMode, out rcv);
+        if (!sup) { L("  IsSupported(RateControlMode) rc=" + Hr(rcv) + " → 保持 MFT 默认码控"); return; }
+        bool back; uint backVal;
+        int rcSet = CodecApiSetU32(CODECAPI_AVEncCommonRateControlMode, 0, out back, out backVal);   // 0 = CBR
+        L("  SetValue(RateControlMode=CBR/0) rc=" + Hr(rcSet) + (back ? "  回读=" + backVal : ""));
+    }
+
+    // 让"下一帧"成为 IDR。VT_UI4=1 是文档口径，个别 MFT 只吃 VT_BOOL，两种都试。
+    private static bool ForceKeyFrame()
+    {
+        if (codecApi == IntPtr.Zero) return false;
+        Guid g = CODECAPI_AVEncVideoForceKeyFrame;
+        IntPtr v = VariantAllocU32(1);
+        try
+        {
+            int rc = Fn<SetValueVariantFn>(codecApi, C_SET_VALUE)(codecApi, ref g, v);
+            if (rc == 0) return true;
+        }
+        finally { Marshal.FreeHGlobal(v); }
+        IntPtr b = VariantAllocBool(true);
+        try
+        {
+            int rc = Fn<SetValueVariantFn>(codecApi, C_SET_VALUE)(codecApi, ref g, b);
+            return rc == 0;
+        }
+        finally { Marshal.FreeHGlobal(b); }
     }
 
     // ================================================================ 抓帧 + 缩放（GPU）
@@ -813,10 +1086,26 @@ internal static class MfDual
                 Marshal.Copy(p, frameBuf, 0, n);
                 long before = encBytes;
                 bool isKey;
-                WriteAnnexB(frameBuf, n, out isKey);
-                encFrames++;
-                if (encFrames == 1) firstFrameBytes = encBytes - before;
-                if (isKey) keyFrames++;
+                outFrameIdx++;
+                // ts = 喂这帧时的真实时刻（µs），由 tsList 与输入顺序对齐（与 nvenc-dual 同口径）
+                long ts = TsPop();
+                if (wsMode)
+                {
+                    byte[] avcc = AnnexBToAvcc(frameBuf, n, out isKey);
+                    encFrames++;
+                    encBytes += avcc.Length;
+                    if (encFrames == 1) firstFrameBytes = avcc.Length;
+                    if (isKey) keyFrames++;
+                    EmitWsFrame(avcc, ts, isKey);
+                }
+                else
+                {
+                    WriteAnnexB(frameBuf, n, out isKey);
+                    encFrames++;
+                    if (encFrames == 1) firstFrameBytes = encBytes - before;
+                    if (isKey) keyFrames++;
+                }
+                if (isKey) irapAt.Add(outFrameIdx);
             }
             finally { Fn<UnlockFn>(cb, B_UNLOCK)(cb); }
         }
@@ -871,28 +1160,319 @@ internal static class MfDual
         return false;
     }
 
+    // ================================================================ ws 模式：Annex-B → AVCC
+    // 这一段**照抄 app/nvenc-dual.cs 的 AnnexBToAvcc / BuildHvcC / BuildAvcC / EmitFrame**：
+    // 服务端（screen-server.mjs h264AttachNative）解析的是同一套字节，字段/顺序/位定义不许改。
+    private static Stream WsOut()
+    {
+        if (wsOut == null) wsOut = Console.OpenStandardOutput();
+        return wsOut;
+    }
+
+    // 返回 AVCC（4 字节大端长度前缀）；同时更新 psVps/psSps/psPps 与 isKey。
+    // 注意：参数集 NAL **不进** AVCC（只在 init 的 hvcC/avcC 里），这一点和 nvenc-dual 完全一致。
+    private static byte[] AnnexBToAvcc(byte[] data, int dataLen, out bool isKey)
+    {
+        isKey = false;
+        bool h264 = (codecName == "h264");
+        // 先收集 NAL 的偏移/长度，不分配一堆小数组
+        int cap = 256;
+        int[] offs = new int[cap];
+        int[] lens = new int[cap];
+        int cnt = 0;
+        int i = 0;
+        while (i < dataLen - 3)
+        {
+            int start = -1, hdr = 0;
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) { start = i; hdr = 3; }
+            else if (i + 3 < dataLen && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) { start = i; hdr = 4; }
+            if (start < 0) { i++; continue; }
+            int nalStart = start + hdr;
+            if (nalStart >= dataLen) break;
+            int type = h264 ? (data[nalStart] & 0x1F) : ((data[nalStart] >> 1) & 0x3F);
+            int next = dataLen;
+            for (int j = nalStart + 1; j < dataLen - 2; j++)
+            {
+                if (data[j] == 0 && data[j + 1] == 0
+                    && (data[j + 2] == 1 || (data[j + 2] == 0 && j + 3 < dataLen && data[j + 3] == 1)))
+                { next = j; break; }
+            }
+            int len = next - nalStart;
+            if (len > 0)
+            {
+                bool isPs = h264 ? (type == 7 || type == 8) : (type == 32 || type == 33 || type == 34);
+                if (isPs)
+                {
+                    byte[] nal = new byte[len];
+                    Array.Copy(data, nalStart, nal, 0, len);
+                    if (h264)
+                    {
+                        if (type == 7) psSps = nal; else psPps = nal;
+                    }
+                    else
+                    {
+                        if (type == 32) psVps = nal;
+                        else if (type == 33) psSps = nal;
+                        else psPps = nal;
+                    }
+                }
+                else
+                {
+                    if (h264) { if (type == 5) isKey = true; }
+                    else { if (type == 19 || type == 20) isKey = true; }
+                    if (cnt == cap)
+                    {
+                        cap *= 2;
+                        int[] o2 = new int[cap]; Array.Copy(offs, o2, cnt); offs = o2;
+                        int[] l2 = new int[cap]; Array.Copy(lens, l2, cnt); lens = l2;
+                    }
+                    offs[cnt] = nalStart; lens[cnt] = len; cnt++;
+                }
+            }
+            i = next;
+        }
+        int total = 0;
+        for (int k = 0; k < cnt; k++) total += 4 + lens[k];
+        if (total == 0) return new byte[0];
+        if (wsAvccBuf.Length < total) wsAvccBuf = new byte[total + 4096];
+        int o = 0;
+        for (int k = 0; k < cnt; k++)
+        {
+            int len = lens[k];
+            wsAvccBuf[o] = (byte)(len >> 24); wsAvccBuf[o + 1] = (byte)(len >> 16);
+            wsAvccBuf[o + 2] = (byte)(len >> 8); wsAvccBuf[o + 3] = (byte)len;
+            o += 4;
+            Array.Copy(data, offs[k], wsAvccBuf, o, len);
+            o += len;
+        }
+        byte[] result = new byte[total];
+        Array.Copy(wsAvccBuf, result, total);
+        return result;
+    }
+
+    private static void WriteArray(MemoryStream ms, int nalType, byte[] nal)
+    {
+        ms.WriteByte((byte)(0x80 | nalType));
+        ms.WriteByte(0x00); ms.WriteByte(0x01);
+        ms.WriteByte((byte)(nal.Length >> 8)); ms.WriteByte((byte)(nal.Length & 0xFF));
+        ms.Write(nal, 0, nal.Length);
+    }
+
+    // HEVCDecoderConfigurationRecord（hvcC）—— 构造方式与 nvenc-dual.cs 的 BuildHvcC 逐字节一致
+    private static byte[] BuildHvcC()
+    {
+        byte[] s = psSps;
+        if (s == null || s.Length < 16 || psVps == null || psPps == null) return null;
+        int p = 2;   // SPS 含 2 字节 NAL 头
+        byte profByte = s[p + 1];
+        int profileSpace = (profByte >> 6) & 3;
+        int tierFlag = (profByte >> 5) & 1;
+        int profileIdc = profByte & 0x1F;
+        byte[] compat = new byte[4]; Array.Copy(s, p + 2, compat, 0, 4);
+        byte[] constraint = new byte[6]; Array.Copy(s, p + 6, constraint, 0, 6);
+        byte levelIdc = s[p + 12];
+
+        var ms = new MemoryStream();
+        ms.WriteByte(1);
+        ms.WriteByte((byte)((profileSpace << 6) | (tierFlag << 5) | profileIdc));
+        ms.Write(compat, 0, 4);
+        ms.Write(constraint, 0, 6);
+        ms.WriteByte(levelIdc);
+        ms.WriteByte(0xF0); ms.WriteByte(0x00);        // min_spatial_segmentation_idc = 0
+        ms.WriteByte(0xFC);                             // parallelismType = 0
+        ms.WriteByte(0xFD);                             // chromaFormat = 1 (420)
+        ms.WriteByte(0xF8);                             // bitDepthLuma = 8
+        ms.WriteByte(0xF8);                             // bitDepthChroma = 8
+        ms.WriteByte(0x00); ms.WriteByte(0x00);         // avgFrameRate
+        ms.WriteByte(0x0F);                             // numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
+        ms.WriteByte(3);                                // numOfArrays
+        WriteArray(ms, 32, psVps);
+        WriteArray(ms, 33, psSps);
+        WriteArray(ms, 34, psPps);
+        return ms.ToArray();
+    }
+
+    // AVCDecoderConfigurationRecord（avcC）—— 与 nvenc-dual.cs 的 BuildAvcC 逐字节一致
+    private static byte[] BuildAvcC()
+    {
+        byte[] s = psSps, p = psPps;
+        if (s == null || p == null || s.Length < 4) return null;
+        var ms = new MemoryStream();
+        ms.WriteByte(1);                    // configurationVersion
+        ms.WriteByte(s[1]);                 // AVCProfileIndication
+        ms.WriteByte(s[2]);                 // profile_compatibility
+        ms.WriteByte(s[3]);                 // AVCLevelIndication
+        ms.WriteByte(0xFF);                 // reserved(6) + lengthSizeMinusOne=3
+        ms.WriteByte(0xE1);                 // reserved(3) + numOfSequenceParameterSets=1
+        ms.WriteByte((byte)(s.Length >> 8)); ms.WriteByte((byte)s.Length);
+        ms.Write(s, 0, s.Length);
+        ms.WriteByte(1);                    // numOfPictureParameterSets
+        ms.WriteByte((byte)(p.Length >> 8)); ms.WriteByte((byte)p.Length);
+        ms.Write(p, 0, p.Length);
+        return ms.ToArray();
+    }
+
+    private static string AvcCodecString()
+    {
+        byte[] s = psSps;
+        if (s == null || s.Length < 4) return "avc1.42E01E";
+        return "avc1." + s[1].ToString("X2") + s[2].ToString("X2") + s[3].ToString("X2");
+    }
+
+    // 写一行 init JSON（字段名/顺序/取值与 nvenc-dual.cs 的 EmitFrame 单路分支完全一致）
+    private static void EmitWsInit()
+    {
+        bool h264 = (codecName == "h264");
+        if (h264) { if (psSps == null || psPps == null) return; }
+        else { if (psVps == null || psSps == null || psPps == null) return; }
+        byte[] desc = h264 ? BuildAvcC() : BuildHvcC();
+        if (desc == null) { L("    [ws] 参数集不完整，init 构造失败（desc=null）"); return; }
+        string json = "{\"type\":\"h264-init\",\"codec\":\"" + (h264 ? AvcCodecString() : "hvc1.1.6.L153.90")
+            + "\",\"kind\":\"" + (h264 ? "h264" : "hevc") + "\",\"sampleEntry\":\"" + (h264 ? "avc1" : "hvc1")
+            + "\",\"description\":\"" + Convert.ToBase64String(desc)
+            + "\",\"timescale\":90000,\"width\":" + outW + ",\"height\":" + outH + "}\n";
+        byte[] jb = Encoding.UTF8.GetBytes(json);
+        WsOut().Write(jb, 0, jb.Length);
+        WsOut().Flush();
+        wsInitSent = true;
+        wsInitBytes = jb.Length;
+        wsInitJson = "{\"type\":\"h264-init\",\"codec\":\"" + (h264 ? AvcCodecString() : "hvc1.1.6.L153.90")
+            + "\",\"kind\":\"" + (h264 ? "h264" : "hevc") + "\",\"sampleEntry\":\"" + (h264 ? "avc1" : "hvc1")
+            + "\",\"description\":\"<base64 " + desc.Length + "B>\",\"timescale\":90000,\"width\":" + outW
+            + ",\"height\":" + outH + "}";
+        L("[ws] init 已写 stdout（" + jb.Length + "B）: " + wsInitJson);
+    }
+
+    // 一帧：9 字节头 + AVCC 负载（ts u32BE | flags u8 | len u32BE）
+    private static void EmitWsFrame(byte[] avcc, long ts, bool key)
+    {
+        if (avcc.Length == 0) return;
+        if (!wsInitSent) EmitWsInit();
+        if (!wsInitSent) return;    // 参数集还没齐，这帧先不发（nvenc-dual 同样处理）
+        byte[] head = new byte[9];
+        head[0] = (byte)(ts >> 24); head[1] = (byte)(ts >> 16); head[2] = (byte)(ts >> 8); head[3] = (byte)ts;
+        head[4] = (byte)(key ? 1 : 0);
+        head[5] = (byte)(avcc.Length >> 24); head[6] = (byte)(avcc.Length >> 16);
+        head[7] = (byte)(avcc.Length >> 8); head[8] = (byte)avcc.Length;
+        WsOut().Write(head, 0, 9);
+        WsOut().Write(avcc, 0, avcc.Length);
+        WsOut().Flush();
+        wsFrames++;
+        wsBytes += avcc.Length;
+        if (key) wsKeyFrames++;
+    }
+
+    // ================================================================ stdin：常驻 + 控制
+    // 生产用法：服务端 spawn 时给管道 stdin，服务端一关管道我们就该退出（常驻语义）。
+    // 手工 `mf-dual.exe x ... > ws.bin` 时 stdin 常常一启动就是 EOF（不是终端），
+    // 所以"启动 1.5 秒内就 EOF"按"没接管道"处理，继续常驻到 seconds 到 / 被 kill。
+    private static void StartStdinWatcher()
+    {
+        var th = new Thread(() =>
+        {
+            try
+            {
+                var sr = new StreamReader(Console.OpenStandardInput());
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+                    if (line.IndexOf("\"key\"", StringComparison.Ordinal) >= 0)
+                    {
+                        forceKeyNext = true;
+                        Console.Error.WriteLine("[stdin] 收到 IDR 请求");
+                        continue;
+                    }
+                    // 服务端还会发 {"kbps":..,"fps":..} / {"s2on":..}：mf-dual 暂不支持热改，
+                    // 只记一行日志，不退出（不能因为一条控制消息把画面停了）
+                    Console.Error.WriteLine("[stdin] 忽略控制: " + line);
+                }
+            }
+            catch (Exception ex) { Console.Error.WriteLine("[stdin] watcher: " + ex.GetType().Name + ": " + ex.Message); }
+            stdinEofAt = RunSw.Elapsed.TotalSeconds;
+            if (stdinEofAt < 1.5)
+            {
+                Console.Error.WriteLine("[stdin] 启动即 EOF（没有接管道）→ 按常驻处理，直到 seconds 到或被 kill");
+                return;
+            }
+            Console.Error.WriteLine("[stdin] 管道关闭（t=" + stdinEofAt.ToString("F1") + "s）→ 收尾退出");
+            stdInClosed = true;
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
     // ================================================================ Main
     private static int Main(string[] args)
     {
-        if (args.Length < 7 || args[0] != "test")
+        if (args.Length < 7 || (args[0] != "test" && args[0] != "x"))
         {
-            Console.WriteLine("usage: mf-dual.exe test <W> <H> <fps> <kbps> <outPath> <seconds>");
+            Console.WriteLine("usage:");
+            Console.WriteLine("  mf-dual.exe test <W> <H> <fps> <kbps> <outPath> <seconds>   # Annex-B 写文件");
+            Console.WriteLine("  mf-dual.exe x <W> <H> <seconds> <fps> <kbps> <hevc|h264> <vbr|cbr> ws [--gop-seconds 2]");
             return 2;
         }
-        outW = int.Parse(args[1]);
-        outH = int.Parse(args[2]);
-        targetFps = int.Parse(args[3]);
-        kbps = int.Parse(args[4]);
-        string outPath = args[5];
-        double seconds = double.Parse(args[6]);
+        wsMode = (args[0] == "x");
+        string outPath = null;
+        double seconds;
+        if (wsMode)
+        {
+            // x <W> <H> <seconds> <fps> <kbps> <hevc|h264> <vbr|cbr> ws
+            if (args.Length < 9 || args[8] != "ws")
+            {
+                Console.WriteLine("usage: mf-dual.exe x <W> <H> <seconds> <fps> <kbps> <hevc|h264> <vbr|cbr> ws");
+                return 2;
+            }
+            outW = int.Parse(args[1]);
+            outH = int.Parse(args[2]);
+            seconds = double.Parse(args[3]);
+            targetFps = int.Parse(args[4]);
+            kbps = int.Parse(args[5]);
+            codecName = args[6].ToLowerInvariant();
+            if (codecName != "h264") codecName = "hevc";
+            cbrMode = (args[7].ToLowerInvariant() == "cbr");
+        }
+        else
+        {
+            outW = int.Parse(args[1]);
+            outH = int.Parse(args[2]);
+            targetFps = int.Parse(args[3]);
+            kbps = int.Parse(args[4]);
+            outPath = args[5];
+            seconds = double.Parse(args[6]);
+        }
         if (seconds <= 0) seconds = 3;
 
-        try { timeBeginPeriod(1); } catch { }
-        try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }   // 拿物理像素（2560x1600），不是 DPI 缩放后的 1707x1067
+        // 可选 --gop-seconds N（也接受 --gop-seconds=N）；默认 2 秒（生产硬要求）
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == null) continue;
+            if (args[i] == "--gop-seconds" && i + 1 < args.Length)
+            {
+                try { gopSeconds = double.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture); } catch { }
+            }
+            else if (args[i].StartsWith("--gop-seconds="))
+            {
+                try { gopSeconds = double.Parse(args[i].Substring(14), System.Globalization.CultureInfo.InvariantCulture); } catch { }
+            }
+        }
+        if (gopSeconds <= 0) gopSeconds = 2.0;
+        gopFrames = (int)Math.Round(targetFps * gopSeconds);
+        if (gopFrames < 1) gopFrames = 1;
 
-        L("=== mf-dual: DXGI -> VideoProcessor(NV12) -> MF HEVC 硬编 ===");
+        try { timeBeginPeriod(1); } catch { }
+        // ws 模式：stdout 只许放二进制协议，所有日志一律 stderr（与 nvenc-dual.cs 同一做法）
+        if (wsMode) { try { Console.SetOut(Console.Error); } catch { } }
+        try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }   // 拿物理像素（2560x1600），不是 DPI 缩放后的 1707x1067
+        if (wsMode) StartStdinWatcher();   // 早启动：EOF 的"1.5 秒宽限"要从进程启动算
+
+        L("=== mf-dual: DXGI -> VideoProcessor(NV12) -> MF " + codecName.ToUpperInvariant() + " 硬编 ===");
+        L("mode " + (wsMode ? "ws（stdout 只放二进制协议，日志全部 stderr）" : "test（Annex-B 写文件）"));
         L("time " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-        L("目标 " + outW + "x" + outH + "@" + targetFps + " " + kbps + "kbps " + seconds.ToString("F1") + "s → " + outPath);
+        L("目标 " + outW + "x" + outH + "@" + targetFps + " " + kbps + "kbps " + seconds.ToString("F1") + "s"
+          + (wsMode ? "" : " → " + outPath));
+        L("gop " + gopFrames + " 帧 = " + gopSeconds.ToString("F2") + "s（ICodecAPI GOPSize，失败则周期强制 IDR）");
 
         int rcMf = MFStartup(MF_VERSION, 0);
         L("MFStartup rc=" + Hr(rcMf));
@@ -903,8 +1483,8 @@ internal static class MfDual
         {
             // 1) MFT 枚举 + 选型
             int enumRc;
-            List<Candidate> all = EnumHevcEncoders(out enumRc);
-            L("MFTEnumEx(HEVC encoder) rc=" + Hr(enumRc) + " count=" + all.Count);
+            List<Candidate> all = EnumEncoders(SubtypeOf(codecName), out enumRc);
+            L("MFTEnumEx(" + codecName.ToUpperInvariant() + " encoder) rc=" + Hr(enumRc) + " count=" + all.Count);
             for (int i = 0; i < all.Count; i++) L("  [" + i + "] " + (all[i].Name ?? "(name unreadable)"));
             // 按优先级逐个**真试**：第一个能激活 + 配置成功的才是入选者。
             // （MFT 注册表里可能挂着"硬件已经不在"的编码器，例如 AMD 核显消失后的 AMDh265Encoder）
@@ -918,9 +1498,9 @@ internal static class MfDual
                 Release(transform);
                 transform = IntPtr.Zero;
             }
-            if (pick == null) { L("!! 没有可用的 HEVC 编码 MFT"); return 1; }
+            if (pick == null) { L("!! 没有可用的 " + codecName.ToUpperInvariant() + " 编码 MFT"); return 1; }
             mftName = pick.Name ?? "?";
-            L("选中 MFT = " + mftName + "（优先级 AMD > Intel > NVIDIA > Microsoft HEVC DX12，激活失败自动顺延）");
+            L("选中 MFT = " + mftName + "（优先级 AMD > Intel > NVIDIA > Microsoft 硬编，激活失败自动顺延）");
             foreach (var c in all) if (!object.ReferenceEquals(c, pick)) Release(c.Ptr);
 
             // 2) DXGI：选有显示输出的适配器
@@ -931,8 +1511,8 @@ internal static class MfDual
 
             // 4) MF 编码器已在选型循环里完成（先输出后输入）
 
-            // 5) 输出文件
-            outFile = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
+            // 5) 输出文件（test 模式才有；ws 模式的输出是 stdout）
+            if (!wsMode) outFile = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
 
             // 先把画面拿进来：桌面静止时 DuplicateOutput 不给帧，所以这里允许等一会儿
             string capErr;
@@ -944,6 +1524,7 @@ internal static class MfDual
             var proc = Process.GetCurrentProcess();
             TimeSpan cpu0 = proc.TotalProcessorTime;
             var sw = Stopwatch.StartNew();
+            LoopSw = sw;                       // ts 的时间基准（与 nvenc-dual 一样：从主循环起点算）
             int totalFrames = (int)Math.Round(targetFps * seconds);
             if (totalFrames <= 0) totalFrames = 1;
             double frameMs = 1000.0 / targetFps;
@@ -960,6 +1541,7 @@ internal static class MfDual
 
             for (int f = 0; f < totalFrames; f++)
             {
+                if (stdInClosed) { L(""); L("stdin 已关闭 → 结束常驻（第 " + fed + " 帧）"); break; }
                 double targetMs = (f + 1) * frameMs;
                 double remain = targetMs - sw.Elapsed.TotalMilliseconds;
                 if (remain > 2.0) Thread.Sleep((int)(remain - 1.0));
@@ -996,13 +1578,25 @@ internal static class MfDual
                 long t3 = sw.Elapsed.Ticks; tgDl += t3 - t1;
                 long cCapEnd = proc.TotalProcessorTime.Ticks;
 
+                // ★ 强制 IDR（2026-11-20）：
+                //   ① GOPSize 设置没生效时，按帧号周期补一个 IDR（保证 IRAP 间隔仍是 gopFrames）
+                //   ② stdin 收到 {"key":1} → 立刻补一个
+                bool wantKey = forceKeyNext || (!gopByCodecApi && gopFrames > 0 && (feedIndex % gopFrames) == 0);
+                if (wantKey)
+                {
+                    if (ForceKeyFrame()) wsKeyForceOk++; else wsKeyForceFail++;
+                    forceKeyNext = false;
+                }
+
                 int submitRc = SubmitEx(sample, out feedErr);
                 Release(sample);
                 Release(buf);
                 long t4 = sw.Elapsed.Ticks; tgMf += t4 - t3;
                 if (submitRc == 2) { fail = feedErr; break; }
                 if (submitRc == 1) { drops++; continue; }
+                TsPush(sw.Elapsed.Ticks / 10);   // µs：这帧的真实喂入时刻（nvenc-dual 同口径）
                 fed++;
+                feedIndex++;
 
                 capCpuTicks += cCapEnd - c0;
                 capWallMs += (t3 - t0) / 10000.0;
@@ -1030,7 +1624,8 @@ internal static class MfDual
                 {
                     int frc = SubmitEx(fsample, out ferr);
                     Release(fsample); Release(fbuf);
-                    if (frc == 0) fed++; else if (frc == 2) fail = ferr;
+                    if (frc == 0) { TsPush(sw.Elapsed.Ticks / 10); fed++; }
+                    else if (frc == 2) fail = ferr;
                 }
             }
 
@@ -1083,7 +1678,36 @@ internal static class MfDual
               + " unmap=" + (tg[3] / 10000.0 / nf).ToString("F2"));
             L("wall         = " + wall.ToString("F3") + "s  out_soft(E_UNEXPECTED) = " + outSoft);
             L("videoproc    = " + vpNote);
-            L("out          = " + outPath);
+
+            // ---- GOP 实测（本次新增）：IRAP 出现在第几帧、间隔多少帧/秒 ----
+            L("gop_setting  = " + gopFrames + " 帧 = " + gopSeconds.ToString("F2") + "s@"
+              + targetFps + "fps  来源=" + (gopByCodecApi ? "ICodecAPI CODECAPI_AVEncMPVGOPSize" : "周期强制 IDR（GOPSize 不可用）")
+              + "  force_key ok=" + wsKeyForceOk + " fail=" + wsKeyForceFail);
+            L("irap_frames  = [" + JoinLongs(irapAt, 40) + "]  (共 " + irapAt.Count + " 个)");
+            if (irapAt.Count >= 3)
+            {
+                var gaps = new List<long>();
+                for (int i = 2; i < irapAt.Count; i++) gaps.Add(irapAt[i] - irapAt[i - 1]);
+                long sum = 0, gmax = 0, gmin = long.MaxValue;
+                foreach (long g in gaps) { sum += g; if (g > gmax) gmax = g; if (g < gmin) gmin = g; }
+                double gavg = gaps.Count > 0 ? (double)sum / gaps.Count : 0;
+                L("irap_gap     = 平均 " + gavg.ToString("F1") + " 帧 = " + (gavg / targetFps).ToString("F3")
+                  + "s   最大 " + gmax + " 帧 = " + ((double)gmax / targetFps).ToString("F3")
+                  + "s   最小 " + gmin + " 帧   样本 " + gaps.Count + " 段（跳过第 1 段）");
+                L("  " + (gmax <= gopFrames * 1.5 ? "[PASS]" : "[FAIL]") + " 最大间隔 "
+                  + ((double)gmax / targetFps).ToString("F2") + "s vs 目标 " + gopSeconds.ToString("F2") + "s");
+            }
+            else L("irap_gap     = 样本不足（要 ≥3 个 IRAP 才能算间隔）");
+
+            if (wsMode)
+            {
+                L("ws_init      = " + wsInitBytes + "B  " + (wsInitSent ? "" : "[!! init 未发送]"));
+                L("ws_init_json = " + wsInitJson + "   ← 注意：nvenc-dual 的行**不含 fps 字段**，这里保持一致");
+                L("ws_stdout    = frames=" + wsFrames + " keys=" + wsKeyFrames + " bytes=" + wsBytes
+                  + "  avg_framesize=" + (wsFrames > 0 ? (wsBytes / wsFrames) : 0) + "B");
+                L("ws_stdout 只含二进制协议（日志已全部改到 stderr）");
+            }
+            else L("out          = " + outPath);
             if (fail != null) L("FAIL         = " + fail);
 
             bool pass = (fail == null) && encFrames > 0 && encBytes > 0 && firstFrameBytes > 0;
@@ -1106,6 +1730,18 @@ internal static class MfDual
             DumpReport();
         }
         return exit;
+    }
+
+    private static string JoinLongs(List<long> xs, int max)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < xs.Count && i < max; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(xs[i]);
+        }
+        if (xs.Count > max) sb.Append(",...");
+        return sb.ToString();
     }
 
     private static void DumpReport()

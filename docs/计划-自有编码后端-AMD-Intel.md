@@ -361,3 +361,37 @@ NAL 验证：984 NAL / 480 帧，`AUD=480`、`TRAIL_R=472`、VPS/SPS/PPS 各 8�
 **结论**：`mf-dual` **不替代** `nvenc`（在 N 卡独显上 nvenc 仍然最优，且一行不改）；
 它的价值是 (a) 给 AMD/Intel 一条自研硬编路，(b) 混合模式下把 6.82 核降到 0.23 核。
 对外表述时**不许**把"ffmpeg 的 CPU 很高"说成"我们原来很费 CPU"。
+---
+
+## 15. 2026-11-20 `mf-dual` 已具备接入条件（WS + GOP 实测）
+
+### 与 `nvenc-dual` 的协议对齐（字节级）
+init 行实拍：
+```
+{"type":"h264-init","codec":"hvc1.1.6.L153.90","kind":"hevc","sampleEntry":"hvc1",
+ "description":"<base64 109B hvcC>","timescale":90000,"width":1280,"height":800}
+```
+注意：**`nvenc-dual` 的 init 本来就没有 `fps` 字段**（服务端也不读），为字节一致没有加。
+帧头 = `ts u32BE ‖ flags u8（bit0=关键帧）‖ len u32BE`，`ts` 是经过微秒。
+
+### 实测数据
+| 模式 | 结果 |
+|---|---|
+| ws 1280×800@60 | 282 帧 / 3 关键帧 / 60.1fps；`badLen=0 badAvcc=0`、残字节 0、ts 单调 |
+| ws 2368×1480@**90** | 88.8fps、**0.34 核**（峰 0.47）、IRAP 间隔 180 帧 = **2.000s** |
+| test 2560×1600@60 | **59.3fps、0.20 核**（峰 0.27）、IRAP 间隔 120 帧 = **2.000s** |
+| stdout 洁净度 | 31 行日志全在 **stderr**，stdout 解析 100% 干净 |
+
+**服务端兼容性预演**：把 `screen-server.mjs` 的 `hevcHvcCInfo` + init 解析 + 9 字节头循环
+**原样复制**到独立脚本上跑 ws.bin → init 识别为 `hvc1.1.6.L153.90 1280x800`、sprop 解出 vps/sps/pps、
+逐帧消费干净 → **PASS**。也就是说接进服务端不需要改协议。
+
+### GOP 的关键坑（静默失效）
+用 `ICodecAPI::SetValue(CODECAPI_AVEncMPVGOPSize = fps×2)`，**必须在 `SetOutputType` 之前设**；
+之后再设会返回 **S_OK 但回读仍是 60（1 秒）**，静默失效。**判据只看回读值**（现回读 120/180）。
+
+### 剩余限制（接入时要知道）
+1. 本机 NVIDIA MFT 上 `CODECAPI_AVEncVideoForceKeyFrame = E_NOTIMPL` → "按需强制 IDR"兜底在此卡无效（AMD/Intel 未验）。
+2. stdin 的 `{kbps/fps}` 热改被忽略（只记 stderr，不断流）；`{key:1}` 在此 MFT 也无效。
+3. `cbr` 分支未实测；H.264（avcC/avc1）路径已实现但**只验了 HEVC**。
+4. 常驻语义：stdin 在启动 1.5s 内 EOF 视为"没接管道"继续常驻；真管道关闭 → 0.38s 干净退出（exit 0）。
