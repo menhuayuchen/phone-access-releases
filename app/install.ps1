@@ -123,6 +123,61 @@ function Write-BadLine {
 }
 
 # ---------------------------------------------------------------------------
+# 1.5 控制台与"别让客户以为卡死"的小工具（2026-11-20 加）
+# ---------------------------------------------------------------------------
+# 两个客户真实反馈（2026-11-20，截图里的蓝色 PowerShell 窗口）：
+#   ① "加载时容易文字重叠"：我们自己能造出来的重叠只有一个来源 —— 用 \r 原地重画进度。
+#      从现在起本安装器**不再原地重画**，所有进度都是整行输出；开窗时顺便把窗口拉宽一点
+#      （中文是双宽字符，窗口太窄会折行、行尾重影）。
+#   ② "卡死"：长步骤（复制 130 MB / 等 Tailscale 安装窗口 / 等启动脚本）原来一句话都没有，
+#      客户以为死了就关窗口。现在每 10 秒打一行"还在做…已等 N 秒"，同时写进安装日志。
+
+function Initialize-InstallConsole {
+  try {
+    $raw = $Host.UI.RawUI
+    if (-not $raw) { return }
+    try { $raw.WindowTitle = '轻屏 · 安装程序' } catch { }
+    try { Clear-Host } catch { }
+    try {
+      $cur = $raw.WindowSize
+      $maxW = [int]$raw.MaxWindowSize.Width
+      $wantW = 100
+      if ($maxW -gt 0 -and $wantW -gt $maxW) { $wantW = $maxW }
+      if ([int]$cur.Width -lt $wantW) {
+        $raw.WindowSize = New-Object System.Management.Automation.Host.Size($wantW, [int]$cur.Height)
+      }
+    } catch { }
+  } catch { }
+}
+
+# 等一个已经起来的进程；每 BeatSec 秒打一行"还在等"。
+# TimeoutSec = 0 表示不设上限（只治"看起来卡死"，不改原来的语义）。
+function Wait-ProcessWithBeat {
+  param(
+    [System.Diagnostics.Process]$Process,
+    [int]$TimeoutSec = 0,
+    [string]$What = '这一步',
+    [int]$BeatSec = 10
+  )
+  if (-not $Process) { return $true }
+  $watch = [System.Diagnostics.Stopwatch]::StartNew()
+  $nextBeat = $BeatSec
+  while ($true) {
+    try { if ($Process.HasExited) { return $true } } catch { return $true }
+    $elapsed = [int]$watch.Elapsed.TotalSeconds
+    if ($TimeoutSec -gt 0 -and $elapsed -ge $TimeoutSec) { return $false }
+    if ($elapsed -ge $nextBeat) {
+      $tail = ''
+      if ($TimeoutSec -gt 0) { $tail = '（最多等 ' + [string]$TimeoutSec + ' 秒）' }
+      Write-Host ('    [..] ' + $What + '还没结束…已等 ' + [string]$elapsed + ' 秒' + $tail) -ForegroundColor DarkGray
+      Add-Log ('[等] ' + $What + ' 已等 ' + [string]$elapsed + ' 秒')
+      $nextBeat = $elapsed + $BeatSec
+    }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
+# ---------------------------------------------------------------------------
 # 2. 路径/身份小工具
 # ---------------------------------------------------------------------------
 function Test-IsAdmin {
@@ -633,10 +688,81 @@ function Invoke-RobocopyCopy {
     $argList += '/XD'
     $argList += $excludeDirs
   }
-  $null = & $robocopy @argList 2>&1
-  $code = $LASTEXITCODE
-  Add-Log ('[robocopy] 退出码 ' + [string]$code)
-  return $code
+
+  # 2026-11-20：原来 `& robocopy` 一直阻塞，屏幕上几分钟一个字都不动（客户以为卡死就关窗口）。
+  # 现在改成独立进程 + 每 15 秒一行"复制进行中…已等 N 秒"。
+  # 注意：Start-Process 的 -ArgumentList 是按空格拼字符串的，带空格的路径必须自己加引号。
+  $spArgs = @()
+  $spArgs += ('"' + $From + '"')
+  $spArgs += ('"' + $To + '"')
+  foreach ($a in @('/E', '/IS', '/NFL', '/NDL', '/NJH', '/NJS', '/R:1', '/W:1', '/XF')) { $spArgs += $a }
+  foreach ($a in $excludeFiles) { $spArgs += $a }
+  if ($excludeDirs.Count -gt 0) {
+    $spArgs += '/XD'
+    foreach ($a in $excludeDirs) { $spArgs += ('"' + $a + '"') }
+  }
+
+  $copyRc = 1
+  $copyOut = ''
+  $copyProc = $null
+  $copyStarted = $false
+  try {
+    # 用 .NET 的 Process 而不是 Start-Process：Start-Process 不加 -Wait 时拿不到 ExitCode
+    # （2026-11-20 实测：$p.ExitCode 是空的，转 [int] 变 0 —— 复制失败会被当成成功）。
+    $psiCopy = New-Object System.Diagnostics.ProcessStartInfo
+    $psiCopy.FileName = $robocopy
+    $psiCopy.Arguments = ($spArgs -join ' ')
+    $psiCopy.UseShellExecute = $false
+    $psiCopy.CreateNoWindow = $true
+    $psiCopy.RedirectStandardOutput = $true
+    $psiCopy.RedirectStandardError = $true
+    # 本脚本把 [Console]::OutputEncoding 设成了 UTF-8；robocopy 是原生命令，输出还是
+    # 系统代码页（中文机是 936）。不显式指定的话，失败信息会被当 UTF-8 解成乱码。
+    try {
+      $psiCopy.StandardOutputEncoding = [System.Text.Encoding]::Default
+      $psiCopy.StandardErrorEncoding = [System.Text.Encoding]::Default
+    } catch { }
+    $psiCopy.WorkingDirectory = $env:TEMP
+    $copyProc = New-Object System.Diagnostics.Process
+    $copyProc.StartInfo = $psiCopy
+    $null = $copyProc.Start()
+    $copyStarted = $true
+  } catch {
+    $copyProc = $null
+    $copyStarted = $false
+  }
+  if ($copyStarted) {
+    # 输出很小（已关掉文件列表），异步读完只为失败时能打印出来；读失败不影响退出码
+    try {
+      $copyOutTask = $copyProc.StandardOutput.ReadToEndAsync()
+      $copyErrTask = $copyProc.StandardError.ReadToEndAsync()
+    } catch { }
+  }
+  if ($copyStarted -and $copyProc) {
+    Write-Host '    [..] 正在复制文件（130 MB 左右；慢盘或杀毒软件开着会久一点，这一步会一直显示等待秒数）' -ForegroundColor Gray
+    $ended = Wait-ProcessWithBeat -Process $copyProc -TimeoutSec 1800 -What '复制文件' -BeatSec 15
+    if ($ended) {
+      try {
+        $rcObjCopy = $copyProc.ExitCode
+        if ($null -ne $rcObjCopy) { $copyRc = [int]$rcObjCopy } else { $copyRc = 1 }
+      } catch { $copyRc = 1 }
+    } else {
+      try { $copyProc.Kill() } catch { }
+      $copyRc = 16
+    }
+    try { $copyOut = [string]$copyOutTask.Result + [string]$copyErrTask.Result } catch { $copyOut = '' }
+  } else {
+    # 极端情况：Process 起不来（权限/策略），退回原来的直接调用，保证还能装
+    $null = & $robocopy @argList 2>&1
+    $copyRc = $LASTEXITCODE
+  }
+  # 失败时把 robocopy 自己的话打出来（平时它什么都不说，客户和卖家都看不到原因）
+  if ($copyRc -ge 8 -and $copyOut) {
+    $tail = @($copyOut -split "\r?\n" | Where-Object { ([string]$_).Trim() } | Select-Object -Last 8)
+    foreach ($line in $tail) { Write-Host ('    ' + [string]$line) -ForegroundColor DarkGray }
+  }
+  Add-Log ('[robocopy] 退出码 ' + [string]$copyRc)
+  return $copyRc
 }
 
 # 停掉"上一版装在同一个目录里"的进程，否则文件被占用、复制会失败。
@@ -822,6 +948,7 @@ try {
 # 8. 主流程
 # ---------------------------------------------------------------------------
 try {
+  Initialize-InstallConsole
   Write-Banner
   Add-Log ('安装器 v' + $script:InstallerVer + ' / 来源 ' + $script:SourceDirFull + ' / 目标 ' + $script:InstallRoot)
 
@@ -1115,7 +1242,14 @@ try {
     foreach ($tsExe in $tsCandidates) {
       if (-not (Test-Path -LiteralPath $tsExe)) { continue }
       try {
-        $stRaw = (& $tsExe status --json 2>$null | Out-String)
+        # 2026-11-20：tailscale CLI 在个别机器上会阻塞 40 秒以上（旧文档里记过）。
+        # 这里原来是无超时直接调，整步会停在那儿一动不动。现在走 5 秒超时的封装。
+        $stRaw = ''
+        if (Get-Command Invoke-ExeCapture -ErrorAction SilentlyContinue) {
+          $stRaw = [string](Invoke-ExeCapture -Exe $tsExe -Arguments @('status', '--json') -TimeoutSec 5)
+        } else {
+          $stRaw = (& $tsExe status --json 2>$null | Out-String)
+        }
         if ($stRaw -and $stRaw.Trim()) {
           $stObj = $stRaw | ConvertFrom-Json
           if ($stObj.BackendState -eq 'Running') { $tsAlreadyRunning = $true; break }
@@ -1255,7 +1389,17 @@ try {
         Write-Note '（干跑）会帮你打开 Tailscale 安装包'
       } else {
         Write-Note '正在帮你打开 Tailscale 安装包，请按它的提示装完…'
-        try { $null = Start-Process -FilePath $bundledSetup -Wait } catch { Write-WarnLine '没能自动打开安装包，请手动双击 bin\tailscale-setup.exe' }
+        # 2026-11-20：原来是无上限 -Wait，屏幕不再刷新，客户以为卡死。
+        # 现在等它的时候每 10 秒打一行；15 分钟还没关就继续（不杀它 —— 用户可能还在里面点）。
+        try {
+          $tsSetupProc = Start-Process -FilePath $bundledSetup -PassThru -ErrorAction Stop
+          if ($tsSetupProc) {
+            $tsSetupEnded = Wait-ProcessWithBeat -Process $tsSetupProc -TimeoutSec 900 -What 'Tailscale 安装窗口' -BeatSec 10
+            if (-not $tsSetupEnded) { Write-WarnLine 'Tailscale 安装窗口 15 分钟还没关，先继续检查（没装完的话后面会提示你）' }
+          }
+        } catch {
+          Write-WarnLine '没能自动打开安装包，请手动双击 bin\tailscale-setup.exe'
+        }
       }
     }
     $attempt = 0
@@ -1781,10 +1925,22 @@ try {
     $startErr = $startLog + '.err'
     $startRc = 1
     try {
-      $startArgs = '-NoProfile -ExecutionPolicy Bypass -File "' + $startScript + '" -Quiet'
+      $startArgs = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + $startScript + '" -Quiet'
       $startProc = Start-Process -FilePath (Get-PowerShellExe) -ArgumentList $startArgs -WindowStyle Hidden `
-        -RedirectStandardOutput $startLog -RedirectStandardError $startErr -PassThru -Wait -ErrorAction Stop
-      if ($startProc) { $startRc = [int]$startProc.ExitCode }
+        -RedirectStandardOutput $startLog -RedirectStandardError $startErr -PassThru -ErrorAction Stop
+      if ($startProc) {
+        # 2026-11-20：这一步是隐藏窗口，原来 -Wait 时屏幕上完全没动静（30 秒~3 分钟），
+        # 客户以为卡死。现在每 10 秒打一行"启动脚本还没结束…"。
+        # 注意：这里刻意不设上限 —— 它还要写 $startLog（里面有密钥），
+        # 没等它退出就去删/清日志，可能留下带密钥的文件。
+        $null = Wait-ProcessWithBeat -Process $startProc -What '启动脚本' -BeatSec 10
+        # 注意：Start-Process 不加 -Wait 时 ExitCode 是空的（2026-11-20 实测），
+        # 直接转 [int] 会变成 0 = 假成功。空值就记 -1。
+        try {
+          $rcObj = $startProc.ExitCode
+          if ($null -ne $rcObj) { $startRc = [int]$rcObj } else { $startRc = -1 }
+        } catch { $startRc = -1 }
+      }
     } catch {
       $startRc = 1
     }
@@ -2007,17 +2163,19 @@ try {
     # 2026-11-08（用户要求）：Sunshine 安装/下载阶段给进度条，不再干等 5 分钟。
     $hpStart = Get-Date
     $hpMaxSec = 300
+    $hpNextBeat = 15
     while ($hpProc -and -not $hpProc.HasExited) {
       $hpElapsed = [int]((Get-Date) - $hpStart).TotalSeconds
       if ($hpElapsed -ge $hpMaxSec) { $hpTimedOut = $true; break }
-      $hpPct = [int][Math]::Min(95, [Math]::Round($hpElapsed * 100.0 / $hpMaxSec))
-      $barLen = 22
-      $filled = [int][Math]::Round($hpPct * $barLen / 100.0)
-      $bar = '[' + ('#' * $filled) + ('-' * ($barLen - $filled)) + ']'
-      try { Write-Host ("`r    安装进度 " + $bar + ' ' + [string]$hpPct + '%  已用 ' + [string]$hpElapsed + 's / 最多 ' + [string]$hpMaxSec + 's ') -NoNewline -ForegroundColor Cyan } catch { }
+      # 2026-11-20：不再用 \r 原地重画进度条（客户反馈"文字重叠"）。
+      # 改成每 15 秒打一整行，安装日志里也留得下。
+      if ($hpElapsed -ge $hpNextBeat) {
+        Write-Host ('    [..] 高性能模式安装中… 已用 ' + [string]$hpElapsed + 's / 最多 ' + [string]$hpMaxSec + 's') -ForegroundColor Cyan
+        Add-Log ('[等] 高性能模式 已用 ' + [string]$hpElapsed + ' 秒')
+        $hpNextBeat = $hpElapsed + 15
+      }
       Start-Sleep -Seconds 2
     }
-    try { Write-Host '' } catch { }
     if ($hpTimedOut) {
       try { Stop-Process -Id $hpProc.Id -Force -ErrorAction SilentlyContinue } catch { }
       try {
@@ -2028,7 +2186,13 @@ try {
       } catch { }
       Write-WarnLine '高性能模式 5 分钟没结束，已强制结束这一步，继续安装其他部分（不影响网页模式）'
     } else {
-      $hpOk = ($hpProc.ExitCode -eq 0)
+      # 2026-11-20：Start-Process 不加 -Wait 时 ExitCode 是空的（实测），
+      # 旧写法 $hpProc.ExitCode -eq 0 永远为假 —— 装成功了也会报"没装成"。
+      # 现在以 sunshine-integration.ps1 写下的标记文件为准（写不出来才退回看退出码）。
+      $hpOk = (Test-Path -LiteralPath $hpMarker)
+      if (-not $hpOk) {
+        try { if ($null -ne $hpProc.ExitCode) { $hpOk = ([int]$hpProc.ExitCode -eq 0) } } catch { }
+      }
     }
   } catch {
     Write-WarnLine ('高性能模式安装没能完成：' + [string]$_.Exception.Message)

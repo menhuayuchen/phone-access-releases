@@ -80,6 +80,7 @@
 | 部署 `nvenc.exe` | **先杀进程再复制**，否则文件被占用（服务端 600ms 内会重拉，要紧凑重试） |
 | node 运行时 | `%LOCALAPPDATA%\PhoneAccess\runtime\node.exe`（不在 PATH） |
 | **page.mjs 的注释里也不能用反引号** | 它的内联 JS 全在 `String.raw` 模板里，**任何反引号都会截断模板** → 服务启动即崩（2026-11-18 实测：我在注释里写了 ` `provenW` ` 直接把生产搞挂）。改完必须跑 `check-page.mjs` 并**看完整输出**（别只 tail 最后一行） |
+| **`Start-Process -PassThru` 不加 `-Wait`** | 拿到的 `.ExitCode` 是**空的**（`[int]` 会变 0 = **假成功**）。要退出码就用 `System.Diagnostics.Process`，或加 `-Wait`。2026-11-20 在 robocopy（复制失败会被当成功）和启动脚本两处踩到。
 
 ---
 
@@ -210,6 +211,8 @@ cd D:\download\办共\phone-access-product
 | **第二路档位要取"不超过上限的最大档"**（2026-11-19） | `for (tw of 降序数组) if (tw <= cap) w2 = tw` 的最后一次赋值永远是 1280 → 第二路不管设备多强都锁在 1280×800（实测发现）。<br>改成 `if (tw <= cap && tw > w2)`；与主路相等时**只退一档**（1920→1600），别掉到 1280。 |
 | **热改（Reconfigure）必须带本路 max 尺寸 + frameFieldMode=1**（2026-11-19） | 第二路初始化只申请 `outW×outH`，热改却传 `Math.Max(outW,2560)` → `rc=8 MaxWidth 超限`；`frameFieldMode` 留 0 时 init 能过、reconfigure 报 `rc=8 frame field mode not supported`。<br>两处都修后 `[s2] reconfigure ok kbps=... fps=...（未重启）`，且第二路真实帧率随之变化。 |
 | **第二路换宽要给主路让路**（2026-11-19） | 宽度变了必须重建编码器；主路有观众时**不重启**，只记 `dualPending`，等主路观众走光再应用（`h264DualApplyPending`）。<br>帧率/码率变化走热改，不重启。gap 也必须按流分开（`h264WsGap1/2` + `ABR2`），否则第二路卡顿会压低主路码率。 |
+| **`install.cmd` 打印 `exit code -196608`**（2026-11-20 客户实例 + 本机复现） | 这个码 = PowerShell 的 `-File` **找不到脚本**，也就是 `install.ps1` 不在 `install.cmd` 旁边（本机三种方式复现：缺文件 / 目标是目录 / 路径含非法字符都是 **-196608**；被占用 / 无读取权限 / 解析错都是 **1**；脚本自己 `exit N` 就是 N）。`install.ps1` 全文只返回 0/2/3/4，所以**看到 -196608 就不要查安装逻辑**，先看 `install.ps1` 在不在（从压缩包里直接双击 cmd、只复制一部分文件、安全软件删文件三种）。2026-11-20 已修：Sfx 不再静默回退 install.cmd，install.cmd 先判存在性并给中文提示。 |
+| **控制台的"文字重叠"**（2026-11-20 客户反馈） | 我们自己的输出里能造成重叠的机制只有一种：`\r` 原地重画且**新内容比旧内容短**（尾部残留），或该行超过窗口宽度折行后 `\r` 回到半截。安装器现规定：**进度只许整行输出**（`Wait-ProcessWithBeat` / Sunshine 步骤都按整行打），开窗时把窗口拉到 100 列，子进程加 `-NoLogo`。若客户仍报重叠，先要截图再动输出编码 —— `[Console]::OutputEncoding` 改成 UTF-8 在部分控制台字体下会重影，但去掉它会破坏非中文系统的中文显示，不能盲改。 |
 
 ---
 

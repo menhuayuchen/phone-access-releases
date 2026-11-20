@@ -172,7 +172,7 @@ static class Sfx
                 left -= got;
                 done += got;
                 int pct = zipLength > 0 ? (int)(done * 100 / zipLength) : 0;
-                if (pct != lastPct) { lastPct = pct; Console.Write("\r[i] 准备中 " + pct + "%   "); }
+                if (pct != lastPct) { lastPct = pct; WriteProgressLine("[i] 准备中 " + pct + "%"); }
             }
             Console.WriteLine();
         }
@@ -198,7 +198,7 @@ static class Sfx
                 }
                 n++;
                 int pct = total > 0 ? (n * 100 / total) : 0;
-                if (pct != lastPct) { lastPct = pct; Console.Write("\r[i] 解压中 " + pct + "%   (" + n + "/" + total + ")   "); }
+                if (pct != lastPct) { lastPct = pct; WriteProgressLine("[i] 解压中 " + pct + "%   (" + n + "/" + total + ")"); }
             }
             Console.WriteLine();
         }
@@ -220,15 +220,18 @@ static class Sfx
             return 0;
         }
 
-        // 2026-11-09：不再经过 install.cmd（那会多弹一个 cmd 黑窗口）。
-        // 直接调 install.ps1 并带 -NonInteractive；因为本 exe 已声明 requireAdministrator，
-        // install.ps1 进来就是管理员，它内部的提权分支会被跳过，不会再弹第二次 UAC。
+        // 2026-11-20：只认 install.ps1，**不再**静默回退到 install.cmd。
+        // 为什么：回退时 install.cmd 会因为"旁边没有 install.ps1"而让 PowerShell 以
+        // -196608 退出（真实工单 2026-11-20），客户只看到一行英文，我们这边什么都不知道。
+        // 现在把"缺文件"这件事直接说清楚，并把目录打出来。
         string installerPs1 = Path.Combine(root, "install.ps1");
-        string installerCmd = Path.Combine(root, "install.cmd");
-        if (!File.Exists(installerPs1) && !File.Exists(installerCmd))
+        if (!File.Exists(installerPs1))
         {
-            Console.Error.WriteLine("[x] 解压后的目录里找不到 install.ps1 / install.cmd，安装包可能损坏。");
+            Console.WriteLine();
+            Console.Error.WriteLine("[x] 解压后的目录里没有 install.ps1（安装器真正要跑的脚本）。");
+            Console.Error.WriteLine("    这通常是被安全软件删了文件，或者解压不完整。");
             Console.Error.WriteLine("    目录: " + root);
+            Console.Error.WriteLine("    处理：把杀毒软件的拦截关掉后重新运行安装包；还不行就把这张截图发给卖家。");
             Pause();
             return 1;
         }
@@ -236,26 +239,47 @@ static class Sfx
         Console.WriteLine("[i] 正在启动安装程序…");
         Console.WriteLine();
         ProcessStartInfo psi = new ProcessStartInfo();
-        if (File.Exists(installerPs1))
+        psi.FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\\v1.0\\powershell.exe");
+        if (!File.Exists(psi.FileName)) psi.FileName = "powershell.exe";
+        // -NonInteractive：别等回车（脚本里所有 Read-Host 都受它保护）。
+        // 注意**不要**在这里加 -NoPause：install.ps1 里 -NoPause 还负责跳过"第 11 步
+        // 高性能组件询问"。那是产品行为（客户可以选择装 Moonlight 通道），
+        // 2026-11-20 第一版改动里多传了 -NoPause，等于把这个询问悄悄删掉了，已撤掉。
+        // -NoLogo：别把 PowerShell 的启动横幅和真正的错误挤在同一个窗口里。
+        psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + installerPs1 + "\" -NonInteractive";
+        psi.WorkingDirectory = root;
+        psi.UseShellExecute = true;
+        int installRc = -1;
+        Process p = Process.Start(psi);
+        if (p != null)
         {
-            psi.FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell\\v1.0\\powershell.exe");
-            if (!File.Exists(psi.FileName)) psi.FileName = "powershell.exe";
-            psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + installerPs1 + "\" -NonInteractive";
+            try { p.WaitForExit(); installRc = p.ExitCode; } catch { installRc = -1; }
+        }
+
+        Console.WriteLine();
+        if (p == null)
+        {
+            Console.WriteLine("[!] 没能启动安装脚本。把这张截图发给卖家。");
+        }
+        else if (installRc == 0)
+        {
+            Console.WriteLine("[i] 安装脚本已结束（退出码 0）。");
+        }
+        else if (installRc < 0)
+        {
+            // -1 = 没读到；其它负数 = 被关窗口/被安全软件强杀（Windows 给的就是大负数）。
+            // 别把 -1073741510 这种数字丢给客户看，只说人话。
+            Console.WriteLine("[!] 安装脚本没有正常结束（窗口被关掉，或被安全软件强行结束）。");
+            Console.WriteLine("    把这张截图发给卖家；重装时请不要关那个窗口。");
         }
         else
         {
-            // 回退：极老的包只有 install.cmd
-            psi.FileName = installerCmd;
+            Console.WriteLine("[!] 安装脚本退出码 " + installRc + "（不是 0，说明安装没有完成）。");
+            Console.WriteLine("    把这张截图发给卖家，卖家能看出停在哪一步。");
         }
-        psi.WorkingDirectory = root;
-        psi.UseShellExecute = true;
-        Process p = Process.Start(psi);
-        if (p != null) { try { p.WaitForExit(); } catch { } }
-
-        Console.WriteLine();
         Console.WriteLine("[i] 安装程序已结束。");
         Pause();
-        return 0;
+        return (installRc == 0) ? 0 : ((installRc > 0) ? installRc : 1);
     }
 
     // 已安装判定：安装目录里有 product.config.json 或 install.cmd。
@@ -423,6 +447,24 @@ static class Sfx
             if (got <= 0) throw new EndOfStreamException();
             off += got;
         }
+    }
+
+    // 原地重画（\r）必须把整行补齐到固定宽度：
+    // 新内容比旧内容短时，尾部会留下上一帧的字，看起来就是"文字重叠"。
+    // 宽度按**显示格数**算（中文占 2 格），否则中文行永远补不对。
+    static int DisplayWidth(string s)
+    {
+        int w = 0;
+        foreach (char c in s) { w += (c > 127) ? 2 : 1; }
+        return w;
+    }
+
+    static void WriteProgressLine(string text)
+    {
+        const int Width = 50;
+        int w = DisplayWidth(text);
+        if (w < Width) { text = text + new string(' ', Width - w); }
+        Console.Write("\r" + text);
     }
 
     static void Pause()
