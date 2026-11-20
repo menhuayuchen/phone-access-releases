@@ -174,3 +174,32 @@ ffmpeg -f lavfi -i color=black:s=1280x720:r=60 -t 2 -pix_fmt nv12 \
 ### 8.4 仍未验证的风险
 `/health` 显示 `mode=mjpeg`、`nvenc 未运行`、`viewers=0` —— 那是**没有观众时的正常空闲态**，
 不能据此判断"混合模式把 NVENC 零拷贝搞坏了"。要验证必须有一个真实观众连上再看帧率。
+---
+
+## 9. 2026-11-20 决定性结果：非 N 卡**可以做 HEVC 硬编**（Media Foundation 路线）
+
+`app/mf-probe.cs`（7.5KB，只读枚举）实测本机（AMD 610M + NVIDIA 5070 同时在场）：
+
+```
+=== 视频编码器 MFT 枚举（按输出格式过滤）===
+[H.264] 找到 5 个：NVIDIA H.264 Encoder MFT / H264 Encoder MFT / **AMDh264Encoder ×2** / Microsoft AVC DX12 Encoder
+[HEVC ] 找到 5 个：NVIDIA HEVC Encoder MFT / **AMDh265Encoder ×2** / HEVCVideoExtensionEncoder / Microsoft HEVC DX12 Encoder
+[HEVS ] 找到 0 个（HEVC Main10 不可用）
+```
+
+**结论（三条，都很关键）**：
+1. **AMD 核显有 HEVC 硬件编码器**（`AMDh265Encoder`）→ 自研 MF 后端能拿到 2K HEVC，
+   不再是"只能 H.264 1080p"。**这条路值得做。**
+2. **一套 MF 代码同时覆盖 AMD 与 Intel**（Intel 也注册同族 MFT），省掉分别手搓 AMF/QSV 的一半工作。
+3. **HEVC Main10（10bit）没有任何编码器** → 10bit/4K HDR 不在当前能力范围内，别承诺。
+
+另外发现两个"通用编码器"：
+- `Microsoft HEVC DX12 Encoder` / `Microsoft AVC DX12 Encoder`：**系统自带的 DX12 编码 MFT**，
+  理论上任何 DX12 GPU 都能用 —— 如果它性能可接受，可以作为"兜底后端"，
+  但画质/延迟未知，**必须先测**，不能当作主力。
+- `HEVCVideoExtensionEncoder`：来自"HEVC 视频扩展"包，属于**软件/混合**编码，不能当硬编依赖。
+
+### 下一步（不需要再猜任何 ABI）
+`mf-enc-test.exe`：激活 `AMDh265Encoder` → 设 NV12 输入/HEVC 输出 → 喂 N 帧 → 报告
+「产出字节数 / 实际 fps / 首个 IDR 大小 / 是否报错」。这一步通过后，再把
+「DXGI 抓帧 → VideoProcessor → NV12 → MF 编码」串成 `mf-dual.cs`（与 nvenc-dual 同构，NVIDIA 路径不动）。
