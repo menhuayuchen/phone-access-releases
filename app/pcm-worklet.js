@@ -18,6 +18,14 @@ class PcmPlayer extends AudioWorkletProcessor {
     // 所以 130ms 的缓冲会让**声音比画面慢约 90ms** —— 这正是'音画不同步'的来源。
     // 关键帧突发已经从 12% 压到 3%（GOP 8 秒），链路抖动小了很多，可以把缓冲收紧换同步。
     this.target = 48000 * 2 * 0.09;
+    // 2026-11-19（方案 a：按欠载**自适应**抬水位）：
+    // 实测平板在 2368x1480@90 下每秒欠载 15~20 次 —— 90ms 的固定目标水位撑不住，
+    // 每欠载一次就淡出到 0，听感是"轻微连续爆音"。
+    // 现在动态化：窗口内欠载频繁 → +20ms 抬水位（最高 260ms）；
+    // 连续 2 秒零欠载 → -10ms 慢慢降回 90ms。用一点音频延迟换掉咔哒声。
+    this.targetBase = this.target;
+    this.targetMax = 48000 * 2 * 0.26;
+    this.urSeen = 0; this.cb = 0; this.calmWin = 0; this.riseN = 0;
     this.ur = 0; this.sk = 0; this.dp = 0; this.hd = 0; this.frames = 0;
     this.lastL = 0; this.lastR = 0;     // 上一个输出的采样（淡出/交叉淡化的起点）
     this.xfade = 0;                     // >0 表示接下来这么多个采样要做交叉淡化
@@ -38,8 +46,13 @@ class PcmPlayer extends AudioWorkletProcessor {
       this.avail = Math.max(0, this.avail - drop);
       this.xfade = this.RAMP;
     }
-    for (let i = 0; i < f32.length; i++) { this.data[this.wr] = f32[i]; this.wr = (this.wr + 1) % cap; }
-    this.avail = Math.min(cap, this.avail + f32.length);
+    // 2026-11-19（防"声音明显变形"）：PCM 是 L/R 交错，必须是**偶数个采样**。
+    // 只要有一块是奇数，写指针就永久错开一位 → 之后所有左右声道互换，
+    // 听感就是"变形/发闷"。启动瞬间最容易不齐（首块可能被截断）。
+    const n = f32.length & ~1;
+    if (n <= 0) return;
+    for (let i = 0; i < n; i++) { this.data[this.wr] = f32[i]; this.wr = (this.wr + 1) % cap; }
+    this.avail = Math.min(cap, this.avail + n);
     if (this.avail > 48000 * 2 * 0.40) {
       const drop = (this.avail - 48000 * 2 * 0.40 + 1) & ~1;
       this.rd = (this.rd + drop) % cap;
@@ -47,7 +60,12 @@ class PcmPlayer extends AudioWorkletProcessor {
       this.hd++;
       this.xfade = this.RAMP;
     }
-    if (this.avail >= this.target) this.playing = true;
+    // 2026-11-19：开始播放时做一次淡入（从静音线性进到波形），避免"第一声"起振咔哒。
+    if (this.avail >= this.target && !this.playing) {
+      this.playing = true;
+      this.xfade = this.RAMP;
+      this.lastL = 0; this.lastR = 0;
+    }
   }
 
   process(inputs, outputs) {
@@ -117,8 +135,32 @@ class PcmPlayer extends AudioWorkletProcessor {
 
   tick() {
     this.frames++;
+    try { this.tune(); } catch (e) { }
     if ((this.frames % 375) === 0) {
-      this.port.postMessage({ stat: { ms: Math.round(this.avail / 96), ur: this.ur, sk: this.sk, dp: this.dp, hd: this.hd } });
+      this.port.postMessage({ stat: { ms: Math.round(this.avail / 96), ur: this.ur, sk: this.sk, dp: this.dp, hd: this.hd, tg: Math.round(this.target / 96) } });
+    }
+  }
+
+  // 2026-11-19（方案 a）：约每 0.5 秒评估一次欠载，按需抬/降目标水位。
+  tune() {
+    if (++this.cb < 188) return;
+    this.cb = 0;
+    const urNow = this.ur - (this.urSeen || 0);
+    this.urSeen = this.ur;
+    if (urNow >= 2) {                       // ≥4 次/秒 = 欠载频繁
+      this.calmWin = 0;
+      if (this.target < this.targetMax) {
+        this.target = Math.min(this.targetMax, this.target + Math.round(48000 * 2 * 0.02));
+        this.riseN++;
+        try { this.port.postMessage({ tune: { ur: urNow, tg: Math.round(this.target / 960), n: this.riseN } }); } catch (e) { }
+      }
+    } else if (urNow === 0) {               // 完全没欠载 → 连续 2 秒后慢慢降回来
+      this.calmWin++;
+      if (this.calmWin >= 4 && this.target > this.targetBase) {
+        this.target = Math.max(this.targetBase, this.target - Math.round(48000 * 2 * 0.01));
+      }
+    } else {
+      this.calmWin = 0;
     }
   }
 }

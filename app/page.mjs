@@ -1565,6 +1565,10 @@ async function hqGet() {
   } catch (e) { return null; }
 }
 function hqApply(j) {
+  // 2026-11-19（可显示宽度的几何前提）：把服务端当前的"流宽高比"学下来，_dispCapW() 用它把
+  // 屏幕物理像素换算成"实际能显示的宽度"。**不写死 16:10** —— 换一台 16:9 或带鱼屏的电脑，
+  // 这里会自动跟着变；桌面浏览器窗口最大化/还原也会在下次 GET 时更新。
+  try { if (j && Number(j.height) > 0 && Number(j.width) > 0) PA_STREAM_ASPECT = Number(j.width) / Number(j.height); } catch (eA) { }
   // 2026-11-18（收敛闭环·最后一环）：记下服务端给出的"这台设备实测过的上限"。
   // 服务端 devProfNoteOk 能在实测稳定 120 秒后把上限从 1920 提到 2368，
   // 但页面原本只信自己的 isConfigSupported（报 1920）→ 闭环断在页面这一侧。
@@ -1590,14 +1594,21 @@ function hqApply(j) {
   try { HQMODE.effW = Number(j.width) || 0; } catch (e) { }
   // 2026-11-13：把服务端实际帧率上报给 Android 壳（paAppBridge），让壳按 60/90/120 切屏幕刷新；
   // 浏览器里没有这个桥，调用直接跳过。
+  // 2026-11-20（撤回一个基于错误前提的改动）：本来想按 __devCap.hz 把报给壳的刷新率"夹到面板能力"，
+  // 理由是"120 会让 90Hz 面板掉到 60"。但 2026-11-20 实测推翻了这个前提：
+  //   手机请求 120fps 后 sf-jank 读到 refreshMs=8.33ms（面板确实进了 120Hz 档）。
+  // 而且 __devCap.hz 是页面 rAF 的实测值（解码忙时会读到 55），**不代表面板能力** ——
+  // 用它夹取只会把刷新率夹低（自我实现的降级）。所以恢复成直接上报实际帧率。
   try { if (window.paAppBridge && paAppBridge.setFps) paAppBridge.setFps(Math.round(HQMODE.effFps || 0)); } catch (e) { }
   var r = j.req || {}; HQMODE.reqFps = Number(r.fps) || 0; HQMODE.reqKbps = Number(r.kbps) || 0;
-  // 2026-11-17：服务端实际宽度 >= 2300 时，把页面存的 120fps 自动收到 90 —— 否则解不动会掉帧，
-  // 甚至触发"解码失败→降档"的连锁（真机：2368x1480 下 120fps 持续掉帧）。
+  // 2026-11-19（用户原则：**不锁死上限**，设备能承受就该允许）：
+  // 原来这里把"宽度 >= 2300"的帧率硬收成 90，连用户手动选的 120 也覆盖掉。
+  // 真机 2368x1480@120 确实会持续掉帧 —— 但正确做法是让**自适应阶梯**去降档，
+  // 而不是提前把上限锁死。现在只提示一次，绝不改进值。
   try {
-    if (Number(j.width) >= 2300 && Number(HQMODE.lastFps) > 90) {
-      HQMODE.lastFps = 90;
-      if (!HQMODE.autoFps) localStorage.setItem('hqFps', '90');
+    if (Number(j.width) >= 2300 && Number(HQMODE.lastFps) > 90 && !HQMODE._hiFpsHint) {
+      HQMODE._hiFpsHint = 1;
+      if (typeof setNote === 'function') setNote('这个分辨率下 ' + HQMODE.lastFps + 'fps 可能画不满，画不出会自动降档（可手动改回）', 6000);
     }
   } catch (e) { }
   var a = j.auto || {}; HQMODE.autoFrom = Number(a.from) || 0; HQMODE.autoTo = Number(a.to) || 0; HQMODE.autoAt = Number(a.at) || 0;
@@ -1654,7 +1665,35 @@ function _hqSay(t, c) {
 //   hqApplyMode(false, true )  帧率手选、码率自动
 //   hqApplyMode(false, false)  全手动
 // 帧率自动 = 按设备能力起步（≤120）并由自适应升降；码率自动 = AUTOQ 按丢包 6~20Mbps 调。
-async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
+// 2026-11-19（视觉容量上限）：自动档的发送宽度不该超过"这台设备真正显示得出来"的宽度。
+// 几何：桌面按 contain 贴合屏幕，实际呈现宽度 = min(屏幕物理宽, 屏幕物理高 x 采集比例)。
+// 例：1080x2354 手机横屏 + 16:10 桌面 -> 高度限死 1080*1.6 = 1728 宽，
+// 送 2560 的那部分像素用户在屏幕上根本看不见（2026-11-19 实测：画面 PSNR 只差 0.6dB，
+// 但 NVENC 占用从 6~7% 涨到 12~15%）。
+// 只在自动档生效；用户手动选档仍然优先（他想放大看细节，就该给他能力上限）。
+// 下限 1280：避免桌面小窗口把画质压过头。
+var PA_STREAM_ASPECT = 1.6;
+function _dispCapW() {
+  try {
+    var vw = 0, vh = 0;
+    if (window.visualViewport) { vw = window.visualViewport.width; vh = window.visualViewport.height; }
+    if (!(vw > 0 && vh > 0)) { vw = window.innerWidth; vh = window.innerHeight; }
+    if (!(vw > 0 && vh > 0)) return 0;
+    var dpr = Number(window.devicePixelRatio) || 1;
+    var pw = Math.round(vw * dpr), ph = Math.round(vh * dpr);
+    var asp = (PA_STREAM_ASPECT > 0.5 && PA_STREAM_ASPECT < 4) ? PA_STREAM_ASPECT : 1.6;
+    var w = Math.min(pw, Math.round(ph * asp));
+    w = Math.round(w / 8) * 8;
+    if (w < 1280) w = 1280;
+    // 2026-11-19：下限也不能超过屏幕物理宽 —— 竖屏手机 pw=1080 时，1280 的下限会多送 18%，
+    // 而这部分同样看不见。只在"物理宽确实更小"时才下压。
+    if (pw > 0 && w > pw) w = Math.floor(pw / 8) * 8;
+    if (w < 640) w = 640;
+    try { console.log('hq: 可显示宽度上限 ' + w + '（屏 ' + pw + 'x' + ph + ' dpr=' + dpr + ' 比例 ' + (Math.round(asp * 1000) / 1000) + '）'); } catch (e1) { }
+    return w;
+  } catch (e) { return 0; }
+}
+async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown) {
   HQMODE.autoFps = !!autoFps;
   HQMODE.autoKbps = !!autoKbps;
   // mode 只是内部状态：只有"两项都自动"才叫 auto；把 autoFps=true + autoKbps=false
@@ -1699,7 +1738,10 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
       var _w = Number(_dev.w);
       if (capW && _w > capW) _w = capW;
       if (_sp && Number(_sp.w) > 0 && Number(_sp.w) < _w) _w = Number(_sp.w);
+      var _dcw1 = _dispCapW();
+      if (_dcw1 > 0 && _w > _dcw1) _w = _dcw1;
       HQMODE.autoStartW = Math.round(_w);
+      HQMODE.baseW = Math.round(_w);   // 未降档的基准，供拥塞阶梯用（防止连乘）
     }
   } else {
     HQMODE.lastFps = Math.max(30, Math.min(240, Math.round(Number(fps) || HQMODE.lastFps || 120)));
@@ -1713,14 +1755,14 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
     if (_dev && Number(_dev.w) > 0) _wAlways = Number(_dev.w);
     if (capW && _wAlways > capW) _wAlways = capW;
     if (_sp && Number(_sp.w) > 0 && Number(_sp.w) < _wAlways) _wAlways = Number(_sp.w);
+    var _dcw2 = _dispCapW();
+    if (_dcw2 > 0 && _wAlways > _dcw2) _wAlways = _dcw2;
     if (_wAlways > 0) {
       HQMODE.autoStartW = Math.round(_wAlways);
-      // 高分辨率 + 高帧率这个组合本身不成立：2368/2304 档解码上限约 88fps，120 会持续掉帧。
-      // 所以选宽度时就把帧率一起收掉（用户手动 120 也不让它把高分辨率拖崩）。
-      if (HQMODE.autoStartW >= 2300 && Number(HQMODE.lastFps) > 90) {
-        HQMODE.lastFps = 90;
-        if (!HQMODE.autoFps) { try { localStorage.setItem('hqFps', '90'); } catch (e1) { } }
-      }
+      HQMODE.baseW = Math.round(_wAlways);   // 未降档的基准，供拥塞阶梯用（防止连乘）
+      // 2026-11-19（用户原则）：**不再因为宽度大就把帧率改回 90**。
+      // 高分辨率 + 高帧率确实容易画不满，但那由自适应阶梯（画不出就降一档）负责，
+      // 不该在用户手动选了 120/240 时偷偷改回去。
     }
   } catch (e) { }
   if (HQMODE.autoKbps) {
@@ -1728,6 +1770,20 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
     // 等于自动档永远只能到 20Mbps —— 配置里 screen.h264.kbps=50000、服务端 caps.maxKbps=100000 全白配。
     // 现在自动档上限 = 服务端上报的 caps.maxKbps（也就是产品配置的上限），只保留物理下限 6000。
     var _k = Math.max(6000, Math.min(capK || 100000, 100000));
+    // 2026-11-19（宽度与码率必须成对动）：上面把发送宽度按"可显示宽度"压小之后，
+    // 如果码率上限不动，ABR 会按同样的**比特密度**把码率顶上去 ——
+    // 实测：1728 档 ABR 爬到 69~77Mbps，反而把链路灌满，jank 从 14% 涨到 30%。
+    // 所以按**面积比**缩码率上限：(1728/2560)^2 = 0.456 -> ~45M，
+    // 这个区间实测 jank 14%、画质 27.4dB（仍高于 UU 的 25.5dB）。
+    try {
+      var _capWk = Number(capW) || 0;
+      var _aw = Number(HQMODE.autoStartW) || 0;
+      if (_capWk > 0 && _aw > 0 && _aw < _capWk) {
+        var _ratio = (_aw / _capWk) * (_aw / _capWk);
+        _k = Math.max(6000, Math.round(_k * _ratio));
+        try { console.log('hq: 码率上限按面积比 ' + (Math.round(_ratio * 1000) / 1000) + ' 收到 ' + _k); } catch (e2) { }
+      }
+    } catch (e1) { }
     // 2026-11-18：自动档码率不再按 devCap 猜测值压到 20M（用户说的"自动太小"），
     // 只受配置上限与证据降档(step>0)约束。
     if (_sp && Number(_sp.kbps) > 0) _k = Math.max(6000, Math.min(_k, Number(_sp.kbps)));
@@ -1750,8 +1806,46 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist) {
   // 2026-11-18（"总是复现"根因之一）：启动时回放历史偏好 ≠ 用户此刻改档。
   // 带 persist:false 让服务端**只改运行时不写配置文件** —— 否则临时降档会被固化成永久配置。
   try { if (noPersist) body.persist = false; } catch (e) { }
+  // 2026-11-19（修 bug：用户降不了档）：服务端护栏要求"用户显式降档"必须带 explicitDown:true，
+  // 否则任何低于当前值的请求都会被改回原值（日志 [persist-guard] 拒绝把配置宽度 2560 降成 1920）。
+  // 只在**用户主动改档**时带；启动回放（noPersist=true）不带，护栏因此仍能挡住过期记忆。
+  try { if (explicitDown) body.explicitDown = true; } catch (e) { }
+  // 2026-11-19（R2 红线：自动值绝不能落盘）：宽度是**页面自动算出来的**（可显示尺寸/设备能力），
+  // 但它会跟着一个 auto:false 的请求发出去（比如码率是手动状态），服务端就把它当"用户选择"写进
+  // product.config.json —— 实测：这台手机自动收到 1728 后，配置被改成 width=1728，
+  // 会连带把平板等其它设备一起永久降档。
+  // 规则收敛为：**只有用户主动改档（explicitDown=true）才允许落盘**，其余一律 persist:false。
+  try { if (!explicitDown) body.persist = false; } catch (e) { }
   // 2026-11-16（P0-1）：**宽度也一起下发**（原来自动画质只管帧率/码率，宽度永远沿用上一次的
   // 2560 —— 平板设 2560 后反复黑屏重连的直接原因就在这里）。
+  try {
+    // 2026-11-19（手动宽度必须能记住）：用户在设置面板里显式选过的宽度存在 localStorage.hqW。
+    // 有它就优先 —— 用户想放大看细节时，不能被"自动按可显示尺寸收敛"顶掉；
+    // 点了"全自动"会清掉这个键，回到自动收敛。
+    var _hqW = Number(localStorage.getItem('hqW') || 0);
+    if (_hqW >= 640) {
+      var _hqWc = _hqW;
+      if (capW && _hqWc > capW) _hqWc = capW;
+      if (_sp && Number(_sp.w) > 0 && Number(_sp.w) < _hqWc) _hqWc = Number(_sp.w);
+      HQMODE.autoStartW = Math.round(_hqWc);
+    }
+  } catch (e) { }
+  try {
+    // 2026-11-19（AP 拥塞阶梯降档）：拥塞时按档位系数再缩一档。
+    // 与上面的 hqW 互斥 —— 用户手动选了宽度，就绝不让自动阶梯去改它。
+    var _hqWm = Number(localStorage.getItem('hqW') || 0);
+    var _ws = Number(WSTEP.step) | 0;
+    var _wBase = Number(HQMODE.baseW) || Number(HQMODE.autoStartW) || 0;
+    if (_hqWm < 640 && _ws > 0 && _wBase > 0) {
+      var _WRAT = [1, 0.86, 0.74, 0.62];
+      var _rf = _WRAT[Math.min(_ws, _WRAT.length - 1)];
+      // 关键：乘以**基准宽度**而不是上一次的结果，否则会连乘（实测 1496→1288→1104→928）。
+      var _w3 = Math.round((_wBase * _rf) / 8) * 8;
+      if (_w3 < 640) _w3 = 640;
+      HQMODE.autoStartW = _w3;
+      try { console.log('hq: 拥塞降档 step=' + _ws + ' base=' + _wBase + ' -> ' + _w3 + ' 宽'); } catch (e3) { }
+    }
+  } catch (e2) { }
   try {
     // 2026-11-17（画质根因修复）：宽度**始终**下发（跟设备解码能力走），不再只在自动帧率时才发。
     // 否则手动帧率的设备永远停在服务端上次的宽度（平板 = 1920，放大 1.29 倍，画质差距修不掉）。
@@ -2652,6 +2746,84 @@ function autoqTick() {
   }).catch(function () { });
 }
 setInterval(function () { try { autoqTick(); } catch (e) { } }, 4000);
+// ---- 2026-11-19（AP 拥塞：宽度阶梯，能下也能上）--------------------------------
+// 背景：AP 拥塞时**先涨的是 RTT**，只降码率会让画面靠丢帧硬撑（实测 2560 档 jank 13.9%、
+// p95 33ms）。而分辨率才是"看不见的浪费"（本机只能显示 1728 宽）。
+// 判据用 rttMs（输入通道 ping/pong 中位数）—— 它是链路排队的直接读数，实测能从 14ms
+// 一路涨到 165~579ms。任何平台、任何网络都用同一个信号，不写死某台设备。
+//   降：RTT ≥ 120ms 连续 2 个窗口（约 10 秒）→ 降一档（×0.86 / ×0.74 / ×0.62）
+//   升：RTT ≤ 60ms 连续 6 个窗口（约 60 秒）→ 升回一档
+// 保护：只在全自动下生效；用户手动选了宽度（hqW）就完全不介入；每次动档至少隔 30 秒
+// （改宽度要重建编码器，画面会停 1~2 秒）；下行/上行都**不落盘**。
+var WSTEP_RATIOS = [1, 0.86, 0.74];
+// 2026-11-19：阶梯状态**不能挂在 RTC264 上** —— 改档会重建视频通道，RTC264 被重建后
+// 计时器归零，30 秒保护形同虚设（实测 12s/18s/30s 连降三档）。
+// 而且只放内存也不够（刷新就没了）→ step 与 last 一起落到 localStorage，
+// 这样"60 秒内不重复动"跨刷新/跨重连都成立。
+var WSTEP = { step: 0, last: 0, bad: 0, good: 0, at: 0 };
+try {
+  var _wss = JSON.parse(localStorage.getItem('hqWStepState') || '{}');
+  if (_wss && Number(_wss.step) >= 0) WSTEP.step = Math.max(0, Math.min(WSTEP_RATIOS.length - 1, Number(_wss.step) | 0));
+  if (_wss && Number(_wss.last) > 0) WSTEP.last = Number(_wss.last);
+} catch (eWS) { }
+function wStepDecide(rtt) {
+  try {
+    if (!(rtt > 0)) return;
+    var now = Date.now();
+    var st = Number(WSTEP.step) | 0;
+    if (rtt >= 120) { WSTEP.bad = (Number(WSTEP.bad) | 0) + 1; WSTEP.good = 0; }
+    else if (rtt <= 60) { WSTEP.good = (Number(WSTEP.good) | 0) + 1; WSTEP.bad = 0; }
+    else { WSTEP.good = 0; WSTEP.bad = 0; }
+    var next = st;
+    // 递减门槛：第 1 档要 3 个窗口（15s），第 2 档要 6 个窗口（30s）—— 连同下面的
+    // 60 秒硬间隔，最多只能降到 ×0.74，绝不会一路走到 928 宽。
+    var _needBad = (st === 0) ? 3 : 6;
+    if ((WSTEP.bad | 0) >= _needBad && st < WSTEP_RATIOS.length - 1) next = st + 1;
+    else if ((WSTEP.good | 0) >= 6 && st > 0) next = st - 1;
+    if (next === st) return;
+    // ⚠ 坑（2026-11-19 实测踩到）：**绝不能用位或零处理毫秒时间戳**。
+    // Date.now() 约 1.79e12，按 32 位整数截断会变成约 8e8 → now 减截断值恒为巨大值
+    // → 守卫永远通过。本项目里 xxx.lastDown 这种"时间戳 + 位或零"的写法都有同样问题。
+    if (now - (Number(WSTEP.last) || 0) < 60000) return;   // 60 秒内不重复动（跨刷新有效）
+    WSTEP.last = now; WSTEP.bad = 0; WSTEP.good = 0; WSTEP.step = next;
+    try { localStorage.setItem('hqWStepState', JSON.stringify({ step: next, last: now })); } catch (e6) { }
+    try {
+      setNote(next > st
+        ? ('网络拥塞（RTT ' + rtt + 'ms），已把画面降到 ' + Math.round(WSTEP_RATIOS[next] * 100) + '%，网络好了会自动恢复')
+        : ('网络已恢复，画面升回 ' + Math.round(WSTEP_RATIOS[next] * 100) + '%'), 6000);
+    } catch (e1) { }
+    // 走同一条改档通道重新下发（不带 explicitDown → 页面会补 persist:false，绝不写配置）
+    try { hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps); } catch (e2) { }
+  } catch (e) { }
+}
+function wStepTick() {
+  try {
+    // 2026-11-19：AP 拥塞阶梯。**默认开启**，可用 localStorage.hqWStep='0' 关掉。
+    // 已验证：能降档（1496→1288）、能升回（1288→1496）、60 秒硬间隔有效、最多降 2 档、
+    // 只允许单一观看者驱动、全程不落盘、降档时弹一句说明（不偷偷降）。
+    try { if (localStorage.getItem('hqWStep') === '0') return; } catch (eF) { return; }
+    if (typeof HQMODE === 'undefined' || !HQMODE.autoFps || !HQMODE.autoKbps) return;
+    if (document.hidden) return;
+    try { if (Number(localStorage.getItem('hqW') || 0) >= 640) return; } catch (e0) { }
+    var now = Date.now();
+    if (now - (Number(WSTEP.at) || 0) < 5000) return;   // 同上：不能用 | 0 处理时间戳
+    WSTEP.at = now;
+    var rtt = Number(rttMs) || 0;
+    if (rtt <= 0) return;
+    // 2026-11-19（单一所有者）：主路只有一个编码宽度，多端各跑一套阶梯会互相打架
+    //（实测：手机 App + 桌面标签页各降一次，30 秒保护被绕过，宽度一路掉到 928）。
+    // 判据用「只有 1 个观看者」—— 多端同时在线时保守不动。
+    // 注：不能用 status.active.cid（那字段只在有输入时才记，空闲时为 null）。
+    fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (st0) {
+        if (!st0 || Number(st0.viewers) !== 1) { try { WSTEP.bad = 0; WSTEP.good = 0; } catch (e4) { } return; }
+        wStepDecide(rtt);
+      })
+      .catch(function () { });
+  } catch (e) { }
+}
+setInterval(function () { try { wStepTick(); } catch (e) { } }, 5000);
 // 2026-11-12：删掉启动即降码率（只在真检测到丢包时才降，避免一加载就把画质压到 12M）
 
 // ---- 单窗口采集（实验）--------------------------------------------------------
@@ -2765,12 +2937,24 @@ async function startRtc264() {
   // 2026-11-16：每次新会话都可以再报一次"没画面"（服务端那边有 60 秒的去重）
   R.devFailSent = 0;
   // 2026-11-12 HEVC P1：这次向服务端请求的 codec（服务端可能拒绝/降级，以 offer 响应为准）
-  const reqCodec = (h264.codec === 'hevc') ? 'hevc' : 'h264';
+  // 2026-11-19（**老 bug 修复：一旦落到 H.264 就永远回不来**）：
+  // 旧写法按"当前正在收的编码"决定要什么：
+  // 收到 h264 就要 h264，形成闭环自锁。后果：只要第一台设备占了 HEVC 主路，
+  // 后面的设备一旦落进 H.264 第二路，就永远停在低档位（实测那条 ABR 还会崩到 2Mbps），
+  // 而用户清空重连也没用。现在改成**按设备能力**要 HEVC；只有"回落冷却窗口内"才暂时降级
+  //（冷却会自己过期，页面重开也会重试一次）。
+  const wantHevcNow = (function () {
+    try { if (typeof hevcFallbackBlocked === 'function' && hevcFallbackBlocked()) return false; } catch (e0) { }
+    try { if (h264.codec === 'hevc') return true; } catch (e1) { }
+    try { if (window.__hevcCap && (__hevcCap.wc || __hevcCap.hw || __hevcCap.main10)) return true; } catch (e2) { }
+    return false;
+  })();
+  const reqCodec = wantHevcNow ? 'hevc' : 'h264';
   R.reqCodec = reqCodec;
   // 2026-11-11（C 方案）：建会话前先问服务端"我该走哪一路"。
   // 只在没有/超过 20 秒没问过时才问（重连循环里不必每次都问）。
   try {
-    const wantCodecNow = (h264.codec === 'hevc') ? 'hevc' : 'h264';
+    const wantCodecNow = wantHevcNow ? 'hevc' : 'h264';
     if (!R.streamAt || Date.now() - R.streamAt > 20000 || R.pickedCodec !== wantCodecNow) {
       const wantF = Number((function () { try { return localStorage.getItem('hqFps'); } catch (e) { return 0; } })() || R.inFps || 0);
       const wantK = Number((function () { try { return localStorage.getItem('hqKbps'); } catch (e) { return 0; } })() || 0);
@@ -3334,7 +3518,7 @@ try {
       try {
         fetch('/wc264-diag?k=' + encodeURIComponent(KEY), {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ devCapOnly: 1, devCap: __devCapDev(), ua: navigator.userAgent }), cache: 'no-store'
+          body: JSON.stringify({ devCapOnly: 1, devCap: __devCapDev(), ua: navigator.userAgent, persist: false }), cache: 'no-store'
         }).catch(function () { });
       } catch (e) { }
     };
@@ -3953,7 +4137,9 @@ async function rtc264Stats() {
           const _lostNow = Number(_lw.lost || 0);
           const _gapsNow = Number((_lw.stats && _lw.stats.gaps) || 0);
           if (RTC264._nlAt === undefined) { RTC264._nlAt = _now; RTC264._nlLost = _lostNow; RTC264._nlGaps = _gapsNow; }
-          if (_now - (RTC264._nlAt | 0) >= 5000) {
+          // 2026-11-19：原来写 (RTC264._nlAt | 0)，位或零会把毫秒时间戳截成 32 位 → 这个
+          // 5000ms 窗口判定**永远成立**，等于"每帧都刷新基线"，弱网判断形同虚设。
+          if (_now - (Number(RTC264._nlAt) || 0) >= 5000) {
             const _dLost = _lostNow - (RTC264._nlLost | 0);
             const _dGaps = _gapsNow - (RTC264._nlGaps | 0);
             if (_dLost >= 2 || _dGaps > 0) RTC264._nlBadUntil = _now + 15000;   // 15 秒内不怪设备
@@ -3965,7 +4151,9 @@ async function rtc264Stats() {
         // 2026-11-13（用户实测）：全手动模式下仍然被自动降档 → 用户看到"我开的是全手动，它还自己跳"。
         // 手动就是手动：只有 autoFps=true 才允许自动升降；真实解码错误仍走 HEVC 回落/重连，不走这里。
         const _autoFpsOn = (typeof HQMODE !== 'undefined') && HQMODE.autoFps === true;
-        if (_autoFpsOn && !_netLossy && _autoDowns < 2 && ((_need && _rsHot) || _need2) && !RTC264.downshifting && _now - (RTC264.lastDown | 0) > 90000) {
+        // 2026-11-19：原 (RTC264.lastDown | 0) 同理 —— 90 秒间隔守卫一直是失效的，
+        // 这就是代码注释里说的"弱网自动降档风暴"（90 秒连降 7 档）能发生的原因之一。
+        if (_autoFpsOn && !_netLossy && _autoDowns < 2 && ((_need && _rsHot) || _need2) && !RTC264.downshifting && _now - (Number(RTC264.lastDown) || 0) > 90000) {
           window.__autoDowns = _autoDowns + 1;   // 跨重连累计，别让重连把它清零
           RTC264.downshifting = true;
           RTC264.lastDown = _now;
@@ -4020,7 +4208,7 @@ async function rtc264Stats() {
       if (_autoUpEnabled && _autoFpsOn2 && _w2 && _w2.on && _in2 > 0 && RTC264.dw && RTC264.dw.length >= 8) {
         const _now2 = Date.now();
         const _avg2 = RTC264.dw.reduce(function (a, b) { return a + b; }, 0) / RTC264.dw.length;
-        const _stable = _avg2 >= _in2 * 0.9 && !(_now2 - (_w2._rsAt | 0) < 20000);
+        const _stable = _avg2 >= _in2 * 0.9 && !(_now2 - (Number(_w2._rsAt) || 0) < 20000);
         RTC264.goodTicks = _stable ? ((RTC264.goodTicks | 0) + 1) : 0;
         // 2026-11-12（透明化）：自动回升的上限 —— 手动模式认"用户选的档"，
         // 自动模式认"自动起步档"（默认 120），绝不擅自超过。
@@ -4029,7 +4217,7 @@ async function rtc264Stats() {
           : (Number(HQMODE.autoStartFps || 0) || 120);
         const _ups = RTC264.ups | 0;
         if (RTC264.downgraded && _want > _in2 && RTC264.goodTicks >= 15 && _ups < 2 &&
-            _now2 - (RTC264.lastUp | 0) > 30000 && !RTC264.downshifting) {
+            _now2 - (Number(RTC264.lastUp) || 0) > 30000 && !RTC264.downshifting) {
           RTC264.goodTicks = 0;
           RTC264.lastUp = _now2;
           RTC264.ups = _ups + 1;
@@ -4744,7 +4932,19 @@ async function startH264() {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           client: (typeof paClientId === 'function' ? paClientId() : ''), width: _dc ? _dc.w : 0, fps: _dc ? _dc.fps : 0, kbps: 0,
-          codec: (String(h264.codec || '').toLowerCase() === 'hevc') ? 'hevc' : 'h264',
+          // 2026-11-20（**顺序 bug 根治**）：这次选路发生在 resolveSessionCodec() **之前**，
+          // 那时 h264.codec 还是 'h264' → 服务端看到 codec=h264 就把这台设备分进 H.264 第二路，
+          // 而"能解 HEVC 就升级到 WS+HEVC"的代码在后面才跑，已经晚了。
+          // 这就是用户反复反馈的"只要一台设备连了 HEVC，后面的全被推去 H.264"。
+          // 改成按**设备能力**报：能解（wc&&hw）且不在回落窗口内，就报 hevc。
+          codec: (function () {
+            try {
+              if (String(h264.codec || '').toLowerCase() === 'hevc') return 'hevc';
+              if (typeof __hevcCap !== 'undefined' && __hevcCap && __hevcCap.wc && __hevcCap.hw
+                && !(typeof hevcFallbackBlocked === 'function' && hevcFallbackBlocked())) return 'hevc';
+            } catch (e0) { }
+            return 'h264';
+          })(),
           pv: PA_PAGE_VER,
           devCap: _dc ? { max: { w: _dc.w, h: _dc.h, f: _dc.fps }, hz: (window.screen && screen.height) ? 0 : 0, n: 1 } : null
         })
@@ -5273,7 +5473,7 @@ function ws264Diag() {
       if (P.worklet) {
         // worklet 模式：stat 由音频线程每秒回传；还没回传（上下文挂起）时也给 w:1，别误报成 ScriptProcessor
         const s = P.stat || {};
-        return { w: 1, st: P.ctx ? String(P.ctx.state) : '?', ms: s.ms | 0, ur: s.ur | 0, sk: s.sk | 0, dp: s.dp | 0, hd: s.hd | 0, ch: P.chunks | 0 };
+        return { w: 1, st: P.ctx ? String(P.ctx.state) : '?', ms: s.ms | 0, ur: s.ur | 0, sk: s.sk | 0, dp: s.dp | 0, hd: s.hd | 0, tg: s.tg | 0, ch: P.chunks | 0 };
       }
       const R = PCM_RING;
       return { w: 0, ms: Math.round(R.avail / 96), ur: R.underruns | 0, sk: R.trimSkip | 0, dp: R.trimDup | 0, hd: R.hardDrops | 0, ch: (P.chunks | 0),
@@ -8447,13 +8647,28 @@ bindImg(img);
   // ---- 小文件传输（2026-11-03，A5 第二步）--------------------------------------
   // 上传：XHR 原始字节流 POST /file?name=…（带进度）；列表/下载：GET /files、GET /file?name=…
   function h264QualityBind(box) {
-    const wSel = box.querySelector('#hqW');
-    const fpsSel = box.querySelector('#hqFps');
+    const wSel = box.querySelector('#hqW');    const fpsSel = box.querySelector('#hqFps');
     const kSel = box.querySelector('#hqKbps');
     const winCb = box.querySelector('#hqWin');
     const autoBtn = box.querySelector('#hqAuto');
     const msg = box.querySelector('#hqMsg');
     if (!wSel || !fpsSel || !kSel) return;
+    // 2026-11-19（明示但不啰嗦）：选项只留数字；"本机屏显示不了这么大"的信息挪到
+    // 选择器旁边一句提示 —— 保留透明度，又不给每个档位挂长后缀（用户要求去掉后缀）。
+    try {
+      var _capShow = _dispCapW();
+      var _hintEl = box.querySelector('#hqWhint');
+      if (_hintEl && _capShow > 0) {
+        var _maxOpt = 0;
+        for (var _oi = 0; _oi < wSel.options.length; _oi++) {
+          var _v2 = Number(wSel.options[_oi].value) || 0;
+          if (_v2 > _maxOpt) _maxOpt = _v2;
+        }
+        _hintEl.textContent = (_maxOpt > _capShow * 1.02)
+          ? ('本机屏实际只显 ' + _capShow + '，更高档会按屏宽送')
+          : '';
+      }
+    } catch (eW) { }
   // 2026-11-18：原生播放器入口 —— 只有装进 App 壳（有 paAppBridge）时才显示；
   // 点了就让壳层拦截 lightscreen://native 拉起 NativePlayerActivity。
   try {
@@ -8551,7 +8766,9 @@ bindImg(img);
         const k = Number(kSel.value) || HQMODE.lastKbps || HQMODE.effKbps || 20000;
         const aF = (want === 'both' || want === 'fps');
         const aK = (want === 'both' || want === 'kbps');
-        await hqApplyMode(aF, aK, f, k);
+        // 全自动 = 放弃手工宽度，清掉记忆，回到"按可显示尺寸收敛"
+        if (want === 'both') { try { localStorage.removeItem('hqW'); } catch (e0) { } }
+        await hqApplyMode(aF, aK, f, k, false, true);
         paintModeRow();
         setMsg('画质模式已切换：' + (aF && aK ? '全自动' : aF ? '帧率自动' : aK ? '码率自动' : '全手动')
           + (HQMODE.pin ? '（已固定，下次打开沿用）' : '（下次打开仍默认全自动）'), '#8CE58C');
@@ -8573,11 +8790,12 @@ bindImg(img);
       if (HQMODE.autoFps || HQMODE.autoKbps) {
         const f = HQMODE.lastFps || HQMODE.effFps || Number(fpsSel.value) || 120;
         const k = HQMODE.lastKbps || HQMODE.effKbps || Number(kSel.value) || 20000;
-        await hqApplyMode(false, false, f, k);
+        await hqApplyMode(false, false, f, k, false, true);
         paintAuto();
         setMsg('已切到全手动：' + f + 'fps / ' + Math.round(k / 1000) + 'Mbps（下次打开仍默认全自动）', '#8CE58C');
         return;
       }
+      try { localStorage.removeItem('hqW'); } catch (e0) { }   // 全自动：放弃手工宽度
       await hqApplyMode(true, true);
       paintAuto();
       setMsg('已切回全自动：帧率按设备能力、码率按丢包自适应（每次打开默认全自动）', '#8CE58C');
@@ -8600,6 +8818,9 @@ bindImg(img);
         }
         fpsSel.value = String(j.fps);
         kSel.value = String(j.kbps);
+        // 2026-11-19：把服务端当前的"流宽高比"学下来，_dispCapW() 用它算可显示宽度上限。
+        // 不写死 16:10 —— 换一台 16:9 的电脑，这里会自动跟着变。
+        try { if (Number(j.height) > 0 && Number(j.width) > 0) PA_STREAM_ASPECT = Number(j.width) / Number(j.height); } catch (e0) { }
         // 2026-11-10：自动降档判据要用"输入帧率"，这里把服务端当前档位记下来
         try { RTC264.inFps = Number(j.fps) || 0; } catch (e) { }
         // 2026-11-10：把用户在设置里**显式选过**的画质，在这次页面加载时和服务端对齐。
@@ -8728,7 +8949,9 @@ bindImg(img);
         const j = await (await fetch('/h264-quality', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           // C 方案：第二路的设备改画质时带 stream:2 —— 服务端只改第二路，不会打断第一台
-          body: JSON.stringify({ width: Number(wSel.value), fps: Number(fpsSel.value), kbps: Number(kSel.value), auto: false, stream: Number(RTC264.stream || 1), client: paClientId() })
+          // 2026-11-19（修 bug）：这一处是"用户在下拉框里亲手选值"，必须带 explicitDown:true，
+          // 否则服务端 persist-guard 会把任何"调低"的请求改回原值 → 用户看到的是"锁死调不了"。
+          body: JSON.stringify({ width: Number(wSel.value), fps: Number(fpsSel.value), kbps: Number(kSel.value), auto: false, explicitDown: true, stream: Number(RTC264.stream || 1), client: paClientId() })
         })).json();
         if (j && j.ok) {
           try { fpsSel.value = String(j.fps); wSel.value = String(j.width); kSel.value = String(j.kbps); } catch (e) { }
@@ -8742,6 +8965,9 @@ bindImg(img);
           try {
             localStorage.setItem('hqKbps', String(j.kbps));
             if (fpsChanged) localStorage.setItem('hqFps', String(j.fps));
+            // 2026-11-19：用户亲手选的宽度要记住（否则下次加载被"自动按可显示尺寸收敛"顶掉，
+            // 面板上看着能改、实际改不住）。点"全自动"会清掉这个键。
+            localStorage.setItem('hqW', String(Number(j.width) || 0));
           } catch (e) { }
           // 用户显式拍板 = 清掉自动降档的记录，让它重新从当前档位判断
           try {
@@ -11192,7 +11418,7 @@ bindImg(img);
     // 高清串流（H.264）手动设置：分辨率/帧率/码率
     body += setSection('画质与流量',
       '<div style="display:flex;gap:14px;flex-wrap:wrap;color:#c9ccd1;font-size:12.5px;align-items:center">'
-      + '<label>分辨率 <select id="hqW" class="paSel"><option value="1280">1280</option><option value="1440">1440</option><option value="1600">1600</option><option value="1920">1920</option><option value="2048">2048</option><option value="2304">2304</option><option value="2368">2368（实测上限）</option><option value="2560">2560（很多设备解不动）</option></select></label>'
+      + '<label>分辨率 <select id="hqW" class="paSel"><option value="640">640</option><option value="800">800</option><option value="960">960</option><option value="1024">1024</option><option value="1152">1152</option><option value="1280">1280</option><option value="1366">1366</option><option value="1440">1440</option><option value="1536">1536</option><option value="1600">1600</option><option value="1680">1680</option><option value="1728">1728</option><option value="1800">1800</option><option value="1920">1920</option><option value="2048">2048</option><option value="2160">2160</option><option value="2304">2304</option><option value="2368">2368</option><option value="2432">2432</option><option value="2560">2560</option></select><span id="hqWhint" style="color:#6b7078;font-size:11px;margin-left:6px"></span></label>'
       + '<label>帧率 <select id="hqFps" class="paSel"><option value="30">30</option><option value="60">60</option><option value="90">90</option><option value="120">120</option><option value="240">240（需设备支持）</option></select></label>'
       + '<label>码率 <select id="hqKbps" class="paSel"><option value="8000">8 Mbps（≈3.4 GB/时）</option><option value="12000">12 Mbps（≈5.3 GB/时）</option><option value="15000">15 Mbps（≈6.7 GB/时）</option><option value="20000">20 Mbps（≈8.9 GB/时）</option><option value="30000">30 Mbps（≈13.4 GB/时）</option><option value="50000">50 Mbps（≈22.5 GB/时）</option><option value="80000">80 Mbps（≈36 GB/时）</option><option value="100000">100 Mbps（≈45 GB/时）</option></select></label>'
       + '</div>'
@@ -11216,9 +11442,11 @@ bindImg(img);
       + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:#9aa0aa">'
       + '<span>编码：<b id="hevcState">—</b></span>'
       + '<button id="hevcRetry" style="background:#1f2a3a;color:#bcd4ff;border:1px solid #2d4a6e;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">重试 HEVC</button>'
-  // 2026-11-18：壳层原生播放器入口（MediaCodec→SurfaceView，真机实测 118fps，已是成熟功能不再是实验）。
+  // 2026-11-18：壳层原生播放器入口（MediaCodec→SurfaceView）。
+  // 2026-11-20（用户要求）：**它还没做好，目前是实验阶段** —— 按钮文案要如实说明，
+  // 别让人以为这是"更流畅的正式选项"（实测有 4 个已知缺陷，见 docs/手册详情-原生播放器与事故复盘.md）。
   // 只在 App 壳里显示（浏览器没有 MediaCodec 权限，只能走 WebCodecs）。
-  + '<button id="paNativeBtn" style="display:none;background:#22402e;color:#b9f6ca;border:1px solid #2f6f3f;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">原生播放器（118fps，更流畅）</button>'
+  + '<button id="paNativeBtn" style="display:none;background:#22402e;color:#b9f6ca;border:1px solid #2f6f3f;border-radius:9px;padding:6px 12px;font-size:12.5px;cursor:pointer">原生播放器（实验版 · 还没做好）</button>'
       + '</div>'
       + '<div id="hevcMsg" style="font-size:11.5px;color:#6b7078;margin-top:4px;line-height:1.6"></div>'
   + '<div id="hqCap" style="font-size:11.5px;color:#6b7078;margin-top:6px;line-height:1.6"></div>');
@@ -12457,7 +12685,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-19.8';
+export const PAGE_VER = '2026-11-20.32';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

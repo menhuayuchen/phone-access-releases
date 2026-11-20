@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>quality-lowtext - fine text placed in the LOWER half (avoids in-app HUD overlays)</title>
+<style>
+  /* Why this page exists (2026-11-19):
+     quality-lite.html puts its text block at the TOP. On a phone, the product's own HUD
+     (LightScreen's top capsule, UU's left overlay) covers that area, so any text-band
+     PSNR/SSIM is measuring the overlay instead of the codec. This page keeps the magenta
+     alignment frame (so quality-metrics.py --auto still works) but puts every critical
+     element in the lower half, well away from both products' overlays. */
+  html,body{margin:0;padding:0;background:#000;overflow:hidden;font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;}
+  #frame{position:fixed;left:0;top:0;right:0;bottom:0;box-sizing:border-box;border:12px solid #ff00ff;}
+  #inner{position:absolute;left:16px;top:16px;right:16px;bottom:16px;}
+  #block{position:absolute;left:6%;right:6%;top:52%;bottom:6%;color:#fff;}
+  .t1{font-size:30px;line-height:38px;font-weight:700;}
+  .t2{font-size:20px;line-height:28px;}
+  .t3{font-size:15px;line-height:22px;}
+  #rules{display:flex;height:26px;margin-top:8px;background:#fff;}
+  #rules div{flex:1;}
+  #rules div:nth-child(odd){background:#000;}
+  #label{position:absolute;left:6%;top:48%;font-size:13px;color:#8f8;}
+</style>
+</head>
+<body>
+<div id="frame"></div>
+<div id="inner">
+  <div id="label">LOWTEXT - fine text + 1px rules placed low, clear of any in-app HUD</div>
+  <div id="block">
+    <div class="t1">清晰度测试 SCREEN-QUALITY 2026-11-19</div>
+    <div class="t2">这一行如果每个字都清楚，说明文字没有被压缩：轻屏 vs UU远程</div>
+    <div class="t3">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="t3">细笔画字符：一丨丿丶乙乚丶 亅 丿 乀 丨 ㄅ ｜ 几 一 这些在低码率下最容易糊成一团。</div>
+    <div class="t3">小号数字：1234567890 1234567890 1234567890 1234567890 1234567890</div>
+    <div class="t3">This is a fine-detail readability test for remote-desktop codecs.</div>
+    <div id="rules"></div>
+  </div>
+</div>
+</body>
+</html>

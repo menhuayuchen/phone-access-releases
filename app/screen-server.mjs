@@ -1410,7 +1410,10 @@ function h264SendFrame(ws, tsUs, key, data) {
 //   · 连续 6 个窗口（30 秒）零 gap 且低于目标 → 码率 ×1.12（不超过目标）；
 //   · 用户手动改画质（目标变化）→ 从新目标重新开始。
 // 下限 max(3000, 目标×0.35)，避免把画面压成马赛克。
-const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, fastAt: 0, fastTo: 0, fastCap: 0, fastCapAt: 0, startedAt: 0, peak: 0, sessCid: '', samples: [] };
+const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, fastAt: 0, fastTo: 0, fastCap: 0, fastCapAt: 0, startedAt: 0, peak: 0, sessCid: '', samples: [],
+  // 2026-11-20（软顶按"拥塞持续多久"过期）：badFrom=本轮拥塞开始时刻，badLast=最近一次降档时刻，
+  // softMs=本轮软顶的过期窗口。默认 180 秒 = 旧行为，量到本轮持续时间就按 30~180 秒算。
+  badFrom: 0, badLast: 0, softMs: 180000 };
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
 const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
@@ -1584,6 +1587,8 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 2026-11-19：客户端报的"持续卡"比服务端 gap 更值得信任 → 降幅 0.65 → 0.7（仍属重降）
         apply(ABR.kbps * 0.7, '5 秒内 ' + effGap + ' 次跟不上' + whyCli);
         ABR.soft = ABR.kbps; ABR.softAt = now;
+        if (!ABR.badFrom) ABR.badFrom = now;      // 2026-11-20：本轮拥塞开始
+        ABR.badLast = now;
         noteFastOvershoot();
       } else if (effGap === 1) {
         // 2026-11-18：单次 gap 从 ×0.85 改成 ×0.9 —— 偶发一次就砍 15% 太狠，
@@ -1593,9 +1598,26 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         ABR.calm = 0;
         apply(ABR.kbps * (cli.level >= 1 && dGap < 1 ? 0.92 : 0.9), '5 秒内 1 次跟不上（温和降）' + whyCli);
         ABR.soft = ABR.kbps; ABR.softAt = now;
+        if (!ABR.badFrom) ABR.badFrom = now;      // 2026-11-20：本轮拥塞开始
+        ABR.badLast = now;
         noteFastOvershoot();
       } else {
         ABR.calm++;
+        // 2026-11-20（软顶按"本轮拥塞持续多久"过期）：
+        // 起因（真机实测，2026-11-20）：同一 Tailscale 隧道灌 3 路大文件 6 秒 → 码率 50000→35000，
+        // 之后软顶把它钉在 37800，**要等满 180 秒**才允许再往上爬。用户的感受就是
+        // "就卡了 10 秒，接下来三四分钟画质只有 76%，而链路早就好了"。
+        // 所以改成：拥塞持续 10 秒 → 软顶 40 秒过期；持续 45 秒以上 → 仍是 180 秒（避免在
+        // 同一段弱网里反复试探）。只在"第一个平静窗口"结算一次。
+        if (ABR.badFrom) {
+          const durMs = Math.max(0, (ABR.badLast || ABR.badFrom) - ABR.badFrom);
+          ABR.softMs = Math.min(180000, Math.max(30000, durMs * 4));
+          try {
+            console.log('h264: [abr] 本轮拥塞持续 ' + Math.round(durMs / 1000) + ' 秒 → 软顶 '
+              + Math.round(ABR.softMs / 1000) + ' 秒后过期（当前 ' + ABR.kbps + 'kbps）');
+          } catch { }
+          ABR.badFrom = 0; ABR.badLast = 0;
+        }
         // 2026-11-20（宗旨：让用户用得舒服）—— **快恢复通道**。
         // 起因（release-tools\limit-lab.cjs 实测）：被限速到 5M 后再放开 90 秒，
         // 码率只从 6383 爬到 7183（+12%），两遍都爬不到基线的 25%；
@@ -1636,7 +1658,9 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
           // 帧率 85~95fps，偶发单次 120~170ms 空档；而贴 50M 时是"每秒都可能有 ≥80ms 空档"。
           let upTo = ceiling;
           if (ABR.soft > 0) {
-            if (now - ABR.softAt > 180000) ABR.soft = 0;
+            // 2026-11-20：过期窗口不再是常数 180 秒，而是按"本轮拥塞持续多久"算出来的 softMs
+            const _softWin = Number(ABR.softMs) > 0 ? Number(ABR.softMs) : 180000;
+            if (now - ABR.softAt > _softWin) { ABR.soft = 0; ABR.softMs = 180000; }
             else upTo = Math.min(ceiling, Math.max(Math.round(ABR.soft * 1.08), Math.round(ABR.soft) + 800));
           }
           if (ABR.kbps < upTo) {
@@ -4617,6 +4641,23 @@ function s2PickStream(clientId, w, fps, kbps, opts) {
     }
     releasePrimaryIf(cid);   // 同上：一直在第二路看的设备，也不该占着主路主人
     return { stream: 2, reason: 'my-second', owner: false, profile: S2.profile || null };
+  }
+  // 2026-11-20（用户反复反馈的老 bug 根治：**能解 HEVC 的设备被塞进 H.264 第二路**）。
+  // 现场（两台真机）：手机在主路吃 HEVC 2368x1480；平板自报 hevc=1/1/1（明明能解），
+  // 却拿到第二路 1920x1200@60 H.264。原因：主路已有主人 → 走到下面"第二路空着就单开"
+  // → 而第二路天生是 H.264。用户的感受是"只要一台设备连了 HEVC，后面的全被推去 H.264"。
+  // 修法：能解 HEVC 的设备**共享主路**（主路本来就支持多观众，guest 只读、不改档位）。
+  // 只有"想要的档位明显低于主路"（弱设备，需要在第二路独立降档）才仍然单开第二路。
+  if (wantCodec === 'hevc') {
+    const _wantW = Math.round(Number(w) || 0);
+    const _nearMain = !_wantW || (_wantW >= H264_W * 0.75 && _wantW <= H264_W * 1.05);
+    if (_nearMain) {
+      try {
+        console.log('rtc264: [分路] 这台能解 HEVC（要 ' + (_wantW || '-') + '，主路 ' + H264_W
+          + '）→ 共享主路，不占第二路（client=' + (cid || '-') + '）');
+      } catch { }
+      return { stream: 1, reason: 'share-primary-hevc', owner: false, profile: null };
+    }
   }
   // 第二路空着 → 给这台设备单开
   if (DEVICE.level === 0 && (!S2.ownerClient || (Date.now() - (S2.ownerAt || 0) > 90 * 1000))) {

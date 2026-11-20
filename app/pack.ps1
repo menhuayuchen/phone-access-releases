@@ -141,6 +141,11 @@ $appFiles = @(
   'supervise.ps1',
   # 2026-11-10：WebCodecs 自研接收端的 Worker（绕过浏览器 jitter buffer 用）
   'wc264-worker.js',
+  # 2026-11-20（真 bug，发布前抓到）：pcm-worklet.js 是 2026-11-17 新增的音频处理器
+  # （AudioWorklet：低延迟 + 抗爆音 + 音画同步），但当时忘了加进这份清单 →
+  # 自那以后**每个包都缺它**，客户一直静默回落到老的 ScriptProcessor 音频路径
+  # （延迟更高、偶发爆音）。页面用 addModule('/pcm-worklet.js') 加载，缺文件不报错、只是降级。
+  'pcm-worklet.js',
   'autostart.ps1',
   'run-autostart.vbs',
   'install-elevated-input.ps1',

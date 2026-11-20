@@ -853,6 +853,11 @@ public class MainActivity extends Activity {
     private static final String UPDATE_JSON = "https://menhuayuchen.github.io/phone-access-releases/android/version.json";
     // 2026-11-18：原生播放器的请求码（它的「设置」按钮要把用户送回页面的设置面板）
     private static final int REQ_NATIVE = 0x4E41;
+    // 2026-11-20（用户报：App 里「传文件 → 选择文件」点了没反应）：
+    // WebView 的 <input type="file"> 必须由 onShowFileChooser 接住并自己去开系统选择器，
+    // 否则根本不弹框（WebChromeClient 默认返回 false）。这里记住回调，等 onActivityResult 回填。
+    private static final int REQ_PICK_FILE = 0x51;
+    private android.webkit.ValueCallback<android.net.Uri[]> fileCb;
     private void checkAppUpdate() {
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1032,6 +1037,29 @@ public class MainActivity extends Activity {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 try { request.grant(request.getResources()); } catch (Throwable ignored) { }
+            }
+
+            // 2026-11-20：让页面里的 <input type="file">（传文件、头像等）真的能打开系统选择器。
+            @Override
+            public boolean onShowFileChooser(WebView v, android.webkit.ValueCallback<android.net.Uri[]> cb,
+                                             FileChooserParams params) {
+                try {
+                    if (fileCb != null) { try { fileCb.onReceiveValue(null); } catch (Throwable ignored) { } }
+                    fileCb = cb;
+                    Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("*/*");                       // 页面允许多选、任意类型
+                    if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    } else {
+                        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);   // 页面写的是 multiple
+                    }
+                    startActivityForResult(Intent.createChooser(i, "选择文件"), REQ_PICK_FILE);
+                    return true;
+                } catch (Throwable t) {
+                    fileCb = null;
+                    return false;
+                }
             }
         });
 
@@ -1775,6 +1803,25 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        // 2026-11-20：文件选择器返回 → 把选中的 URI 回填给 WebView（支持多选）
+        if (requestCode == REQ_PICK_FILE) {
+            android.net.Uri[] out = null;
+            try {
+                if (resultCode == RESULT_OK && data != null) {
+                    android.content.ClipData cp = data.getClipData();
+                    if (cp != null && cp.getItemCount() > 0) {
+                        out = new android.net.Uri[cp.getItemCount()];
+                        for (int i = 0; i < cp.getItemCount(); i++) out[i] = cp.getItemAt(i).getUri();
+                    } else if (data.getData() != null) {
+                        out = new android.net.Uri[]{ data.getData() };
+                    }
+                }
+            } catch (Throwable ignored) { }
+            android.webkit.ValueCallback<android.net.Uri[]> cb = fileCb;
+            fileCb = null;
+            if (cb != null) { try { cb.onReceiveValue(out); } catch (Throwable ignored) { } }
+            return;
+        }
         if (requestCode != REQ_NATIVE) return;
         String action = null;
         try { action = data == null ? null : data.getStringExtra("action"); } catch (Throwable ignored) { }

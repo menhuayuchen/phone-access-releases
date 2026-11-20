@@ -38,7 +38,7 @@ async function runAbrProbe(opts = {}) {
   const PAUSE = Number(opts.pause ?? 8);
   const AFTER = Number(opts.after ?? 32);
   const BASE = opts.base || 'http://127.0.0.1:8660';
-  const TIMEOUT_CAP = Number(opts.cap ?? 75);          // 安全上限：绝不无限等
+  const TIMEOUT_CAP = Number(opts.cap ?? (HOLD + PAUSE + AFTER + 20));   // 安全上限：跟着窗口走，别把窗口自己砍掉
   const lines = [];
   const say = (s) => { lines.push(s); if (opts.verbose) console.log(s); };
 
@@ -56,9 +56,38 @@ async function runAbrProbe(opts = {}) {
     } catch { return null; }
   };
 
-  const first = await st();
+  const first0 = await st();
+  if (!first0) return { ok: false, reason: '服务端 /h264-status 不可达', lines };
+
+  // 2026-11-20（修探针自身的假红灯）：**先把观众连上，再判 ABR**。
+  // 原来这一步直接判 `abrKbps === 0` 就返回失败 —— 可是服务端在**没有观众**时会
+  // h264AbrReset()，abrKbps 恒为 0。于是 `smoke --abr` 在"没人在看"的时候 100% 报红
+  // （实测连吃 2 次假失败，一次还误判成"向上自适应失效"）。现在探针自己当观众。
+  const ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/ws-h264?k=' + encodeURIComponent(key));
+  ws.binaryType = 'arraybuffer';
+  let frames = 0;
+  ws.on('message', () => { frames++; });
+  ws.on('error', () => { });
+  const openedP = new Promise((r) => {
+    if (ws.readyState === 1) return r(true);
+    ws.once('open', () => r(true));
+    setTimeout(() => r(ws.readyState === 1), 8000);
+  });
+  if (!(await openedP)) return { ok: false, reason: '连不上 /ws-h264（服务端没在跑？）', lines };
+
+  let first = await st();
   if (!first) return { ok: false, reason: '服务端 /h264-status 不可达', lines };
-  if (!first.abr) return { ok: false, reason: 'abrKbps 为 0（ABR 未初始化：可能没有观众 / 不是原生编码器）', lines };
+  {
+    const dl = Date.now() + 20000;
+    while (!Number(first.abr) && Date.now() < dl) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const s = await st();
+      if (s) first = s;
+    }
+  }
+  if (!Number(first.abr)) {
+    return { ok: false, reason: '连上观众 20 秒后 abrKbps 仍为 0（原生编码器没起来？当前不是 native 编码器？）', lines };
+  }
 
   // 2026-11-18（关键前置）：**先等 ABR 有"下降空间"再测**。
   // 踩过三次：上一轮卡顿把 ABR 打到 floor（上限×0.3，50M 就是 15000）后，
@@ -88,18 +117,13 @@ async function runAbrProbe(opts = {}) {
   }
 
   const samples = [];
-  const ws = new WebSocket(BASE.replace(/^http/, 'ws') + '/ws-h264?k=' + encodeURIComponent(key));
-  ws.binaryType = 'arraybuffer';
-  let frames = 0;
-  ws.on('message', () => { frames++; });
-  ws.on('error', () => { });
 
   const t0 = Date.now();
   const el = () => String(((Date.now() - t0) / 1000) | 0).padStart(3);
 
   const done = new Promise((resolve) => {
     let opened = false;
-    ws.on('open', () => {
+    const onOpen = () => {
       opened = true;
       setTimeout(() => {
         try { ws._socket.pause(); } catch { }
@@ -109,7 +133,9 @@ async function runAbrProbe(opts = {}) {
           say('  [' + el() + 's] **恢复读取**（观察是否自己爬回来）');
         }, PAUSE * 1000);
       }, HOLD * 1000);
-    });
+    };
+    // 2026-11-20：观众在上面已经连上了，所以这里可能"早就 open"，不能再挂 on('open') 等（永远等不到）
+    if (ws.readyState === 1) onOpen(); else ws.once('open', onOpen);
 
     const timer = setInterval(async () => {
       const s = await st();

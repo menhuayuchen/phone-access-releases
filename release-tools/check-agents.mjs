@@ -91,6 +91,10 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
     ['release-tools/check-page.mjs', '模板完整性校验器（§5-②）'],
     ['release-tools/smoke.mjs', '一键体检（§5-①）'],
     ['release-tools/check-gop.cjs', 'GOP 检查（§5-①b/③）'],
+    // 2026-11-20：限速台架与档位 A/B 台架（§8 有说明，删了就等于把"被限速"的度量能力弄丢）
+    ['release-tools/limit-lab.cjs', '限速台架（§8 带宽/限速可读数）'],
+    ['release-tools/tier-lab.cjs', '档位 A/B 台架（§8 降分辨率 vs 降帧率）'],
+    ['release-tools/abr-probe.cjs', 'ABR 双向探针（§8 自适应诊断）'],
     // 2026-11-19：文档瘦身的配套检索工具（AGENTS 超注入上限后，细节靠它按需捞）
   ['release-tools/remember.cjs', '手册按需检索（AGENTS §12.A 索引）'],
   ['release-tools/check-agents.mjs', '本脚本自身（§11.2 复核入口）'],
