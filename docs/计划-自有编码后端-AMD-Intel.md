@@ -265,3 +265,44 @@ video-probe 探针：120 帧/秒、关键帧正常、最大缺口 <53ms
 ### 延迟的另一个真凶（已修，独立于编码器）
 ffmpeg 命令里 `-bufsize = 2×码率`（20M → 40Mbit）等于**编码器内可排队 2 秒**。
 改为 **0.5×码率**（实测新命令行 `bufsize=6000K`@12M）后 `touchMs p90` 从 **42ms → 10ms**。
+---
+
+## 12. 2026-11-20 `mf-dual.exe` 原型跑通（自研管线，替代 ffmpeg）
+
+`app/mf-dual.cs`（50KB）+ `app/bin/mf-dual.exe`。命令行：`mf-dual.exe test <W> <H> <fps> <kbps> <outPath> <seconds>`
+
+### 实测（混合模式，桌面 2560×1600，显示在 AMD 610M）
+
+| | 1280×800@60 / 12M | 2560×1600@60 / 40M |
+|---|---|---|
+| 编码帧 | 180/180 | 180/180 |
+| 实际 fps | **57.9（96.5%）** | **45.8（76%）** |
+| 字节 / 首帧 | 1.07MB / 118KB | 3.41MB / 368KB |
+| 总 CPU 平均/峰值 | 0.12 / 0.18 核 | 0.19 / 0.28 核 |
+| **抓帧+缩放+回读 CPU** | **0.07 核** | **0.08 核** |
+
+对比生产 ffmpeg 路径（同场景同档位）：**1.34 / 4.82 / 6.82 核** → 自研管线快 60~80 倍的 CPU 代价。
+适配器自动选中 `AMD Radeon 610M`（判据：`EnumOutputs(0)` + `DuplicateOutput` 成功，**没写死索引**）；
+MFT 自动选 `AMDh265Encoder`（AMD>Intel>MS DX12 优先级）。
+
+### 唯一剩余卡点：单 staging 的 `Map` 是 GPU 同步等待
+分段计时：`grab+blit=0.21ms / readback=10.97ms / mf_submit=0.59ms / drain=0.08ms`；
+readback 内部 `copyres=0.00 / map=10.58 / memcpy=0.34 / unmap=0.01`。
+CPU 只有 0.07 核 → **纯等待**，不是算力不够。解法：**双 staging 轮换，Map 上一帧**（预计 1600p 回到 60fps）。
+
+### SharpDX VideoProcessor 的坑（做后续版本必看）
+1. `new Device(DriverType.Hardware)` 会取 adapter 0 —— 混合模式下**不保证有显示输出**。必须
+   `Factory1 → GetAdapter1(i) → GetOutputCount()>0 → 在该 adapter 建 Device → DuplicateOutput 成功`。
+2. **E_INVALIDARG 元凶**：不要做"持久 BGRA 中转纹理 + 复用 InputView"；正确做法（同 nvenc-dual）：
+   **每帧对 duplication surface 新建 InputView 再 Blit**；NV12 目标用 Default 纹理（跨帧保留），
+   桌面静止时直接复用回读 —— 这一条把 47.8fps 提到 57.9fps。
+3. NV12 staging 布局：Y 从 `DataPointer`（pitch=`RowPitch`）；UV 在 `DataPointer + RowPitch*Height`；
+   **不要假设 `RowPitch == Width`**。
+4. VP 描述符：`InputFrameFormat=Progressive`、`Usage=PlaybackNormal`；NV12 目标纹理必须
+   `BindFlags.RenderTarget`；staging 必须 `Usage.Staging + BindFlags.None + CpuAccessFlags.Read`。
+5. `csc v4.0.30319` 是 **C# 5**：不能 `out bool x` 内联声明。
+
+### 验证手段的坑
+生产 ffmpeg 是 `--disable-everything`：**没有 raw HEVC demuxer**（`-f hevc` 报 Unknown input format）。
+所以裸 `.h265` 不能用它解码验证；本轮的替代验证 = 全文件 NAL 扫描
+（363 NAL、bad header 0、`AUD=180`/`TRAIL_R=179`/`CRA=1`/VPS+SPS+PPS 各 1）。**后续要真解码验证，得换完整 ffmpeg 或先封 MP4。**
