@@ -235,3 +235,33 @@ video-probe 探针：120 帧/秒、关键帧正常、最大缺口 <53ms
 
 **顺带确认**：产品不该假设"显示在 N 卡上"。任何双显卡笔记本（混合模式）、台式机接核显输出，
 都会命中这条 —— **必须检测 + 回落，永不黑屏**（task-4）。
+---
+
+## 11. 2026-11-20 **AMD HEVC 编码器实测通过**（mf-enc-test，系统内存输入）
+
+`app/mf-enc-test.cs`（子会话实现，48.7KB，独立 exe，不进生产）实测 **AMDh265Encoder**：
+
+| 项 | 结果 |
+|---|---|
+| MFT | `AMDh265Encoder`（ActivateObject 走 IMFActivate vtable 槽 33，rc=0） |
+| 1280×720@60 / 6M | 180/180 帧、**60.0fps**、1.24MB；吞吐上限 **605fps** |
+| **2560×1600@60 / 40M** | 180/180 帧、**60.0fps**、1.74MB；吞吐上限 **162fps（≥2.7 倍实时余量）** |
+| 首帧 | 720p=19,241B；1600p=**47,291B**；NAL 序列 `AUD+VPS+SPS+PPS+CRA`，起始码 `00 00 00 01` → **合法 HEVC IRAP，可解** |
+| 是否必须 D3D11 纹理 | **不必须**：系统内存 NV12 + MFCreateMemoryBuffer/Sample 直接喂通 |
+
+**结论**：非 N 卡做 **2K HEVC 硬编**在技术上成立；我们自己的后端可以走
+「GPU 缩放 → NV12 回读 → MF 编码」，替掉现在吃 6 核的 `hwdownload→BGRA→lanczos`。
+
+### 子会话踩到的 6 个坑（写下来，做 mf-dual.cs 时别再踩）
+1. `csc v4.0.30319` 只支持 **C# 5**：数字分隔符（`10_000_000L`）、对象初始化器里写分号都会编译错，
+   而 PowerShell 里 stderr 关键字判断不可靠 → **只能看 `$LASTEXITCODE`**。
+2. **`AMDh265Encoder` 在"暂无输出"时返回 `E_UNEXPECTED 0x8000FFFF`**，不是文档写的
+   `MF_E_TRANSFORM_NEED_MORE_INPUT`。当成失败会误报 + 刷屏（实测 180 次）。
+3. **EOS 后尾帧要真实 sleep** 才吐；立即轮询 3 次就放弃 → 180 帧只出 164（丢 16 帧）。
+4. `GetOutputStreamInfo` flags=`0x103` → **PROVIDES_SAMPLES(0x100) 为真，ProcessOutput 的 pSample 必须传 NULL**。
+5. 关键帧判定别"遇到每帧开头的 AUD(35) 就 return false" → 会假报 key=0。
+6. 逐像素造帧若算进计时窗口会严重压低 fps（1600p 从 148 掉到失真）→ 预生成底图 + memcpy 滚动。
+
+### 延迟的另一个真凶（已修，独立于编码器）
+ffmpeg 命令里 `-bufsize = 2×码率`（20M → 40Mbit）等于**编码器内可排队 2 秒**。
+改为 **0.5×码率**（实测新命令行 `bufsize=6000K`@12M）后 `touchMs p90` 从 **42ms → 10ms**。

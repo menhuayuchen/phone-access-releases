@@ -2021,7 +2021,7 @@ function nvencRcArgs(kbps, kind) {
     return ['-rc', 'cbr_ld_hq', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2', '-b:v', String(k) + 'K'];
   }
   return ['-rc', 'vbr', '-cq', String(H264_CQ), '-b:v', String(k) + 'K',
-    '-maxrate', String(Math.round(k * 1.5)) + 'K', '-bufsize', String(k * 2) + 'K'];
+    '-maxrate', String(Math.round(k * 1.5)) + 'K', '-bufsize', String(Math.round(k * 0.5)) + 'K'];
 }
 
 // 编码参数（ddagrab 全屏采集和单窗口采集共用）。只含编码器部分，不含封装尾巴。
@@ -2034,7 +2034,7 @@ function h264EncOnly() {
   if (H264_CODEC === 'hevc') {
     if (H264_QF) {
       return ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '22',
-        '-b:v', String(H264_KBPS) + 'K', '-maxrate', String(H264_KBPS) + 'K', '-bufsize', String(H264_KBPS * 2) + 'K',
+        '-b:v', String(H264_KBPS) + 'K', '-maxrate', String(H264_KBPS) + 'K', '-bufsize', String(Math.round(H264_KBPS * 0.5)) + 'K',
         '-g', g.gop, '-bf', '0', '-profile:v', 'main', '-tag:v', 'hvc1', ...g.extra];
     }
     return ['-c:v', 'hevc_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1',
@@ -2048,7 +2048,7 @@ function h264EncOnly() {
         // 画质优先：p4 + hq（编码延迟多 1 帧左右），VBR+CQ 让静态桌面吃满质量、动态时封顶 maxrate。
         // 代价：码率不再恒定（流量会波动），所以做成设置里的可选开关。
         ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '22',
-           '-b:v', String(H264_KBPS) + 'K', '-maxrate', String(H264_KBPS) + 'K', '-bufsize', String(H264_KBPS * 2) + 'K',
+           '-b:v', String(H264_KBPS) + 'K', '-maxrate', String(H264_KBPS) + 'K', '-bufsize', String(Math.round(H264_KBPS * 0.5)) + 'K',
            '-g', g.gop, '-bf', '0', ...(H264_NATIVE ? ['-profile:v', 'high', '-level', '5.2'] : []), ...g.extra]
         : ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', ...nvencRcArgs(H264_KBPS, 'h264'), ...(H264_NATIVE ? ['-profile:v', 'high', '-level', '5.2'] : []), '-g', g.gop, '-bf', '0', ...g.extra])
       : ['-c:v', 'h264_mf', '-scenario', 'display_remoting', '-rate_control', 'ld_vbr', '-quality', H264_QF ? '90' : '70',
