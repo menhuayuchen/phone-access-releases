@@ -203,3 +203,35 @@ ffmpeg -f lavfi -i color=black:s=1280x720:r=60 -t 2 -pix_fmt nv12 \
 `mf-enc-test.exe`：激活 `AMDh265Encoder` → 设 NV12 输入/HEVC 输出 → 喂 N 帧 → 报告
 「产出字节数 / 实际 fps / 首个 IDR 大小 / 是否报错」。这一步通过后，再把
 「DXGI 抓帧 → VideoProcessor → NV12 → MF 编码」串成 `mf-dual.cs`（与 nvenc-dual 同构，NVIDIA 路径不动）。
+---
+
+## 10. 2026-11-20 真机事故：混合显卡模式 100% 黑屏 → 已修（快速回落）
+
+**用户现场**："用设备连接上了，没有画面，但可以操控。"
+
+**根因链（实测）**：
+1. Legion Zone 显卡模式切「智能」后，**显示输出改由 AMD 610M 驱动**（`610M=2560x1600`、`RTX 5070` 无分辨率）。
+2. 我们的零拷贝链路 = **DXGI 复制"显示输出"的帧 → 直接喂 NVENC**。帧在 iGPU 上，NVIDIA 拿不到：
+   `OpenEncodeSessionEx` 全版本失败（api13/12/10/9 → rc=15，api11 → rc=1）。
+3. `nvenc.exe` 存活 **217~478ms** 就退出；服务端旧逻辑要"连续 4 次 + 有观众"才回落，
+   而且这个错误是**确定性设备不匹配**（不是 MapInputResource 那种瞬时资源），重试毫无意义。
+4. 视频链路空转 → **没画面**；输入通道独立 → **能操控**。
+
+**修法（`screen-server.mjs` 原生 stderr 处理）**：见到 `FAIL: init stream` / `OpenEncodeSessionEx`
+就认定"设备不匹配"，**立刻**设 `nativeDownUntil = now + 10min`、写 `lastError`、200ms 后
+`h264ForceRestart('native-device-mismatch')` → 走 ffmpeg 路径（`hevc_nvenc` + 过滤器，CPU 中转）。
+
+**实测修复后**：
+```
+[native] 初始化失败且属设备不匹配类 -> 10 分钟冷却，改用 ffmpeg（第 1 次）
+重建编码器（native-device-mismatch）
+[switch] 切档中断 1137ms → 首帧回来 2560x1600@120 codec=hevc
+video-probe 探针：120 帧/秒、关键帧正常、最大缺口 <53ms
+```
+
+**代价（要记住）**：混合模式下零拷贝不可用（`零拷贝=不可用（走过滤器）`），改走
+`ddagrab → CPU 下载 → swscale → hevc_nvenc`，**CPU 明显更高**（ffmpeg 进程持续吃 CPU）。
+真正的正解是"混合模式用核显编码器"（AMD MF / Intel oneVPL），也就是 §9 正在做的 MF 后端。
+
+**顺带确认**：产品不该假设"显示在 N 卡上"。任何双显卡笔记本（混合模式）、台式机接核显输出，
+都会命中这条 —— **必须检测 + 回落，永不黑屏**（task-4）。

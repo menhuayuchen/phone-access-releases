@@ -477,6 +477,9 @@ function devProfLoad() {
         step: Math.max(0, Math.min(8, Number(v.step) || 0)),
         fails: 0, okSince: 0, lastStepAt: Number(v.lastStepAt) || 0, lastStepDownAt: Number(v.lastStepDownAt) || 0,
         cap: (v.cap && typeof v.cap === 'object') ? v.cap : null,
+        // 2026-11-20：**这两个字段必须保住**。这里是白名单式重建，漏掉就会被静默丢弃 ——
+        // 而服务每次更新/重启都会重新 load 一次，等于"带宽上限一到重启就失效"。
+        bwCapW: Math.max(0, Number(v.bwCapW) || 0), bwCapAt: Number(v.bwCapAt) || 0,
         at: Number(v.at) || 0, devAt: Number(v.devAt) || 0
       };
       n++;
@@ -639,6 +642,16 @@ function devProfCeiling(cid) {
   if (pl[1] > 0) fps = Math.min(fps, pl[1]);
   // 2026-11-18（同 devProfCapFromDevCap）：以配置 kbps 为准，公式只作兜底。
   const kbps = Math.max(8000, Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : Math.round(w * fps * 0.12));
+  // 2026-11-20（带宽维度 · 用户要求"能上也能下、绝对不能影响体验"）：
+  // **只在"当前没有任何观众"时**才把带宽上限压进来 —— 因此这条永远不可能在会话中途改宽度
+  // （改宽度=重建编码器=黑屏高发区）。运行中的会话行为与改动前完全一致。
+  // fail-open：任何异常都退回未压制的 w，等价于"这个机制不存在"。
+  try {
+    if (!h264AnyViewer()) {
+      const bw = bwCapW(cid);
+      if (bw > 0 && bw < w) w = bw;
+    }
+  } catch { }
   return { w, h: evenDown(Math.max(360, Math.round(w * CAPTURE_H / CAPTURE_W))), fps, kbps, step };
 }
 // 2026-11-19（设备多样 · 解码能力自证）：客户端报"这一路我解不动"时，**只降这台设备的档位记忆**。
@@ -646,6 +659,99 @@ function devProfCeiling(cid) {
 // 这里的证据来自客户端自己（连续 5 秒解不出帧），一次就该生效。
 // **绝不碰 product.config.json** —— 那会把"一台设备不行"变成"所有设备永久降级"（当天刚修过的教训）。
 const DEV_WIDTH_LADDER = [2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280];
+
+// ── 2026-11-20：带宽维度的宽度上限（"网差就少发点像素"，必须双向、必须有恢复路径）──
+// 依据（release-tools\tier-lab.cjs 实测 5Mbps）：
+//   1280x800@60 → 输出 46fps、帧超时 p95 30ms、bpp 0.0785
+//   2560x1600@120 → 输出 86fps 但 bpp 0.013（马赛克）
+//   2560x1600@30  → **只有 2.4fps、超时 1222ms**（保清晰度掉帧是反效果：
+//     码率被钉死时降帧率只是把每帧变大，大帧更容易被 96KB 发送队列卡住）
+// 三条硬约束（用户明确要求）：
+//   ① 只在"没有观众"时生效（见 devProfCeiling）→ 永不重建编码器；
+//   ② **双向且自动**：网好就清空，不用等 TTL，也不需要用户手动；
+//   ③ fail-open：任何异常 → 等价于没有这个机制（宁可少降，也不能因为机制 bug 把画面搞崩）。
+const BWCAP_TTL_MS = 30 * 60 * 1000;   // 兜底过期：万一"网好"没被识别出来，30 分钟后也会自己放开
+const BWCAP_FLOOR_W = 1280;            // 再低就真没法看了，到此为止
+function bwCapW(cid) {
+  try {
+    const p = DEVPROF[String(cid || '').slice(0, 40)];
+    if (!p) return 0;
+    const w = Number(p.bwCapW) || 0;
+    if (!(w > 0)) return 0;
+    if (Date.now() - (Number(p.bwCapAt) || 0) > BWCAP_TTL_MS) {
+      p.bwCapW = 0; p.bwCapAt = 0;
+      try { devProfSave(); } catch { }     // 过期要落盘，否则文件里一直留着一个"看起来还有效"的值
+      return 0;
+    }
+    return w;
+  } catch { return 0; }
+}
+function bwCapNotePinned(cid, peakKbps, fpsIn) {
+  try {
+    const p = devProfEntry(cid);
+    if (!p) { try { console.log('[bwcap] pinned: 没有档案，放弃'); } catch { } return 0; }
+    const lim = devProfCeiling(cid);
+    const cur = bwCapW(cid) || (lim && Number(lim.w)) || 0;
+    if (!(cur > 0)) { try { console.log('[bwcap] pinned: cur=0（没有设备 cap），放弃'); } catch { } return 0; }
+    // 2026-11-20：**不能按"降一档"来** —— 宽度阶梯从 2560 下一档是 2432，只小 5%，等于没降。
+    // 改成按实测峰值反推：清晰度 bpp = 码率 / (宽 × 高 × 帧率)，取 bpp ≈ 0.05 作保守下限
+    // （tier-lab 实测：5M 链路上 1280x800@60 是 0.0785 明显可看；0.05 宁可比实测稍宽一点）。
+    const fps = Math.max(24, Number(fpsIn) || 60);
+    const px = (Math.max(500, Number(peakKbps) || 0) * 1000) / (fps * 0.05);
+    const targetW = Math.min(Math.floor(Math.sqrt(px * (CAPTURE_W / CAPTURE_H))), cur - 1, 2560);
+    let next = BWCAP_FLOOR_W;
+    for (const t of DEV_WIDTH_LADDER) { if (t <= targetW && t > next) next = t; }
+    try { console.log('[bwcap] pinned: cur=' + cur + ' peak=' + Math.round(peakKbps) + ' fps=' + fps + ' targetW=' + targetW + ' → next=' + next); } catch { }
+    if (next >= cur || next < BWCAP_FLOOR_W) return cur;   // 已经到底，不再降
+    p.bwCapW = next; p.bwCapAt = Date.now();
+    devProfSave();
+    try {
+      console.log('[bwcap] ' + String(cid).slice(0, 24) + ' 整场峰值只有 ' + Math.round(peakKbps) + 'kbps（上限 ' + Math.round(Number(H264_KBPS) || 0) + '）'
+        + ' → 下次连接宽度上限 ' + next + '（按 bpp 0.05 @ ' + fps + 'fps 反推；会自动回弹）');
+    } catch { }
+    return next;
+  } catch { return 0; }
+}
+function bwCapNoteGood(cid) {
+  try {
+    const p = DEVPROF[String(cid || '').slice(0, 40)];
+    if (!p || !(Number(p.bwCapW) > 0)) return;
+    p.bwCapW = 0; p.bwCapAt = 0;
+    devProfSave();
+    try { console.log('[bwcap] ' + String(cid).slice(0, 24) + ' 带宽充足 → 清空宽度上限（恢复满档）'); } catch { }
+  } catch { }
+}
+// 2026-11-20：会话结束时的带宽判定（在这里改，最安全 —— 已经没有人在看，改档位不会重建任何流）。
+//   峰值 ≥ 上限 60% → 网好 → 清空（立刻恢复满档）
+//   峰值 <  上限 30% → 网差 → 降一档（只在"这次会话确实一次都没跑起来"时才降）
+// 中间区间（30%~60%）**什么都不做** —— 不确定就不要动，这是"绝对不影响体验"的底线。
+function bwCapSessionEnd(st) {
+  try {
+    const cid = String((st && st.sessCid) || '').slice(0, 40);
+    const arr = (st && Array.isArray(st.samples)) ? st.samples.slice() : [];
+    const sustained = arr.length
+      ? arr.sort((a, b) => a - b)[Math.floor(arr.length / 2)]
+      : (Number(st && st.peak) || 0);
+    if (!cid || !(sustained > 0)) {
+      try {
+        let n = -1; try { n = h264.clients ? (h264.clients.size !== undefined ? h264.clients.size : h264.clients.length) : -1; } catch { }
+        if (st && st.startedAt) {
+          console.log('[bwcap] 无法判定：cid=' + (cid || '(空)') + ' 中位=' + Math.round(sustained)
+            + ' 样本数=' + arr.length + ' clients=' + n);
+        }
+      } catch { }
+      return;
+    }
+    const ceil = Math.max(3000, Number(H264_KBPS) || 0);
+    try {
+      console.log('[bwcap] 会话结束 cid=' + cid + ' 中位码率=' + Math.round(sustained) + 'kbps（峰值 ' + Math.round(Number(st && st.peak) || 0)
+        + '）上限=' + Math.round(ceil)
+        + ' → ' + (sustained >= ceil * 0.6 ? '网好（清空）' : (sustained < ceil * 0.3 ? '网差（降宽）' : '中间区间（不动）')));
+    } catch { }
+    if (sustained >= ceil * 0.6) bwCapNoteGood(cid);
+    else if (sustained < ceil * 0.3) bwCapNotePinned(cid, sustained, Number(H264_FPS) || 60);
+  } catch { }
+}
 function devProfNoteDecodeFail(cid, failedW) {
   try {
     const p = devProfEntry(cid);
@@ -1296,11 +1402,11 @@ function h264SendFrame(ws, tsUs, key, data) {
 //   · 连续 6 个窗口（30 秒）零 gap 且低于目标 → 码率 ×1.12（不超过目标）；
 //   · 用户手动改画质（目标变化）→ 从新目标重新开始。
 // 下限 max(3000, 目标×0.35)，避免把画面压成马赛克。
-const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
+const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, fastAt: 0, fastTo: 0, fastCap: 0, fastCapAt: 0, startedAt: 0, peak: 0, sessCid: '', samples: [] };
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
 const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
-function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.soft = 0; st.softAt = 0; }
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; }
 function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
 
 // ---- 2026-11-19（客户端"到达空档"上报 → 让自动档真正收敛到不卡的码率）----
@@ -1367,8 +1473,15 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
   //           链路扛不住自动降；链路一好又自己爬回上限附近。
   function h264AbrTick() {
     try {
+      // 2026-11-20（关键修正）：**观众数判断必须放在 h264.proc 之前**。
+      // 原来先判 proc：最后一个观众走了之后编码器被拆掉（proc=null）→ 直接 return →
+      // 既不会做"会话结束的带宽判定"，也不会 h264AbrReset()（状态一直留着，下次连上还接着算）。
+      if (!h264AnyViewer()) {
+        try { bwCapSessionEnd(ABR); } catch { }
+        h264AbrReset();
+        return;
+      }
       if (!h264.proc || !h264.proc.__native) return;
-      if (!h264AnyViewer()) { h264AbrReset(); return; }
       const now = Date.now();
       const ceiling = Math.max(3000, Number(H264_KBPS) || 0);   // 上限 = 用户/配置设的值
       // 2026-11-18（用户实测"流量下浏览器很卡、APP 端还好"→ 定位到两个原因）：
@@ -1378,7 +1491,13 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       //    ABR 降到 15000 就停住，而 gap/wsDrops 仍在涨 → 15Mbps 移动网络照样扛不住。
       // 改成 ×0.1（50M → 5000kbps ≈ 5Mbps），弱网时才真能降到"能跑"的码率。
       // 代价：低码率下 2368 会很糊 —— 但"糊但流畅"远好于"清晰但卡死"。
-      const floor = Math.max(2000, Math.round(ceiling * 0.1));  // 下限：要能适应移动网络，但别压成马赛克
+      // 2026-11-20（限速台架实测，工具 release-tools\limit-lab.cjs）：×0.1 **仍然跟着上限走** ——
+      //    上限 100M 时地板就是 10000，被限到 5M 的链路永远降不下去 → 恒定 2 倍过载 →
+      //    实测持续丢帧 **2765 帧**（画面卡顿，而不是"糊但流畅"）。
+      //    所以把比例**封顶在 4000**：小上限照旧按 ×0.1 自适应，大上限不再把地板拖高。
+      //    **注意：只动了"能降到多低"，ceiling（上限）一个数字都没动** ——
+      //    好链路上照样能冲满用户设的码率，这条不构成任何画质上限。
+      const floor = Math.max(2000, Math.min(4000, Math.round(ceiling * 0.1)));
       const apply = (next, why) => {
         const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
         if (v === ABR.kbps) return;
@@ -1389,6 +1508,7 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       if (!ABR.at) {
         ABR.at = now; ABR.gaps0 = h264WsGap1; ABR.target = ceiling;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
+        ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = '';   // 2026-11-20：带宽维度会话统计从这里开始
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
         // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
         // 用户会先撞一次卡顿才看到降档。先给 70%，稳了 15 秒后就自己爬上去。
@@ -1405,11 +1525,52 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       const whyCli = cli.level > 0 ? ('（客户端：5 秒内最大空档 ' + cli.gap + 'ms，≥120ms 的秒数 ' + cli.badSec + '）') : '';
       // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
       if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
+      // 2026-11-20：快恢复的"学习型软天花板"。
+      // 第一版做成了**时间锁**（过头就锁 2 分钟）—— 实测证明太粗：limit-lab 连跑 20M 三档时，
+      // 第 1 档在 19M→28M 打了一次过头 → 锁 2 分钟 → **第 2、3 档恢复全被冻住**，
+      // 20M 档利用率从 87.7% 掉到 36.5%/40.1%（越跑越差）。
+      // 改成只记住"那一步迈到多高才打的过头"，之后快跳最多跳到它的 85%：
+      //   过头只限制"别再跳那么高"，**不冻结整条恢复路径**（从 9M 爬到 24M 照样快）。
+      // 3 分钟后忘掉，允许重新试探（链路可能在变好）。
+      const noteFastOvershoot = () => {
+        if (ABR.fastAt && now - ABR.fastAt < 120000 && ABR.fastTo > 0) {
+          ABR.fastCap = Math.max(Math.round(ABR.fastTo * 0.85), 2000);
+          ABR.fastCapAt = now;
+          ABR.fastAt = 0; ABR.fastTo = 0;
+          try { console.log('h264: [abr] 快恢复打过头 → 记住软天花板 ' + ABR.fastCap + 'kbps（3 分钟内不再超过它）'); } catch { }
+        }
+      };
+      // 2026-11-20：带宽维度的证据采集（**只记录，绝不动当前正在跑的流**）。
+      // 判据用"会话级峰值"，不用"贴地板" —— 实测（5Mbps）ABR 的平衡点在 ~7M 附近，
+      // **并不会长期贴在地板上**，所以"贴地板才算网差"根本收不到信号。
+      //   记录：这个会话见过谁（只在恰好一个观众时采信，多设备无法归属）+ 排除开局 20 秒
+      //   （缓启动会先给上限的 70%，不能算"网好"）之后 ABR 达到过的最高码率。
+      //   判定在会话结束时做（bwCapSessionEnd），那时候改档位最安全。
+      try {
+        // 2026-11-20（修正）：归因不能要求"恰好一个连接" —— 实测有个残留/探针连接时 vs.length=2，
+        // 结果 sessCid 一直为空 → 会话结束判定直接早退 → "网好自动回弹"永远不触发（差点让上限被锁死）。
+        // 改成看 **cid 集合**：只有一个不同的 cid 就采信；有多个不同 cid（真多设备）则无法归属，宁可不动。
+        const cids = new Set();
+        let raw = 0;
+        for (const x of h264.clients) { if (x && x.__stream !== 2) { raw++; if (x.__cid) cids.add(String(x.__cid)); } }
+        if (cids.size === 1) ABR.sessCid = [...cids][0];
+        else if (cids.size > 1) ABR.sessCid = '';      // 多设备 → 不归属（fail-open）
+        if (ABR.startedAt && now - ABR.startedAt > 30000) {
+          ABR.peak = Math.max(Number(ABR.peak) || 0, Number(ABR.kbps) || 0);
+          // 2026-11-20：除了峰值，再收一组"中后段码率样本"。判"网差"必须用**中位数**而不是峰值 ——
+          // 实测：从 70M 降到 5M 要 30 秒，20 秒时峰值还停在 34300（下降途中），
+          // 用它判会永远落在"中间区间"→ 机制等于不生效。
+          if (!Array.isArray(ABR.samples)) ABR.samples = [];
+          ABR.samples.push(Number(ABR.kbps) || 0);
+          if (ABR.samples.length > 60) ABR.samples.shift();
+        }
+      } catch { }
       if (effGap >= 2) {
         ABR.calm = 0;
         // 2026-11-19：客户端报的"持续卡"比服务端 gap 更值得信任 → 降幅 0.65 → 0.7（仍属重降）
         apply(ABR.kbps * 0.7, '5 秒内 ' + effGap + ' 次跟不上' + whyCli);
         ABR.soft = ABR.kbps; ABR.softAt = now;
+        noteFastOvershoot();
       } else if (effGap === 1) {
         // 2026-11-18：单次 gap 从 ×0.85 改成 ×0.9 —— 偶发一次就砍 15% 太狠，
         // 会让"偶尔抖一下"直接掉一档画质，而且更容易触发上面的升（振荡）。
@@ -1418,8 +1579,31 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         ABR.calm = 0;
         apply(ABR.kbps * (cli.level >= 1 && dGap < 1 ? 0.92 : 0.9), '5 秒内 1 次跟不上（温和降）' + whyCli);
         ABR.soft = ABR.kbps; ABR.softAt = now;
+        noteFastOvershoot();
       } else {
         ABR.calm++;
+        // 2026-11-20（宗旨：让用户用得舒服）—— **快恢复通道**。
+        // 起因（release-tools\limit-lab.cjs 实测）：被限速到 5M 后再放开 90 秒，
+        // 码率只从 6383 爬到 7183（+12%），两遍都爬不到基线的 25%；
+        // 用户从电梯/地铁/弱 Wi-Fi 出来，要等十几分钟画面才回到原画质。
+        // 慢通道（连续 15 秒零空档 → +8%/软顶）**原样保留**，它管"轻微富余"；
+        // 这里只在**明显有余量**时走快通道：连续 15 秒零空档 **且** 码率还不到上限的一半。
+        // 一旦这么升上去又掉回来 → noteFastOvershoot() 锁 3 分钟，退回慢通道，不会来回抖。
+        if (ABR.fastCap > 0 && now - ABR.fastCapAt > 180000) ABR.fastCap = 0;   // 3 分钟忘掉软天花板
+        if (ABR.calm >= 3 && ABR.kbps < ceiling * 0.5) {
+          // 快跳上限 = min(配置上限, 学到的软天花板)。没有软天花板时就是普通的 ×1.5。
+          const learnCap = ABR.fastCap > 0 ? ABR.fastCap : ceiling;
+          const want = Math.round(ABR.kbps * 1.5);
+          const fast = Math.min(ceiling, learnCap, want);
+          if (fast > ABR.kbps) {
+            apply(fast, '连续 ' + (ABR.calm * 5) + ' 秒零空档且离上限还远 → 快恢复'
+              + (fast >= want ? ' ×1.5' : ' 到软天花板 ' + learnCap) + '（解除软顶）');
+            ABR.soft = 0; ABR.softAt = 0;
+            ABR.calm = 0;
+            ABR.fastAt = now; ABR.fastTo = fast;
+            return;
+          }
+        }
         // 2026-11-18（上下自适应 · 修振荡）：原来这里**一个窗口没 gap 就升**，
         // 而且 `ABR.calm` 累加后立刻清零 —— 等于这个"连续平静"计数根本没当门槛用。
         // 后果：升 8% → 下一窗口卡一下 → 降 15% → 再升 …… 用户看到的就是"画质忽高忽低"。
@@ -2272,6 +2456,25 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     for (const ln of lines) {
       if (!ln.trim()) continue;
       console.log('h264: [native] ' + ln.trim().slice(0, 200));
+      // 2026-11-20（真机事故：混合显卡模式 100% 黑屏）：
+      // 现象：Legion Zone 切「智能/混合」后显示输出来到核显（AMD 610M 驱动 2560x1600、RTX 5070 无输出），
+      //   零拷贝链路是"DXGI 复制显示输出的帧 -> 直接喂 NVENC"，帧在 iGPU 上 ->
+      //   OpenEncodeSessionEx 全版本失败（api13/12/10/9 -> rc=15，api11 -> rc=1），编码器 217ms 退出，
+      //   用户"没画面但能操控"（输入通道独立）。
+      // 关键判断：这类失败是**确定性设备不匹配**，不是 MapInputResource 那种瞬时资源问题 -> 重试无意义。
+      // 所以：第一次见到就立刻上层冷却 10 分钟并改用 ffmpeg（用户马上有画面），原因写进 lastError 便于归因。
+      try {
+        if (/FAIL: init stream|OpenEncodeSessionEx|FAIL: init/.test(ln)) {
+          if (!h264.nativeFailAt || Date.now() - h264.nativeFailAt > 60000) {
+            h264.nativeFailAt = Date.now();
+            h264.nativeDownUntil = Date.now() + 10 * 60 * 1000;
+            h264.lastError = '原生编码器初始化失败（显示输出可能不在 NVIDIA：混合显卡模式）-> 10 分钟内改用 ffmpeg';
+            h264.nativeDeviceFail = (h264.nativeDeviceFail | 0) + 1;
+            console.log('h264: [native] 初始化失败且属设备不匹配类 -> 10 分钟冷却，改用 ffmpeg（第 ' + h264.nativeDeviceFail + ' 次）');
+            setTimeout(() => { try { h264ForceRestart('native-device-mismatch'); } catch { } }, 200);
+          }
+        }
+      } catch { }
       // 2026-11-19（真机故障护栏 · 第二路）：MapInputResource/InitializeEncoder rc=8 时说明这次环境
       // 开不了两路（显存/资源）。记录 10 分钟冷却，避免每 3 秒重试一次把主路也拖崩。
       try {
@@ -9173,7 +9376,13 @@ async function handler(req, res) {
             }
           } catch { }
         }
-        if (m.auto !== true && m.persist !== false) {
+        // 2026-11-19（R2 红线·服务端兜底）：**只有请求里真的带了画质意图**才允许落盘。
+        // 实测踩到：页面"上报设备能力"的那次 POST（devCapOnly:1，w/f/k 全空、auto=0）因为
+        // m.persist 没写，被当成"设置面板改档"→ 把当时**运行中的自动值 1728** 写进了
+        // product.config.json，会连带把平板等其它设备永久降档。
+        // 客户端已经补了 persist:false，这里再做一层：没带任何画质字段的请求一律不落盘。
+        const _hasQIntent = (Number(m.width) > 0) || (Number(m.fps) > 0) || (Number(m.kbps) > 0);
+        if (m.auto !== true && m.persist !== false && m.devCapOnly !== 1 && _hasQIntent) {
           h264AbrReset();
           try { persistQualityToConfig.__cid = _dpcid; persistQualityToConfig('设置面板'); } catch { }
         } else if (m.auto !== true && m.persist === false) {
@@ -9227,6 +9436,28 @@ async function handler(req, res) {
             m.width = snap;
           }
           if (Number(lc.fps) > 0 && Number(m.fps) > Number(lc.fps) * 1.25) m.fps = Number(lc.fps);
+        }
+        // 2026-11-20（带宽维度 · 真机验证补的关键一环）：
+        // 真机实测发现"实际宽度"根本不是 devProfCeiling 决定的 —— 它被上面这条
+        // "客户端自报 1920 × 1.25 → 2368" 的钳位覆盖了（真机日志：请求 2560 → 压到 2368）。
+        // 所以带宽上限也必须在这里压一次，否则机制形同虚设。
+        // **安全性**：bwCapW 只会在"没有观众"时变化（见 bwCapSessionEnd），
+        // 所以这里最多在新会话建立时生效一次（编码器本来就在初始化），不会在会话中途来回改。
+        if (_dpcid) {
+          try {
+            // 2026-11-20（补一个架构级前提）：主路是**共享编码器**，压低宽度会连带影响别人。
+            // 带宽证据本来也只在"单设备会话"里采集（多设备无法归属），所以这里对称地只在
+            // **没有别的设备在看**时才应用 —— 否则 A 的弱网会偷走 B 的画质。
+            let _others = 0;
+            for (const x of h264.clients) {
+              if (x && x.__stream !== 2 && x.__cid && String(x.__cid) !== String(_dpcid)) _others++;
+            }
+            const _bw = _others > 0 ? 0 : bwCapW(_dpcid);
+            if (_bw > 0 && Number(m.width) > _bw) {
+              try { console.log('[bwcap] 请求 ' + m.width + ' 宽 → 压到上次这条链路撑不住的 ' + _bw + '（client=' + String(_dpcid).slice(0, 24) + '）'); } catch { }
+              m.width = _bw;
+            }
+          } catch { }
         }
         // 2026-11-19（帧率不该被"历史记忆"压住）：设备档案里的 cap.fps 可能是某次会话留下的 60，
         // 而这台设备是 90Hz、配置也是 90 → 页面请求 90 却被压到 60（真机实测：auto.from=90,to=60）。
