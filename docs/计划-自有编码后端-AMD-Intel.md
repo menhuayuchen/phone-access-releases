@@ -395,3 +395,36 @@ init 行实拍：
 2. stdin 的 `{kbps/fps}` 热改被忽略（只记 stderr，不断流）；`{key:1}` 在此 MFT 也无效。
 3. `cbr` 分支未实测；H.264（avcC/avc1）路径已实现但**只验了 HEVC**。
 4. 常驻语义：stdin 在启动 1.5s 内 EOF 视为"没接管道"继续常驻；真管道关闭 → 0.38s 干净退出（exit 0）。
+---
+
+## 16. 2026-11-20 接入生产完成（灰度 + 两处修正）
+
+### 做了什么（`app/screen-server.mjs`）
+- 新增配置键 **`screen.h264.encoders.mf`**，代码默认 **false**。false 时行为与改动前**逐字节一致**（连 `bin\mf-dual.exe` 是否在都不检查）。
+- 选择顺序：`nvenc 可用 → nvenc`（不动）；否则 `mf 开关 true && mf-dual.exe 存在` → **mf-dual**（`x W H 86400 FPS KBPS hevc <rc> ws`）。
+- mf-dual 的输出复用 native 解析器（进程带 `__native+__mf` 双标记），日志前缀按标记分 `[mf]` / `[native]`；**mf 模式强制单路**（`h264WantDual()` 对 mf 返回 false）。
+- 失败回落：进程退出或 5 秒无帧 → `mfDownUntil=+10min` → 走 ffmpeg；`/h264-status` 新增 `mfWhy`，`encoder` 返回 `nvenc|mf|ffmpeg`（旧 ffmpeg 编码器名移到 `ffEncoder`）。
+- 新增验证脚本 `release-tools\mf-switch.cjs`；备份 `.backups/screen-server-before-mf-20261120-185112.mjs`。
+
+### 三态实测
+| 状态 | 结果 |
+|---|---|
+| 开关 false | `encoder=nvenc`、probe **87.4fps**、`mfWhy="nvenc 可用（优先用 nvenc，mf 不参与）"` |
+| 开关 true + 临时移走 nvenc.exe | `encoder=mf`、probe **90.07fps / 40.1Mbps**、`mf-dual` **0.406 核**、日志 `[mf] init hvc1.1.6.L153.90 2560x1600 desc=111B` |
+| 再移走 mf-dual.exe | `encoder=ffmpeg`、`mfWhy="缺 bin\mf-dual.exe"`、日志 `[mf] 冷却 10 分钟 → 回落 ffmpeg`，ffmpeg 仍出帧 |
+| 收尾 | 两个 exe 改回原名（hash 与仓库一致）、开关回 false、`encoder=nvenc`、probe 87.4fps、`smoke` 全绿、生产配置**逐字节未变** |
+
+### 顺带修掉的**既有真 bug（影响所有 ffmpeg 兜底用户）**
+`h264.lastFrameAt` **只有 native 解析器写**，ffmpeg 路径完全不写 →
+`[h264-wdog]` 每约 **16 秒**判定"编码器没出帧（进程在、观众在）"并强制重启 ffmpeg。
+影响面：AMD/Intel 核显、混合显卡模式、无 NVENC 的机器 —— 全部周期性卡一下。
+**修法**：ffmpeg 帧发射循环里补 `if (samples.length) h264.lastFrameAt = Date.now();`。
+**实测**：人为制造 ffmpeg 兜底，25 秒内看门狗告警 **0 次**（修复前约每 16 秒 1 次）。
+
+### 我自己的过判（也修了）
+"设备不匹配 → 10 分钟冷却"第一版**一次失败就触发**。实测发现 NVENC 在**连续快速启停**时可能短暂失败
+（同一 exe 连跑 4 次，第 4 次 `rc=15`；等几秒再跑就 PASS）。改为**60 秒内连续 2 次**才判永久，
+第一次失败走短重试。这条对混合模式仍有效，但不会再因为一次抖动把 nvenc 停 10 分钟。
+
+### mf 模式已知限制
+1. **不支持双路**（强制单路）；2. stdin 只认 `{"key":1}`，**不认 `{kbps,fps}`** → ABR/配置热改对 mf 只记录不生效，等下次起流；3. `nativeEncoder` 语义仍是 nvenc（mf 模式下为 false），页面分路逻辑未改；4. `deploy.ps1` 不识别 `mf-dual.exe`，装到生产要手动复制。

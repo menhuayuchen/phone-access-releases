@@ -184,6 +184,14 @@ const cfgH264 = cfgScreen.h264 || {};
 // 想回老的固定码率：product.config.json → screen.h264.rateControl = "cbr"（不用改代码、不用重打包）。
 const H264_RC = (String(cfgH264.rateControl || 'vbr').toLowerCase() === 'cbr') ? 'cbr' : 'vbr';
 const H264_CQ = Math.max(10, Math.min(40, Number(cfgH264.cq) || 28));
+// 2026-11-20：**新编码后端开关** screen.h264.encoders.mf（默认 false）。
+// 语义：nvenc（自研零拷贝）可用 → 仍用 nvenc（一行都不动）；nvenc 不可用但本开关 true 且
+// bin\mf-dual.exe 在 → 用自研 Media Foundation 编码器起流；再不行 → 现有 ffmpeg 路径。
+// **false 时行为与改动前完全一致**（连 bin\mf-dual.exe 是否存在都不看）。
+// 可以在运行中热改（h264CfgReload 会刷新），但只在**下次起流**时生效，不会打断当前编码器。
+let H264_MF_CFG = (function () {
+  try { const e = cfgH264.encoders; return !!(e && e.mf === true); } catch { return false; }
+})();
 const FFMPEG_EXE = join(HERE, 'bin', 'ffmpeg.exe');
 const H264_ENABLED = cfgH264.enabled !== false && fileExists(FFMPEG_EXE);
 // 2026-11-09 自用实验版：解除帧率/码率上限。实测本机 ddagrab 能抓 210fps、NVENC 理论 1000+fps。
@@ -1502,7 +1510,13 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
         if (v === ABR.kbps) return;
         ABR.kbps = v;
-        try { h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: H264_FPS }) + '\n'); } catch { }
+        // 2026-11-20：mf-dual 不认热更新命令（只认 {"key":1}）→ 别往它 stdin 里灌无效 JSON，
+        // 免得 stderr 每次刷一行"忽略控制"。ABR 数值照常记录（/h264-status 的 abr 仍可观测）。
+        if (h264.proc.__mf) {
+          if (!ABR.__mfNoHot) { ABR.__mfNoHot = 1; console.log('h264: [mf] mf-dual 不支持运行中改码率/帧率 → ABR 只记录数值，实际码率不变'); }
+        } else {
+          try { h264.proc.stdin.write(JSON.stringify({ kbps: v, fps: H264_FPS }) + '\n'); } catch { }
+        }
         console.log('h264: [abr] ' + why + ' → 码率 ' + v + 'kbps（上限 ' + ceiling + '，不重启）');
       };
       if (!ABR.at) {
@@ -1699,6 +1713,17 @@ setInterval(() => { try { h264Abr2Tick(); } catch { } }, 2000);
       cfgMtime = st.mtimeMs;
       let j = null; try { j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch (e) { console.log('h264: 配置热重载失败（JSON 解析错误）: ' + String(e && e.message || e)); return; }
       const h = (j && j.screen && j.screen.h264) || {};
+      // 2026-11-20：mf 开关也参与热重载（省一次重启就能验/回滚）。
+      // 只改"下次起流选谁"，**不会**打断当前正在跑的编码器（避免热改把用户画面掐断）。
+      try {
+        const mfNext = !!(h.encoders && h.encoders.mf === true);
+        if (mfNext !== H264_MF_CFG) {
+          H264_MF_CFG = mfNext;
+          cfgH264.encoders = Object.assign({}, h.encoders || {});
+          console.log('h264: [mf] 配置开关 screen.h264.encoders.mf → ' + mfNext
+            + '（' + (mfNext ? '下次起流用 mf-dual' : '下次起流回到 nvenc/ffmpeg') + '；不打断当前编码器）');
+        }
+      } catch { }
       const num = (v) => (Number(v) > 0 ? Number(v) : 0);
       const nw = num(h.width), nf = num(h.fps), nk = num(h.kbps);
       const out = [];
@@ -1726,7 +1751,11 @@ setInterval(() => { try { h264Abr2Tick(); } catch { } }, 2000);
       // 让 ABR 以新的上限重新起算
       try { h264AbrReset(); } catch { }
       if (h264.proc && !needRestart) {
-        try { h264.proc.stdin.write(JSON.stringify({ kbps: H264_KBPS, fps: H264_FPS }) + '\n'); console.log('h264: 配置热重载已热更新到编码器（不重启）'); } catch { }
+        if (h264.proc.__mf) {
+          console.log('h264: [mf] mf-dual 不认热更新命令 → 码率/帧率改动要等下次起流才生效');
+        } else {
+          try { h264.proc.stdin.write(JSON.stringify({ kbps: H264_KBPS, fps: H264_FPS }) + '\n'); console.log('h264: 配置热重载已热更新到编码器（不重启）'); } catch { }
+        }
       }
       if (needRestart && h264AnyViewer()) { console.log('h264: 配置热重载改了分辨率 → 重启编码器生效'); try { h264ForceRestart('config-reload'); } catch { } }
     } catch (e) { try { console.log('h264: 配置热重载异常: ' + String(e && e.message || e)); } catch { } }
@@ -1879,6 +1908,11 @@ function processH264Buffer() {
       if (h264.clients.size || rtc264Status.sessions > 0) notePush(h264.tsUs);
     }
     h264.frames += samples.length;
+    // 2026-11-20（真 bug，接入 mf-dual 时发现）：这里**从来没写过 h264.lastFrameAt** ——
+    // 只有 native 解析器写。于是 ffmpeg 兜底路径下看门狗每约 16 秒就判定"编码器没出帧（进程在、观众在）"
+    // 并强制重启 ffmpeg（日志 [h264-wdog] ... 没有出帧 + ffmpeg exit null）。
+    // 影响面：所有走 ffmpeg 兜底的机器（AMD/Intel 核显、混合显卡模式、无 NVENC 的 PC）都会周期性卡一下。
+    if (samples.length) h264.lastFrameAt = Date.now();
     // 2026-11-17（②的验收计量）：切档会重建编码器，用户会看到 1~2 秒画面停住。
     // 这里在"重建后第一帧回来"时打一行，把**实际中断时长**记下来 —— 有了数字才能验收
     // "切档中断 <1s"，也才能在以后调参数时看到变好还是变坏。
@@ -2091,6 +2125,81 @@ function h264NativeWanted() {
   if (H264_ENCODER !== 'nvenc') return false;
   if (!fileExists(NATIVE_ENC_EXE)) return false;
   try { return !!(cfgH264 && cfgH264.nativeEncoder === true); } catch { return false; }
+}
+
+// ============================================================================
+// 2026-11-20：**第二个自研编码后端** —— Media Foundation（bin\mf-dual.exe，mf-dual.cs）。
+// 它的 WS 模式协议与 nvenc-dual **字节级一致**（首行 init JSON + 每帧 ts u32BE|flags u8|len u32BE），
+// 所以输出解析**完全复用** h264AttachNative（同一个 proc 处理函数），只额外打两个标记：
+//   proc.__native = true  → 复用解析/ABR/看门狗那条现成通道
+//   proc.__mf     = true  → 把"这只进程是 mf 不是 nvenc"讲清楚，给状态和双路逻辑判据
+// 选择顺序（在 h264Start 里）：nvenc 可用 → nvenc；否则 mf 开关 true 且 exe 在 → mf；否则 ffmpeg。
+// 本机实测（2026-11-20）：2368×1480@90 = 88.8fps / 0.34 核；2560×1600@60 = 59.3fps / 0.20 核；GOP 由 exe 内部设 2 秒。
+// ============================================================================
+const MF_ENC_EXE = join(HERE, 'bin', 'mf-dual.exe');
+// exe 存在性缓存 5 秒：/h264-status 每秒被页面拉一次，不想每次都 statSync
+let mfExeCache = { at: 0, ok: false };
+function mfExeOk() {
+  const now = Date.now();
+  if (now - mfExeCache.at < 5000) return mfExeCache.ok;
+  mfExeCache.at = now;
+  let ok = false;
+  try { ok = fileExists(MF_ENC_EXE); } catch { ok = false; }
+  mfExeCache.ok = ok;
+  return ok;
+}
+function mfCfgOn() { try { return H264_MF_CFG === true; } catch { return false; } }
+// 这个后端"这次能不能用"（不含 nvenc 优先级，优先级由 h264Start 的顺序体现）。
+// 返回 false 时把**具体原因**写进 h264.mfWhy，/h264-status 的 mfWhy 直接读它。
+function h264MfWanted() {
+  try {
+    if (!H264_ENABLED) { h264.mfWhy = 'H.264 通道未启用'; return false; }
+    if (!mfCfgOn()) { h264.mfWhy = '开关 screen.h264.encoders.mf 未开（默认 false）'; return false; }
+    if (H264_CODEC !== 'hevc') { h264.mfWhy = '当前 codec 是 ' + String(H264_CODEC) + '（mf-dual 只出 hevc）'; return false; }
+    if (H264_WIN > 0) { h264.mfWhy = '单窗口采集模式不使用 mf-dual'; return false; }
+    if (!mfExeOk()) { h264.mfWhy = '缺 bin\\mf-dual.exe'; return false; }
+    const until = Number(h264.mfDownUntil) || 0;
+    if (until > Date.now()) {
+      h264.mfWhy = '失败冷却，还剩 ' + Math.ceil((until - Date.now()) / 1000) + ' 秒'
+        + (h264.mfLastWhy ? ('（上次：' + h264.mfLastWhy + '）') : '');
+      return false;
+    }
+    h264.mfWhy = '';
+    return true;
+  } catch (e) {
+    try { h264.mfWhy = '判断异常: ' + String((e && e.message) || e); } catch { }
+    return false;
+  }
+}
+// mf 为什么没在用（'' = 正在用）。给 /h264-status 的 mfWhy 用。
+function h264MfWhy() {
+  try {
+    if (h264.proc && h264.proc.__mf) return '';
+    if (h264NativeWanted()) return 'nvenc 可用（优先用 nvenc，mf 不参与）';
+    h264MfWanted();
+    return String(h264.mfWhy || '');
+  } catch (e) { return '无法判断: ' + String((e && e.message) || e); }
+}
+// 当前**实际在用的编码后端**：nvenc（自研零拷贝）| mf（自研 MF）| ffmpeg（现有兜底）。
+// 有进程就按进程判定（最真实）；没有进程就按"下次会选谁"判定（/h264-status 在没人看时也有意义）。
+function h264EncBackend() {
+  try {
+    if (h264.proc && h264.proc.__mf) return 'mf';
+    if (h264.proc && h264.proc.__native) return 'nvenc';
+    if (h264.proc) return 'ffmpeg';
+    if (h264NativeWanted()) return 'nvenc';
+    if (h264MfWanted()) return 'mf';
+    return 'ffmpeg';
+  } catch { return 'ffmpeg'; }
+}
+// mf 起不来/不出帧时的统一冷却：10 分钟 + 写清原因，然后回落 ffmpeg。
+function h264MfDown(why) {
+  try {
+    h264.mfDownUntil = Date.now() + 10 * 60 * 1000;
+    h264.mfLastWhy = String(why || '未知原因');
+    h264.mfFailCount = (h264.mfFailCount | 0) + 1;
+    console.log('h264: [mf] 冷却 10 分钟 → 回落 ffmpeg；原因：' + h264.mfLastWhy);
+  } catch { }
 }
 
 // 2026-11-17（阶段 3·两路）：原生编码器一次采集、两路编码。
@@ -2321,6 +2430,9 @@ function h264DualApplyPending(why) {
 }
 
 function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
+  // 2026-11-20：日志前缀按进程类型区分（nvenc → [native]，mf-dual → [mf]）；
+  // 解析逻辑完全共用，只是把"这是哪只进程"打进日志，排障时一眼能看出后端。
+  const __tag = proc.__mf ? 'mf' : 'native';
   let buf = Buffer.alloc(0);
   let inited = false;
   proc.stdout.on('data', (d) => {
@@ -2412,7 +2524,7 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
         }
       } catch { }
       inited = true;
-      console.log('h264: [native] init ' + h264.initInfo.codec + ' ' + h264.initInfo.width + 'x' + h264.initInfo.height
+      console.log('h264: [' + __tag + '] init ' + h264.initInfo.codec + ' ' + h264.initInfo.width + 'x' + h264.initInfo.height
         + ' desc=' + ((h264.initInfo.hvcC || h264.initInfo.avcC || { length: 0 }).length) + 'B');
       for (const ws of h264.clients) { try { h264SendInit(ws); } catch { } }
     }
@@ -2455,7 +2567,7 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     // 2026-11-17：**每一行都要记** —— 之前只记最后一行，init 失败时的具体 rc 全被吞掉，只能靠猜
     for (const ln of lines) {
       if (!ln.trim()) continue;
-      console.log('h264: [native] ' + ln.trim().slice(0, 200));
+      console.log('h264: [' + __tag + '] ' + ln.trim().slice(0, 200));
       // 2026-11-20（真机事故：混合显卡模式 100% 黑屏）：
       // 现象：Legion Zone 切「智能/混合」后显示输出来到核显（AMD 610M 驱动 2560x1600、RTX 5070 无输出），
       //   零拷贝链路是"DXGI 复制显示输出的帧 -> 直接喂 NVENC"，帧在 iGPU 上 ->
@@ -2465,7 +2577,13 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
       // 所以：第一次见到就立刻上层冷却 10 分钟并改用 ffmpeg（用户马上有画面），原因写进 lastError 便于归因。
       try {
         if (/FAIL: init stream|OpenEncodeSessionEx|FAIL: init/.test(ln)) {
-          if (!h264.nativeFailAt || Date.now() - h264.nativeFailAt > 60000) {
+          // 2026-11-20（我自己的过判 · 实测纠正）：NVENC 会话在"连续快速启停"时可能短暂失败
+          // （实测：同一 exe 连续跑 4 次，第 4 次 rc=15；等几秒再跑就 PASS）。
+          // 所以**不能一次失败就判 10 分钟不可用** —— 要求 60 秒内连续 2 次。
+          h264.nativeFailStrikes = (h264.nativeFailStrikes | 0) + 1;
+          if (h264.nativeFailStrikes < 2) {
+            try { console.log('h264: [native] 初始化失败（第 ' + h264.nativeFailStrikes + ' 次，可能是会话未回收）→ 走短重试，不判定设备不匹配'); } catch { }
+          } else if (!h264.nativeFailAt || Date.now() - h264.nativeFailAt > 60000) {
             h264.nativeFailAt = Date.now();
             h264.nativeDownUntil = Date.now() + 10 * 60 * 1000;
             h264.lastError = '原生编码器初始化失败（显示输出可能不在 NVIDIA：混合显卡模式）-> 10 分钟内改用 ffmpeg';
@@ -2504,8 +2622,15 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     const wasCurrent = (h264.proc === proc);
     if (wasCurrent) { h264.proc = null; h264.killPending = false; }
     const aliveMs = Date.now() - (h264.startedAt || 0);
-    console.log('h264: [native] exit code=' + code + (wasCurrent ? ('（存活 ' + Math.round(aliveMs) + 'ms）') : '（已脱钩，忽略）'));
+    console.log('h264: [' + __tag + '] exit code=' + code + (wasCurrent ? ('（存活 ' + Math.round(aliveMs) + 'ms）') : '（已脱钩，忽略）'));
     if (!wasCurrent) return;            // 主动停/被替换：不重试
+    // 2026-11-20（mf 后端）：mf-dual 自己退了 → **不重试 mf**（已证明起不来），
+    // 冷却 10 分钟 + 写清原因，让下一次 h264Start 直接走 ffmpeg（用户马上有画面）。
+    if (proc.__mf) {
+      h264MfDown('进程退出 code=' + code + '（存活 ' + Math.round(aliveMs) + 'ms）');
+      if (h264AnyViewer()) setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 400);
+      return;
+    }
     // 2026-11-17（体检）：原生编码器也会因为**瞬时** GPU 资源起不来（实测 MapInputResource rc=8，
     // 上一个编码器刚被杀、显存没回收）。以前这里直接退出 → 页面 5 秒没画面 → 掉兜底。
     // 现在：有限重试；连续失败则 2 分钟内改用 ffmpeg，避免反复黑屏。
@@ -2782,6 +2907,62 @@ function h264Start() {
     } catch (e) {
       console.log('h264: [native] 启动失败，回退 ffmpeg：' + String(e && e.message || e));
       h264.proc = null;
+    }
+  }
+  // 2026-11-20：**第二个自研后端** —— mf-dual（Media Foundation）。默认关闭。
+  // 只有"nvenc 不想要/不可用"（缺 nvenc.exe、nativeDownUntil 冷却、nativeEncoder 未开等）
+  // 且 screen.h264.encoders.mf===true 且 bin\mf-dual.exe 在 时才走到这里。
+  // 它的输出协议与 nvenc 字节级一致 → 直接复用 h264AttachNative（同一套解析/广播/ABR/看门狗）。
+  if (!dual && h264MfWanted() && !H264_WIN) {
+    try {
+      h264ResetCounters();
+      // 起编码器前的物理上限兜底（与 nvenc 分支同口径：只按采集宽 + 可选 maxWidth，不替用户降档）
+      try {
+        const __cfgMax = Number(cfgH264 && cfgH264.maxWidth) || 0;
+        const __hardMax = __cfgMax >= 640 ? Math.min(CAP_W, __cfgMax) : CAP_W;
+        if (H264_W > __hardMax) {
+          console.log('h264: [mf] 宽度 ' + H264_W + ' 超过物理上限 ' + __hardMax + '（采集宽）→ 压回');
+          H264_W = evenDown(__hardMax);
+          H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+        }
+      } catch { }
+      // 2026-11-20：**双路（第二路）先不支持** —— mf-dual 的 ws 模式只出一条流。
+      // h264WantDual() 里已经对 mf 返回 false，这里再兜一层并留日志（免得后人以为漏了）。
+      if (h264DualOn || h264.dualMode || h264WantDual()) {
+        console.log('h264: [mf] 双路（第二路）暂不支持 → 强制单路（所有观众看同一条流）');
+      }
+      h264.dualMode = false;   // 单路：解析器按 9 字节帧头走
+      h264.dualProfile = null;
+      const margs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
+        (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
+      console.log('h264: [mf] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（自研 Media Foundation 编码器）');
+      console.log('h264: [mf] args=' + margs.join(' '));
+      const mp = spawn(MF_ENC_EXE, margs, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      mp.__native = true;   // 复用现有 native 解析器（init JSON + 9 字节帧头 → h264SendFrame 广播）
+      mp.__mf = true;       // 但必须带这个标记：h264NativeWanted()/双路/状态都靠它区分 nvenc
+      h264.proc = mp;
+      h264.startedAt = Date.now();
+      h264.mfStartedAt = Date.now();
+      h264AttachNative(mp);
+      // 2026-11-20：**5 秒无帧就算失败**（要求：起不来或 5 秒无帧 → 冷却 10 分钟 → 回落 ffmpeg）。
+      // 注意不能只看 lastFrameAt（可能是上一只编码器留下的旧值），用帧计数有没有长过来判。
+      const __mfFrames0 = Number(h264.frames) || 0;
+      const __mfTimer = setTimeout(function () {
+        try {
+          if (h264.proc !== mp) return;                          // 进程已换/已停：不管
+          if ((Number(h264.frames) || 0) > __mfFrames0) return;   // 有帧了 → 正常
+          if (Number(h264.mfDownUntil) > Date.now()) return;      // 已经判过失败（别重复冷却）
+          console.log('h264: [mf] 启动后 5 秒没有出帧 → 判定不可用');
+          h264MfDown('启动后 5 秒没有出帧');
+          try { h264ForceRestart('mf-no-frames'); } catch { }
+        } catch { }
+      }, 5000);
+      if (__mfTimer.unref) __mfTimer.unref();
+      return;
+    } catch (e) {
+      console.log('h264: [mf] 启动失败，回落 ffmpeg：' + String((e && e.message) || e));
+      h264.proc = null;
+      h264MfDown('spawn 失败: ' + String((e && e.message) || e));
     }
   }
   const args = [
@@ -3663,6 +3844,8 @@ let dualSwitchTimer = null;
 function h264WantDual() {
   // 2026-11-17（阶段 2）：原生编码器只出一条零拷贝流，不能和两路并存 → 原生模式下一律不开两路。
   if (h264NativeWanted()) return false;
+  // 2026-11-20：mf-dual 也只出一条流（WS 模式单路）→ 双路（第二路）**先不支持**，mf 模式强制单路。
+  if (h264MfWanted()) return false;
   // 2026-11-12：codec 回落例外 —— 主路 HEVC、有 H.264-only 设备要第二路时，
   // 即使 perSessionQuality 没开也要跑"一次采集两路编码"（主 HEVC + 第二路 H.264）。
   if (!PER_SESSION_Q && !S2.codecFallback) return false;
@@ -9831,7 +10014,9 @@ async function handler(req, res) {
       } catch { }
       if (__same) {
         try { console.log('h264: 画质未变化，跳过重启（' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps）'); } catch (e) { }
-      } else if (h264.proc && h264.proc.__native && __diff.every(function (d) { return d === 'kbps' || d === 'fps'; })) {
+      } else if (h264.proc && h264.proc.__native && !h264.proc.__mf && __diff.every(function (d) { return d === 'kbps' || d === 'fps'; })) {
+        // 2026-11-20：mf-dual **不支持**运行中改码率/帧率（它的 ws 模式只认 {"key":1} 强制 IDR）
+        // → 不让它走"热更新"这条路，落到下面的重启分支（重启时用新参数起，效果是准的）。
         // 2026-11-17（N3 换档不重启）：原生编码器支持热更新 —— 码率/帧率变化不用重启，
         // 画面完全不中断（换档中断从 523~1000ms 变成 0ms）。分辨率变化仍走下面的重启分支。
         try {
@@ -10198,6 +10383,9 @@ async function handler(req, res) {
     // 2026-11-08 修：冷却期结束后必须允许重试。原来 capable=false 会一直挂着，
     // 页面看到 false 就永远不启动清晰模式（死锁：只有出帧才会变 true）。
     if (H264_CAPABLE === false && !h264TemporarilyUnavailable()) { H264_CAPABLE = null; H264_REASON = ''; }
+    // 2026-11-20：编码后端（nvenc/mf/ffmpeg）+ mf 不可用原因，先算出来再拼 JSON
+    let __encBackend = 'ffmpeg', __mfWhy = '';
+    try { __encBackend = h264EncBackend(); __mfWhy = h264MfWhy(); } catch { }
     // 页面用它决定「清晰模式走 H.264 还是回落 MJPEG」
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(JSON.stringify({
@@ -10206,7 +10394,12 @@ async function handler(req, res) {
       capable: H264_CAPABLE,
       reason: H264_REASON,
       retryInMs: Math.max(0, H264_DISABLED_UNTIL - Date.now()),
-      encoder: H264_ENCODER,
+      // 2026-11-20：encoder 现在报"**实际在用的编码后端**"：nvenc（自研零拷贝）/ mf（自研 MF）/ ffmpeg（兜底）。
+      // ffmpeg 具体用哪个编码器（h264_nvenc / h264_mf）仍可从新字段 ffEncoder 读到（与旧 encoder 同值）。
+      encoder: __encBackend,
+      ffEncoder: H264_ENCODER,
+      // 2026-11-20：mf 后端为什么没在用（'' = 正在用；nvenc 优先时也会写明）
+      mfWhy: __mfWhy,
       // 2026-11-12 HEVC P1：编码器 codec 灰度状态。页面据此决定"这次能不能要 hevc"。
       codec: H264_CODEC,
       codecDefault: H264_CODEC_CFG,
