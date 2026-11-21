@@ -12610,9 +12610,11 @@ bindImg(img);
       if (real) {
         // 真实系统光标位图（PNG）。这是 Windows 自己的像素，外形/明暗/阴影都和电脑上一致
         el.style.backgroundImage = 'url("data:image/png;base64,' + real + '")';
-        // 2026-11-21（用户实测"黑边和系统不一致"）：真实位图是系统像素，浏览器默认会做双线性缩放，
-        // 把 1~2px 的黑描边糊掉。改成最近邻，边缘是硬的（和电脑上一致），代价是略微发脆。
-        el.style.imageRendering = 'pixelated';
+        // 2026-11-21（用户两轮反馈"很多倒钩"）：**最近邻是倒钩的来源** —— 48px 位图被页面缩到
+        // 约 26~39px（drawnSize），最近邻在斜边上会留下大小不一的台阶（截图可见锯齿箭头）。
+        // 真实位图本身已经是系统原像素（彩色=双底色反解、单色=4×超采样），
+        // 这里交给浏览器做双线性缩放 → 边缘自然抗锯齿，看起来就是"系统光标缩小版"。
+        el.style.imageRendering = 'auto';
       } else {
         var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + d.w + '" height="' + d.h + '" viewBox="0 0 ' + d.w + ' ' + d.h + '">' + d.s + '</svg>';
         el.style.backgroundImage = 'url("data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) + ')';
