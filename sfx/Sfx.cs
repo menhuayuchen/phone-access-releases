@@ -295,8 +295,18 @@ static class Sfx
         catch { return false; }
     }
 
+    // 实测一段文字按给定宽度换行后的高度（不写死像素；DPI/字体变了也跟着走）
+    // 2026-11-21 加：客户反馈"配置要求看不全" —— 根因就是以前写死 104px，而 6 行文本要 ~120px。
+    static int MeasureTextH(string text, Font font, int width)
+    {
+        Size sz = TextRenderer.MeasureText(text, font, new Size(width, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+        return sz.Height + 2;
+    }
+
     // ---- 安装前声明弹窗 ---------------------------------------------------------------
     // 结构：标题 -> 一句话说明 -> 配置要求 -> [折叠] 免责声明（点开才显示）-> 同意勾选 -> 按钮
+    // 布局：所有 Y 由 Layout() 动态算（见下），**不要**再写死 Location/Size。
     // 关键行为：没勾选「同意」时，安装按钮是禁用的；点关闭/取消 = 不安装。
     static bool ShowConsentDialog()
     {
@@ -323,27 +333,21 @@ static class Sfx
 
             Label intro = new Label();
             intro.Text = "本程序会把这台电脑的画面与操作同步到你的手机/平板。请先确认下面的配置要求，并阅读免责声明。";
-            intro.Location = new Point(26, 62);
-            intro.Size = new Size(608, 40);
+            intro.AutoSize = false;   // 高度由 Layout() 实测
             f.Controls.Add(intro);
 
             GroupBox req = new GroupBox();
             req.Text = "配置要求";
-            req.Location = new Point(26, 108);
-            req.Size = new Size(608, 132);
             f.Controls.Add(req);
 
             Label reqText = new Label();
             reqText.Text = RequirementsText;
-            reqText.Location = new Point(12, 22);
-            reqText.Size = new Size(584, 104);
+            reqText.AutoSize = false;   // 高度由 Layout() 实测
             req.Controls.Add(reqText);
 
             Button toggle = new Button();
             toggle.Text = "▼ 展开免责声明（建议阅读，共 " + DisclaimerLines.Length + " 条）";
             toggle.TextAlign = ContentAlignment.MiddleLeft;
-            toggle.Location = new Point(26, 252);
-            toggle.Size = new Size(608, 32);
             toggle.FlatStyle = FlatStyle.System;
             f.Controls.Add(toggle);
 
@@ -353,8 +357,6 @@ static class Sfx
             disclaimer.ScrollBars = ScrollBars.Vertical;
             disclaimer.WordWrap = true;
             disclaimer.BackColor = Color.White;
-            disclaimer.Location = new Point(26, 288);
-            disclaimer.Size = new Size(608, 0);   // 折叠状态：高度 0
             disclaimer.Visible = false;
             disclaimer.Text = string.Join("\r\n", DisclaimerLines);
             f.Controls.Add(disclaimer);
@@ -362,51 +364,98 @@ static class Sfx
             CheckBox agree = new CheckBox();
             agree.Text = "我已阅读并同意上述免责声明与许可条款";
             agree.AutoSize = true;
-            agree.Location = new Point(26, 300);
             agree.Enabled = true;                 // 2026-10-30 用户要求：一开始就能勾，不强制先展开
             f.Controls.Add(agree);
 
             Label hint = new Label();
             hint.Text = "提示：安装程序只写入 %LOCALAPPDATA%\\PhoneAccess，不改系统目录；可随时从「设置-应用」卸载。";
             hint.ForeColor = Color.DimGray;
-            hint.Location = new Point(26, 332);
-            hint.Size = new Size(608, 22);
             f.Controls.Add(hint);
 
             Button install = new Button();
             install.Text = "同意并继续安装";
             install.Enabled = false;
-            install.Location = new Point(400, 500);
-            install.Size = new Size(140, 34);
             f.Controls.Add(install);
 
             Button cancel = new Button();
             cancel.Text = "取消";
-            cancel.Location = new Point(552, 500);
-            cancel.Size = new Size(82, 34);
             f.Controls.Add(cancel);
 
-            int collapsedCheckTop = 300;
+            const int padX = 26;
+            const int innerW = 608;
+            const int reqInnerW = 584;
+
+            // 唯一的一处布局：无论折叠/展开、无论 DPI，都按实测文字高度从上往下串。
+            Action layout = delegate
+            {
+                int y = 20;
+
+                title.Location = new Point(24, y);
+                y = title.Bottom + 14;
+
+                intro.Location = new Point(padX, y);
+                intro.Size = new Size(innerW, MeasureTextH(intro.Text, intro.Font, innerW));
+                y = intro.Bottom + 8;
+
+                req.Location = new Point(padX, y);
+                int reqH = MeasureTextH(RequirementsText, req.Font, reqInnerW);
+                reqText.Location = new Point(12, 22);
+                reqText.Size = new Size(reqInnerW, reqH);
+                req.Size = new Size(innerW, reqH + 30);   // +30 = GroupBox 标题栏 + 上下留白
+                y = req.Bottom + 8;
+
+                toggle.Location = new Point(padX, y);
+                toggle.Size = new Size(innerW, 32);
+                y = toggle.Bottom + 4;
+
+                if (disclaimer.Visible)
+                {
+                    disclaimer.Location = new Point(padX, y);
+                    // 免责声明按内容测，但最多 260px（再高就靠它自己的垂直滚动条）
+                    int dH = MeasureTextH(disclaimer.Text, disclaimer.Font, innerW - 24) + 8;
+                    disclaimer.Size = new Size(innerW, Math.Min(260, dH));
+                    y = disclaimer.Bottom + 8;
+                }
+                else
+                {
+                    // 折叠态必须**压成 0 高**：否则它停在 (0,0) 的默认尺寸上，
+                    // 某些绘制路径（DrawToBitmap / 远程桌面重绘）会把第一行漏到窗口左上角。
+                    disclaimer.Size = new Size(innerW, 0);
+                }
+
+                agree.Location = new Point(padX, y);
+                y = agree.Bottom + 6;
+
+                hint.Location = new Point(padX, y);
+                hint.Size = new Size(innerW, MeasureTextH(hint.Text, hint.Font, innerW));
+                y = hint.Bottom + 14;
+
+                cancel.Size = new Size(82, 34);
+                cancel.Location = new Point(padX + innerW - 82, y);
+                install.Size = new Size(140, 34);
+                install.Location = new Point(cancel.Left - 8 - 140, y);
+                y = install.Bottom + 16;
+
+                f.ClientSize = new Size(660, y);
+            };
 
             toggle.Click += delegate
             {
-                bool opening = !disclaimer.Visible;
-                if (opening)
+                if (!disclaimer.Visible)
                 {
                     disclaimer.Visible = true;
-                    disclaimer.Height = 176;
                     toggle.Text = "▲ 收起免责声明";
-                    agree.Location = new Point(26, 474);
                 }
                 else
                 {
                     disclaimer.Visible = false;
-                    disclaimer.Height = 0;
                     toggle.Text = "▼ 展开免责声明（建议阅读，共 " + DisclaimerLines.Length + " 条）";
-                    // 收起后仍然保留勾选状态，但位置回到上方
-                    agree.Location = new Point(26, collapsedCheckTop);
+                    // 收起后仍然保留勾选状态，只是回到上面
                 }
+                layout();
             };
+
+            layout();   // 首帧按实测高度摆一次
 
             agree.CheckedChanged += delegate
             {
