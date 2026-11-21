@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.40';
+  const PA_PAGE_VER = '2026-11-21.41';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1131,6 +1131,19 @@ try {
     try {
       if (state.mode !== 'h264' || document.hidden) return;
       const w = h264.ws;
+      // 2026-11-21（用户实测「切网后画面至少 6 秒才回」）：换网后新 WS 会卡在 CONNECTING（TCP 挂住），
+      // 原来这里直接 return → 一直等到内核超时。给 CONNECTING 加 2 秒上限：超时就强关重来。
+      if (w && w.readyState === 0) {
+        if (!h264.connAt) h264.connAt = Date.now();
+        if (Date.now() - h264.connAt > 2000) {
+          h264.connAt = 0;
+          try { console.log("h264: WS CONNECTING 卡了 >2s → 重来"); } catch (e1) { }
+          try { w.close(); } catch (e2) { }
+          try { restartH264(); } catch (e3) { }
+        }
+        return;
+      }
+      h264.connAt = 0;
       if (!w || w.readyState !== 1) return;
       if (!h264.lastFrameAt) return;
       if (Date.now() - h264.lastFrameAt <= 2500) return;
@@ -1140,9 +1153,9 @@ try {
       if (Date.now() - (h264.wdAt || 0) <= 2500) return;
       h264.wdAt = Date.now();
       h264.lastFrameAt = Date.now();      // 给这一轮 2.5 秒宽限，避免同一次卡顿里连环触发
-      // 2026-11-21：换网属于"整条链路换了"，声音也一并**彻底重建**（见 startPcmAudio 的 reuse 判定），
-      // 否则旧音频状态（积压/重采样比/播放位置）可能带进新链路 → 恢复瞬间变调/怪声。
-      try { window.__pcmWorkletReady = 0; } catch (e0) { }
+      // 2026-11-21（实测纠正）：**千万不要在这里重建音频链**。第一版这么干 → 卡顿期间每 2.5 秒
+      // 就把 AudioContext 销毁重建一次 → 日志里 st 在 suspended/running 间反复跳，起来时缓冲是空的
+      // （ms=2、ur/sk 疯涨、hd 118）→ 恢复后几秒严重变调。音频要不要重连由 /ws-audio 自己的 onclose 决定。
       try { console.log('h264: WS 2.5 秒没新帧（换网 / 僵尸连接？）→ 主动重连'); } catch (e1) { }
       try { restartH264(); } catch (e2) { }
     } catch (e) { }
@@ -5801,6 +5814,10 @@ function stopPcmAudio() {
 }
 
 async function startPcmAudio() {
+  // 2026-11-21（实测纠正）：视频重连会再次调到这里。如果音频 socket 还好着、worklet 也在跑，
+  // **什么都不做** —— 原来会关掉再建，导致 AudioContext 反复 suspend/resume、缓冲被清空，
+  // 听感就是"恢复后几秒严重变调"。音频断了由 /ws-audio 自己的 onclose 去重连。
+  try { if (audioWs && audioWs.readyState === 1 && window.__pcmWorkletReady === 1) return; } catch (e) { }
   // 2026-11-21：复用已有的 AudioContext + worklet（见 stopPcmAudio 的说明）；只有第一次才创建。
   const reuse = !!(window.__pcmWorkletReady === 1 && audioCtx && audioNode);
   if (!reuse) stopPcmAudio();
@@ -12810,7 +12827,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.40';
+export const PAGE_VER = '2026-11-21.41';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
