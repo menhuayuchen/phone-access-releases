@@ -34,6 +34,9 @@ if (-not $ProdDir) { $ProdDir = Join-Path $env:LOCALAPPDATA 'PhoneAccess' }
 $snapPath = Join-Path $env:TEMP 'pa-upgrade-drill.json'
 $regKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LightScreen'
 $stateFiles = @('product.config.json', 'licence.json', 'screen.key', 'device-profiles.json')
+# 网页 DSH 相关：本机覆盖文件（enableDsh/enableWebConsole 以它为准）+ 控制台端口
+$localCfgPath = Join-Path $ProdDir 'product.config.local.json'
+$dshPorts = @(8642, 8650)
 
 function Get-Sha([string]$Path) {
   if (-not (Test-Path -LiteralPath $Path)) { return '' }
@@ -84,6 +87,11 @@ $now = [ordered]@{
   screenPort  = $screenPort
   listening   = (Get-PortListening $screenPort)
   healthOk    = (Get-HealthOk $screenPort)
+  localCfgHash = (Get-Sha $localCfgPath)
+  effEnableDsh = ''
+  effEnableWebConsole = ''
+  dshListen   = [ordered]@{}
+  dshProcs    = 0
   uninstKey   = (Test-Path -LiteralPath $regKey)
   uninstLoc   = ''
   uninstCmd   = ''
@@ -91,6 +99,25 @@ $now = [ordered]@{
 }
 
 foreach ($f in $stateFiles) { $now.hashes[$f] = (Get-Sha (Join-Path $ProdDir $f)) }
+
+# 网页 DSH 的"生效值"：主配置 < 本机覆盖（覆盖优先），和运行时口径一致
+$effDsh = $false
+$effWeb = $false
+if ($cfg) {
+  if ($cfg.enableDsh) { $effDsh = [bool]$cfg.enableDsh }
+  if ($null -ne $cfg.enableWebConsole) { $effWeb = [bool]$cfg.enableWebConsole }
+}
+if (Test-Path -LiteralPath $localCfgPath) {
+  try {
+    $lc = Get-Content -LiteralPath $localCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $lc.enableDsh) { $effDsh = [bool]$lc.enableDsh }
+    if ($null -ne $lc.enableWebConsole) { $effWeb = [bool]$lc.enableWebConsole }
+  } catch { }
+}
+$now.effEnableDsh = [string]$effDsh
+$now.effEnableWebConsole = [string]$effWeb
+foreach ($p in $dshPorts) { $now.dshListen[[string]$p] = (Get-PortListening $p) }
+try { $now.dshProcs = (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'dsh|DeepSeek Harness' } | Measure-Object).Count } catch { }
 
 # 客户可能会改的、升级**必须保留**的设置（install.ps1 只允许改 版本号/更新源/套餐）
 if ($cfg) {
@@ -129,6 +156,9 @@ if ($Stage -eq 'before') {
   }
   foreach ($k in $now.userConfig.Keys) { Write-Host ('  配置 ' + $k.PadRight(24) + $now.userConfig[$k]) }
   Write-Host ('  「设置-应用」卸载项: ' + $(if ($now.uninstKey) { '已存在' } else { '不存在（这次安装应该写进去）' }))
+  Write-Host ('  网页 DSH     生效 enableDsh=' + $now.effEnableDsh + ' enableWebConsole=' + $now.effEnableWebConsole + '；本机覆盖哈希 ' + $(if ($now.localCfgHash) { $now.localCfgHash.Substring(0, 12) } else { '(无)' }))
+  foreach ($p in $dshPorts) { Write-Host ('  网页 DSH     端口 ' + $p + ' 监听=' + $now.dshListen[[string]$p]) }
+  Write-Host ('  网页 DSH     进程数 ' + $now.dshProcs)
   ($now | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $snapPath -Encoding UTF8
   Write-Host ''
   Write-Host ('基线已存：' + $snapPath) -ForegroundColor Green
@@ -194,7 +224,19 @@ if ($now.uninstKey) {
   Fail '「设置-应用」卸载项没写进去（弹窗承诺了可从那卸载，客户会扑空）'
 }
 
-# 6) 版本号没意外变化（版本纪律：发版才动号）
+# 5.5) 网页 DSH 不能被动（用户明确要求：不要影响到我的网页版 dsh）
+if ($old.localCfgHash -eq $now.localCfgHash) { Pass '本机覆盖 product.config.local.json 哈希未变（网页 DSH 的开关没被改）' }
+else { Fail ('本机覆盖 product.config.local.json 被改了！' + $old.localCfgHash.Substring(0, 12) + ' -> ' + $now.localCfgHash.Substring(0, 12) + '（网页 DSH 可能会没）') }
+if ($old.effEnableDsh -eq $now.effEnableDsh) { Pass ('生效 enableDsh 未变：' + $now.effEnableDsh) } else { Fail ('生效 enableDsh 变了：' + $old.effEnableDsh + ' -> ' + $now.effEnableDsh) }
+if ($old.effEnableWebConsole -eq $now.effEnableWebConsole) { Pass ('生效 enableWebConsole 未变：' + $now.effEnableWebConsole) } else { Fail ('生效 enableWebConsole 变了：' + $old.effEnableWebConsole + ' -> ' + $now.effEnableWebConsole) }
+foreach ($p in $dshPorts) {
+  $was = [bool]$old.dshListen.[string]$p
+  $is = [bool]$now.dshListen[[string]$p]
+  if ($was -eq $is) { Pass ('网页 DSH 端口 ' + $p + ' 状态未变（监听=' + $is + '）') }
+  elseif ($was -and -not $is) { Fail ('网页 DSH 端口 ' + $p + ' 升级后不再监听（被影响了！）') }
+  else { Pass ('网页 DSH 端口 ' + $p + ' 由关变开（监听=' + $is + '）') }
+}
+
 if ($old.version -eq $now.version) { Pass ('版本号未变：' + $now.version + '（符合"版本号跟着发版走"）') }
 else { Warn ('版本号变了：' + $old.version + ' -> ' + $now.version + '（确认这是发版动作）') }
 
@@ -204,6 +246,12 @@ else { Warn ('文件数减少：' + $old.fileCount + ' -> ' + $now.fileCount + '
 
 Write-Host ''
 if ($fail -gt 0) {
+  Write-Host ''
+  Write-Host '回滚/恢复提示：' -ForegroundColor Yellow
+  Write-Host '  · 产品回滚：双击 dist 里上一个版本的安装包（.pre-drill.exe / -release.exe）'
+  Write-Host '  · 网页 DSH 没起来：本机覆盖文件 %LOCALAPPDATA%\PhoneAccess\product.config.local.json 里有 enableDsh=true，'
+  Write-Host '    确认它还在；然后重启一次机器，或等守护下一轮（宽限约 64 秒）自动拉起。'
+
   Write-Host ('结论：失败 ' + $fail + ' 项，警告 ' + $warn + ' 项 —— 不能发版') -ForegroundColor Red
   exit 1
 }

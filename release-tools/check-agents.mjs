@@ -151,11 +151,21 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
   const what = '版本号跟着发版走（§1）';
   if (!vCfg || !vPub) {
     bad('version.discipline', what, `读不到版本：仓库=${vCfg} 站点=${vPub}`);
-  } else if (vCfg === vPub) {
-    ok('version.discipline', what, `仓库 ${vCfg} == 站点已发布 ${vPub} ✔`);
   } else {
-    const higher = vCfg > vPub ? '（仓库比发布版新 = 提前顶号，除非正在发版）' : '（仓库比发布版旧 = 生产/站点没跟上）';
-    ok('version.discipline', what, `⚠ 仓库 ${vCfg} ≠ 站点已发布 ${vPub}${higher} → 见 §1/§12.5`);
+    const num = (s) => { const m = /^1\.0\.(\d+)$/.exec(String(s || '')); return m ? Number(m[1]) : null; };
+    const a = num(vCfg), b = num(vPub);
+    if (a === null || b === null) {
+      bad('version.discipline', what, `版本号不是 1.0.N 形式：仓库=${vCfg} 站点=${vPub}`);
+    } else if (a === b) {
+      ok('version.discipline', what, `未发版：仓库 ${vCfg} == 站点已发布 ${vPub} ✔`);
+    } else if (a === b + 1) {
+      // 用户 2026-11-21 定的：发版版本 = 已发布最高版 + 1
+      ok('version.discipline', what, `准备发版/已发版：仓库 ${vCfg} = 已发布最高 ${vPub} + 1 ✔（发完记得把站点也升上来）`);
+    } else if (a > b + 1) {
+      ok('version.discipline', what, `⚠ 跳号：仓库 ${vCfg} 比已发布最高 ${vPub} 高 ${a - b} 版 → 只准 +1（§1）`);
+    } else {
+      ok('version.discipline', what, `⚠ 仓库 ${vCfg} < 站点已发布 ${vPub} → 仓库/生产没跟上`);
+    }
   }
 }
 
