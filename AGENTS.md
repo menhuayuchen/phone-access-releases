@@ -184,6 +184,7 @@ cd D:\download\办共\phone-access-product
 | **限速台架（把"被运营商限速"变成可读数）** | `release-tools\limit-lab.cjs` —— 纯用户态 TCP 令牌桶，**不需要管理员**（`New-NetQosPolicy`/Clumsy 都要 UAC）。桶速率可在运行中改，同一条连接走过 无限速→30M→20M→10M→5M→放开；**只统计后半段稳态**；`--repeat N` 出中位数（单轮方差可达 33 个百分点）；`--client <id>` 带设备标识才能测档位记忆 |
 | **档位 A/B 台架（降分辨率 vs 降帧率）** | `release-tools\tier-lab.cjs` —— 固定限速下对比多个档位的 **bpp（清晰度代理）** 与 **帧超时 p95（流畅度代理）**。档位在观众连上前设好（**不触发中途重建**）、全程 `persist:false` 不写配置、`finally` 必恢复并回读校验 |
 | **ABR 双向探针** | `release-tools\abr-probe.cjs` —— 会**自己先连观众**（原先要求"跑之前已经有人在看"，没人看时 `abrKbps` 恒 0 → 假红）；观察窗用 `--after 50`（`smoke.mjs` 里已这么配） |
+| **真机页面 JS 执行器**（平板/手机） | `release-tools\tablet-eval.cjs` —— adb 转发 `@chrome_devtools_remote` + CDP `Runtime.evaluate`，在**真机可见标签页**上执行 JS（默认平板 HA2KMMJH，只挑「电脑画面」）。专门用来验证"手机上看不到控制台"的事：HEVC 重试、`__hevcState()`、HUD 状态、音画参数 |
 | **音频播放引擎台架**（真实 `pcm-worklet.js`，离线 A/B） | `release-tools\pcm-worklet-sim.cjs` —— 把 worklet 原文件加载进 Node VM，用虚拟时间轴喂 PCM + 注入"服务端丢块 → audio-skip"，量**静音ms/最长段/欠载/目标水位/重启耗时**。`--variant` 之流见头部注释；2026-11-21 用它否决了两个候选改法 |
 | **跨适配器共享纹理可行性探针** | `app\xadapter-probe.cs`（编成 `bin\xadapter-probe.exe`）—— 在"桌面挂核显"的机器上跑一次就能判定"共享纹理喂 NVENC"到底行不行；**只建纹理，不抓屏、不打搅生产** |
 
