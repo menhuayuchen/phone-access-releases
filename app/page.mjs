@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.45';
+  const PA_PAGE_VER = '2026-11-21.46';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -843,18 +843,22 @@ function resetView() {
 // 这样既缩放、又跟随手心平移，数学上只有一次累积误差。
 function viewApplyGesture(g) {
   const r = stage.getBoundingClientRect();
+  // 2026-11-21（放大后触屏偏移）：transform 是加在**画面元素**上的（origin 0 0），
+  // 所以 tx/ty 的原点必须是画面内容框 contentBox() 的左上角，不是 stage ——
+  // contain 有黑边 / cover 被裁时，两者差的正是那条黑边，锚点就跟着偏。
+  const cb = contentBox();
   const k = Math.max(1, Math.min(5, g.startScale * (g.dist / Math.max(1, g.startDist))));
   if (k <= 1.0001) { view.scale = 1; view.tx = 0; view.ty = 0; applyView(); return; }
-  const ax = g.startC.x - r.left, ay = g.startC.y - r.top;
-  const cx = g.curC.x - r.left, cy = g.curC.y - r.top;
+  const ax = g.startC.x - cb.left, ay = g.startC.y - cb.top;
+  const cx = g.curC.x - cb.left, cy = g.curC.y - cb.top;
   // 起始手心下对应的内容坐标（内容坐标系 = 未变换的 stage 坐标）
   const px = (ax - g.startTx) / g.startScale;
   const py = (ay - g.startTy) / g.startScale;
   view.scale = k;
   view.tx = cx - px * k;
   view.ty = cy - py * k;
-  view.tx = Math.min(0, Math.max(r.width * (1 - k), view.tx));
-  view.ty = Math.min(0, Math.max(r.height * (1 - k), view.ty));
+  view.tx = Math.min(0, Math.max(cb.width * (1 - k), view.tx));
+  view.ty = Math.min(0, Math.max(cb.height * (1 - k), view.ty));
   applyView();
 }
 // 以 (cx,cy) 为不动点缩放画面（按钮用；走同一套数学，锚点=点击位置/画面中心）
@@ -6581,13 +6585,20 @@ function toScreen(cx, cy) {
   // 此时仍按 view.scale 反算会让「点哪都偏」——实测平板偏 1.5 倍。用 stage 的实际缩放做校验，
   // 只有当它和 view.scale 一致时才反算，否则把缩放状态归位。
   if (view.scale !== 1) {
-    const r = stageRect();
-    const realScale = stage.offsetWidth ? (r.width / stage.offsetWidth) : 1;
+    // 2026-11-21（用户实测「放大之后触屏有问题」）：原来这里的"缩放状态自检"拿 stage 量缩放比，
+    // 但 CSS transform 是加在 img/vid/canvas 上的 → stage 从不变形 → realScale 恒为 1 →
+    // 只要放大就判定"状态失效"，把 view.scale 重置成 1（却没清 transform）→ 坐标按未放大算，
+    // 画面却是放大的 = 点哪都偏（离中心越远越偏）。修：量 **media 元素**的真实缩放。
+    const _el = media();
+    const _b = _el ? _el.getBoundingClientRect() : null;
+    const realScale = (_el && _el.offsetWidth && _b) ? (_b.width / _el.offsetWidth) : 1;
+    const _cb = contentBox();
     if (Math.abs(realScale - view.scale) > 0.02) {
       view.scale = 1; view.tx = 0; view.ty = 0;
+      try { applyView(); } catch (e) { }     // 状态归位时**必须**把 DOM 的 transform 也清掉
     } else {
-      cx = r.left + (cx - r.left - view.tx) / view.scale;
-      cy = r.top + (cy - r.top - view.ty) / view.scale;
+      cx = _cb.left + (cx - _cb.left - view.tx) / view.scale;
+      cy = _cb.top + (cy - _cb.top - view.ty) / view.scale;
     }
   }
   const box = contentBox();
@@ -6621,9 +6632,9 @@ function toPage(sx, sy) {
   let x = box.left + fx * box.width, y = box.top + fy * box.height;
   // 画面缩放后，远程光标/黄点落在放大后的显示位置
   if (view.scale !== 1) {
-    const r = stageRect();
-    x = r.left + view.tx + (x - r.left) * view.scale;
-    y = r.top + view.ty + (y - r.top) * view.scale;
+    // 与 toScreen/viewApplyGesture 用同一个原点（contentBox 左上角），否则远程光标会落在偏位处
+    x = box.left + view.tx + (x - box.left) * view.scale;
+    y = box.top + view.ty + (y - box.top) * view.scale;
   }
   return { x: x, y: y };
 }
@@ -12855,7 +12866,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.45';
+export const PAGE_VER = '2026-11-21.46';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
