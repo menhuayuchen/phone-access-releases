@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.37';
+  const PA_PAGE_VER = '2026-11-21.38';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5731,6 +5731,12 @@ async function restartRtc() {
 
 
 let audioCtx = null, audioNode = null, audioWs = null;
+// 2026-11-21（换网恢复时声音「非常奇怪」）：
+//  · pcmWsGen —— 每开一条新音频 WS 就 +1，旧 socket 的 onmessage 立刻失效（否则新旧两路会往同一个
+//    worklet 里灌，听感是变调/回声）；
+//  · pcmSkipUntil —— 断流恢复时浏览器会把卡住期间的 PCM 一次性补发（TCP 积压，最多几百毫秒），
+//    那是陈旧声音，直接播就是「怪声」；到达间隔 >300ms 就丢弃落后的那一段。
+let pcmWsGen = 0, pcmLastMsgAt = 0, pcmSkipUntil = 0;
 // 环形缓冲（交错立体声 Float32）
 // 2026-11-17（音质修复）：目标水位 110ms、软上限 260ms、硬上限 400ms；cap 仍 3 秒。
 const PCM_RING = {
@@ -5791,6 +5797,15 @@ async function startPcmAudio() {
   // 2026-11-21：复用已有的 AudioContext + worklet（见 stopPcmAudio 的说明）；只有第一次才创建。
   const reuse = !!(window.__pcmWorkletReady === 1 && audioCtx && audioNode);
   if (!reuse) stopPcmAudio();
+  // 2026-11-21（用户实测「换网恢复那段声音非常奇怪」的根因）：视频重连会再次走到这里，
+  // 上一版复用时**没关旧的 audioWs** —— 旧 socket 恢复后 onmessage 仍在往同一个 worklet 灌陈旧积压，
+  // 和新 socket 交错 → 变调/回声。所以先摘掉所有回调再关，旧连接彻底作废。
+  try {
+    if (audioWs) { audioWs.onmessage = null; audioWs.onclose = null; audioWs.onerror = null; audioWs.close(); }
+  } catch (e) { }
+  audioWs = null;
+  const wsGen = ++pcmWsGen;
+  pcmSkipUntil = 0; pcmLastMsgAt = 0;
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!reuse) audioCtx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });
@@ -5827,6 +5842,7 @@ async function startPcmAudio() {
           Promise.race([audioCtx.resume().catch(() => { }), new Promise((r) => setTimeout(r, 700))]);
         }
         audioWs.onmessage = (ev) => {
+          if (wsGen !== pcmWsGen) return;      // 旧 socket 的残余消息一律不认
           if (typeof ev.data === 'string') {
             // 2026-11-18（爆音修复·用户实测"偶尔爆音、像堆在一起"）：服务端丢块后会通知
             // {"type":"audio-skip","ms":N}。收到就把 worklet 的缓冲清到最新（它本来就支持 reset）。
@@ -5841,6 +5857,16 @@ async function startPcmAudio() {
             } catch (e0) { }
             return;
           }
+          // 2026-11-21（换网恢复）：到达间隔 >300ms 说明卡过一段，浏览器会把积压一次性补发；
+          // 直接播那段陈旧音频 = 变调/回声（用户听到的「非常奇怪」）。这里丢弃落后的那一段。
+          const _nowA = Date.now();
+          if (pcmLastMsgAt && (_nowA - pcmLastMsgAt) > 300) {
+            pcmSkipUntil = _nowA + Math.min(_nowA - pcmLastMsgAt, 500);
+            try { node.port.postMessage({ reset: true }); } catch (eR) { }
+            if (window.__pcm) window.__pcm.staleSkips = (Number(window.__pcm.staleSkips) || 0) + 1;
+          }
+          pcmLastMsgAt = _nowA;
+          if (_nowA < pcmSkipUntil) return;
           if (window.__pcm) window.__pcm.chunks++;
           // 2026-11-21（手机端"变调/发闷"）：**AudioContext 的采样率不一定是 48000**（安卓常见 44100）。
           // 服务端 PCM 固定 48k；不重采样就送进 worklet，等于 91.9% 速度播放（音调降 8%），
@@ -12770,7 +12796,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.37';
+export const PAGE_VER = '2026-11-21.38';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
