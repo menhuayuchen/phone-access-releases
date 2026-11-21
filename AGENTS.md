@@ -165,7 +165,7 @@ cd D:\download\办共\phone-access-product
 | 想干嘛 | 去哪 |
 |---|---|
 | 产品能力与默认值 | `app/product.config.json`（每个字段都有 `_xxx说明`） |
-| 完整演进史（1.0.4→1.0.27 每版改了什么、为什么） | 同文件的 `_version说明` 字段 |
+| 完整演进史（1.0.4→1.0.28 每版改了什么、为什么） | 同文件的 `_version说明` 字段 |
 | **手机 USB 对比 UU 实验（2026-11-19）** | `docs\交接-手机USB对比UU-2026-11-19.md`（设备序列号、HTTPS 入口判据、测量口径、已改项） |
 | **查细节（§12 的细节已移到 docs）** | `node release-tools\remember.cjs <关键词>`（例：`重连`、`档位`、`缩放`；`--list` 看全部章节标题） |
 | 已知雷区与历史根因 | `app/page.mjs` / `app/screen-server.mjs` 里的**日期注释**（最高可信度） |
@@ -204,7 +204,7 @@ cd D:\download\办共\phone-access-product
 | **隔离台现成可用**（`9ddb9aa2`） | `.p1-avsync\hevc-neg\`（9813 协商探针 / 9816 回放真 HEVC / 9815 探针页）。验证 HEVC 相关改动先在这里做，**别拿生产试**。 |
 | **发版双轨**（`a17dcbeb`） | 每个大版本必须**同时**出 `-selfuse.exe` 与 `-release.exe`（后者走 `release-tools\build-release.ps1` 三段 scrub，敏感字样 0 命中）。<br>另：电脑已装 Sunshine 时安装器第 11 步会卡死（静默 MSI 变维护安装）——已有三道超时防线，改安装器时别拆。 |
 | **旧版本不删**（`36359eee`） | 旧 Release 保留为存档（标题标「旧版归档」），`/releases/latest` 只指最新；有已知漏洞的版本在官网标「已停止提供下载」。 |
-| **只有一份配置是权威**（`E12`） | 全仓有 **23 份** `product.config.json` 副本（`.backups/`、`.release/`、`.selfuse/`、`dist/*`…）。**生效的只有 `%LOCALAPPDATA%\PhoneAccess\product.config.json`**。改完用 `GET /config-info?k=` 对 `file` 与 `live`。 |
+| **只有一份配置是权威**（`E12`） | 全仓有 **24 份** `product.config.json` 副本（`.backups/`、`.release/`、`.selfuse/`、`dist/*`…）。**生效的只有 `%LOCALAPPDATA%\PhoneAccess\product.config.json`**。改完用 `GET /config-info?k=` 对 `file` 与 `live`。 |
 | **本机覆盖文件会让开关"改了不生效"**（2026-11-18 实测） | `product.config.local.json` 的键会**覆盖** `product.config.json`。这次它把 `enableDsh` 覆盖成 `true`（11-04 留下的），于是守护每 2 分钟启动一个命令行版 DSH 抢 8642，桌面版 GUI 启动就报 `Web authentication failed` —— 排查时主配置明明是 `false`，白查了很久。**改任何开关前先 `Test-Path product.config.local.json`。** |
 | **守护进程与 DSH 端口的关系（已更正）** | 2026-11-18 我先误判成"守护抢 8642"，加了一段"看到 GUI 在跑就不接管"的保护 —— **后来证明是误判，已回滚删除**。<br>真相：①`Web authentication failed` 的根因是 `product.config.local.json` 把 `enableDsh` 覆盖成 true + DSH 重装后 `dsh.cmd` 路径失效；②新版 DSH 桌面版用**随机端口**（实测 51064），与轻屏的 8642 不冲突。<br>**保留的改动**：宽限 2 轮 → **8 轮（约 64 秒）**，这个是对的（更新时端口断几十秒属正常）。 |
 | **不要几分钟内反复重启 screen-server**（`E47`） | `capture.exe` 是**单实例命名管道**（`capture.cs:81`），旧进程的半开连接会把管道占死 → 永久无帧。卡住时正确顺序：**停 capture → `/restart-service` → `start-screen.ps1 -Quiet`**。 |
@@ -229,7 +229,8 @@ cd D:\download\办共\phone-access-product
 | **自研 WS 后端（nvenc / mf）必须让页面走 WS**（2026-11-21 混合模式实测踩到） | 页面原来只认 `nativeEncoder`（= nvenc）才走 WS。混合显卡上 nvenc 不可用 → 页面走了 **RTC**，而 **WebRTC 不认 H.265** → 只能 H.264 1496×934@35fps，**mf 的 HEVC 完全白做**（平板 Chrome 155 实测）。<br>修法：`/h264-status` 新增 `wsHevc`（**能力**，不看当前 codec/进程 —— 否则死锁：编码器为某个 h264 观众切成 h264 → mfWanted=false → 页面永远不试 WS+HEVC），页面用 `__paWsBackend` 纳入 `_isWv`（页面版本 `2026-11-21.35`）。<br>**加任何新 WS 后端，第一件事是让页面知道"这台机器的 HEVC 走 WS"**，否则播放端永远看不到它。 |
 | **ABR 只数"进入等关键帧的次数"会漏掉真正的拥塞**（2026-11-21 手机真机实测） | `h264SendFrame` 在 `bufferedAmount > 96KB` 时进入"等关键帧"状态：**入口只 +1 个 gap**，之后每一帧 delta 都只 `h264WsDropCount++`。所以**一次持续拥塞只算 1 次 gap** → ABR 判定"没卡"继续往上爬。真机现场：`abrKbps` 顶满 30000、`wsDrops=1394`、`audioDropChunks=912`，手机端 worklet `ur≈5175 / sk≈4806` —— 音频被视频挤到没带宽（微小电音、开声音瞬间变形、换网后卡很久）。<br>修法：ABR 窗口里把**丢帧 / 丢音频块**并进同一个拥塞信号（≥30 帧≈1/3 秒 或 ≥20 音频块≈200ms → 当重降；只要丢过 → 至少温和降）。位置：`screen-server.mjs` 的 `h264AbrTick` 里 `dDrops/dAudio/hardBad/softBad`。<br>**验证**：`release-tools\abr-probe.cjs --after 40` → 日志应出现 `本窗口丢帧 N` 并降档（实测 24025→12304，回升 +50%、0 振荡）。 |
 | **相对鼠标必须走 SendInput 相对位移**（2026-11-21 游戏适配） | 3D/指针锁定程序每帧把光标锁回中心，绝对定位无效；`{t:"mm",dx,dy}` → `SendInput(MOUSEEVENTF_MOVE)`（**不加** ABSOLUTE/VIRTUALDESK），单次夹 ±2048。细节：`docs/手册详情-历史坑明细-2026-11-21.md` |
-| **真光标的"倒钩/台阶"**（2026-11-21 用户两轮反馈："还是有很多倒钩"） | 机制：单色光标（I 字/十字/手形）是 **1bit 硬掩码**，48px 位图又被页面按 ~0.8 缩放 → 任何"硬描边"（8 邻域涂白、甚至加权覆盖）在斜角/曲线上都会长出方块疙瘩。<br>**正解：4× 超采样 + 圆形软化描边 + 高质量缩回**（`input.cs` 的 `CursorPng`，只在"白字光标"分支）：<br>① 笔画按 4×4 块填纯黑（粗细、颜色与系统一致）；<br>② 白描边按"到最近笔画中心的**欧氏距离**"给 alpha（`dMax = 4×1.35`，圆形核），斜角自然衰减；<br>③ `InterpolationMode.HighQualityBicubic` 缩回 48×48 → 边缘是抗锯齿软边。<br>**验证口径**：抓注入器真实位图（`/ws-exp` 的 `cur.img`）→ 统计**半透明像素数**（修前 `semi=0` 全是硬边；修后 `semi=106`），并放大 8× 看边缘无方块。 |
+| **真光标的"倒钩/台阶"**（2026-11-21 用户两轮反馈："还是有很多倒钩"） | 机制：单色光标（I 字/十字/手形）是 **1bit 硬掩码**，48px 位图又被页面按 ~0.8 缩放 → 任何"硬描边"（8 邻域涂白、甚至加权覆盖）在斜角/曲线上都会长出方块疙瘩。<br>**正解：4× 超采样 + 圆形软化描边 + 高质量缩回**（`input.cs` 的 `CursorPng`，只在"白字光标"分支）：<br>① 笔画按 4×4 块填纯黑（粗细、颜色与系统一致）；<br>② 白描边按"到最近笔画中心的**欧氏距离**"给 alpha（`dMax = 4×1.35`，圆形核），斜角自然衰减；<br>③ `InterpolationMode.HighQualityBicubic` 缩回 48×48 → 边缘是抗锯齿软边。<br>**验证口径**：抓注入器真实位图（`/ws-exp` 的 `cur.img`）→ 统计**半透明像素数**（修前 `semi=0` 全是硬边；修后 `semi=106`），并放大 8× 看边缘无方块。<br>**但"倒钩"的真根因不在 `input.cs`**：是**页面** `image-rendering: pixelated`（`ed0b2b07` 已改回双线性）。上面这套 4× 只解决"白字光标在**位图内**"的台阶；页面那个才是用户看到的那一次。<br>**彩色光标不要加预乘滤波**：透明像素被填上 alpha 后会出现**半透明黑边**（用户："黑边太大"），`bba39995` 已回退 → 彩色分支保持 **1× 精确像素 + 页面双线性**。 |
+| **触控两条死规矩**（2026-11-21，页面 `.75`；细节见 `docs/踩坑-触控与全屏-2026-11-21.md`） | ①**双指 = 只能滚轮**：双指捏合缩放做过两版（含"质心先判 + 70ms 窗"的严格版），真机实测**都会吃掉双指滚轮**，已撤销（`f1caabbb`）→ **别再加回来**；②**缩放别依赖三指**：三指会被**系统手势**吃掉（Lenovo/ZUI 实测 `three_finger_spread_enabled` 等全开，只在小概率时漏给页面），`preventDefault` 抢不回来；唯一可靠通道是右侧 **＋/－/⟳** 浮条（`zoomViewAt`，与手势同一套数学）。 |
 | **黑窗口自己弹出来（`input.exe`）**（2026-11-21） | 必须编成 `/target:winexe`（PE Subsystem=2），否则计划任务/双击路径会弹控制台；`build-input.ps1` 编完断言 Subsystem==2。细节：`docs/手册详情-历史坑明细-2026-11-21.md` |
 | **外接鼠标 5 条硬限制**（2026-11-21 真机实测） | 按键身份**只认 `e.buttons` 位掩码**（`e.button` 抬起会报错）；第二个鼠标键系统**根本不投递**；正解 `View.requestPointerCapture()` + `onCapturedPointerEvent` 里按掩码差分转发。细节：`docs/手册详情-历史坑明细-2026-11-21.md` |
 | **硬件键盘在 App（WebView）里进不了页面**（2026-11-21） | WebView 不把硬件键转给 JS；`MainActivity.dispatchKeyEvent` 映射成 DOM `code`/`key` 注入 `KeyboardEvent`。Esc 被 Android 当返回键。细节：`docs/手册详情-历史坑明细-2026-11-21.md` |
@@ -260,6 +261,8 @@ cd D:\download\办共\phone-access-product
 | "改 `page.mjs` 必须管理员/UAC 重启才生效" | **不需要管理员**：`POST /restart-service`（300ms 后 exit，守护进程拉起，`screen-server.mjs:8030`）。"必须重启"仍然对 | 早期没有可用的重启接口 |
 | ~~"音频和视频共用一条 WebSocket，所以视频大帧把音频堵住"~~（2026-11-21 交接文档 B 的根因） | **音频从来是独立的 `/ws-audio`**（`attachAudioWs`：`setNoDelay`、10ms/1920B 一块）；视频走 `/ws-h264`。服务端在音频 socket `bufferedAmount > 64KB`（≈340ms）时**丢块**并每 200ms 发 `{"type":"audio-skip","ms":N}`，页面收到就整段清空缓冲重攒水位 —— 这才是弱网下"声音变怪"的**客户端侧**机制 | 当时那句根因是**猜的**，没核对代码。照它改会去动 WS 通道（白改）。核实位置：`screen-server.mjs` 的 `attachAudioWs`/`audioPush`、`page.mjs` 的 audio-skip 处理、`pcm-worklet.js` |
 | ~~"`release-tools\check-page.mjs` 路径不存在"~~ | **该结论是错的**：文件存在且仍有效（2026-11-11）。它查"模板完整性+整文件语法"，`app\check-page-js.mjs` 查"内嵌 script 语法"，**两个都要跑** | 2026-11-18 一次审计误报，被 `check-agents.mjs` 抓到 —— 记这里当"审计也会错"的样本 |
+| ~~"真光标倒钩要靠 `input.cs` 里加硬描边/超采样"~~ | 真根因是**页面** `image-rendering: pixelated`（`ed0b2b07` 改回双线性后立刻好）。`input.cs` 的 4× 超采样只解决"白字光标在**位图内**"的台阶，两件事不要混 | 两轮都在输入位图里找原因，方向错了；页面一个 CSS 属性才是主因 |
+| ~~"彩色光标也加预乘 3×3 帐篷滤波抗锯齿"~~ | **已回退**（`bba39995`）：透明像素被填上 alpha 后出现**半透明黑边**，用户原话"黑边太大"。现为 **1× 精确像素 + 页面双线性** | "抗锯齿技术上更好"在这里是**副作用赢**：边缘软了，黑边却变宽变灰 —— 改前先问"变软的同时什么变粗了" |
 
 ### 10.1 已修：自动档码率曾被"设备记忆"架空（2026-11-18）
 
@@ -327,11 +330,12 @@ cd D:\download\办共\phone-access-product
 | 2 | ~~收敛闭环页面侧断点~~ **已修**（2026-11-18）：`/h264-quality` 回包已带 `provenW`，页面 `__devCapPick()` 取 max(探测值, provenW)。实测 `provenW=2368` 已回传 |
 | 3 | HEVC 能力判定有两套口径：自动档用「任一证据」，但 WS+HEVC 门禁仍是 `wc && hw` → 见 `page.mjs` 的 `_wsHevcCap` |
 | 4 | ~~`h264-quality.state.json` 还留着 width/fps/kbps~~ **已修**（2026-11-18）：`saveH264QualityState()` 现在**只写 `irMs`**（load 也一直只读它）。实测文件已变成 `{"irMs":500,"at":...}` |
-| 5 | 仓库配置（1.0.27/width 1920/kbps 50000）与生产（1.0.26/width 2368/90fps/20000）不一致，发版前需确认哪份是真相 |
+| 5 | **仓库与生产的 `version` 天生差一版，不是 bug**：2026-11-21 实测仓库 `1.0.28` / 生产 `1.0.27`；宽度/码率也不同（仓库 1920/50000，生产跟随设备）。判据：仓库那份 = 「下一个要发的」，生产那份 = 「当前装着的」；**发完之后两者应当相等**。相等了却还能装更新，才是真问题 |
 | 6 | ~~Go 工具链两套没定论~~ **已有答案**：`release-tools\build-release.ps1` 直接用 `tools\go\bin\go.exe`（go1.23.4）；`C:\Users\ccj\gotool\go\bin\go.exe` 是 1.24.5，**构建不依赖它**。侧车测试照 build-release 的做法即可 |
 | 7 | `?nohevc=1` 调试开关在发布版页面也可用，是否该像 `experiments` 一样被 profile 门控 |
 | 8 | **别用外部 POST 去验证档位**：页面每 8 秒轮询会把自己的档位写回去（实测：POST 2368 后立刻被压回 1920）。要验档位只能①从设置面板手动选 ②用 `?forcew=` 打开 ③循环 POST 压住它 |
 | 9 | **音频弱网已用工具量化**（用户暂时测不了听感）：`release-tools\audio-weaknet-probe.cjs` 周期卡顿实测 —— 偶发卡 2 秒 → 静音 **0.6%**；每 8 秒卡 3 秒（**37.5% 时间在卡**）→ 静音 **6.9%**（明显断续但能用）。<br>关键：**卡顿占 37.5% 时静音只有 6.9%**，说明 `audio-skip` 把卡住的时间压掉了约 80%（没有它那 37.5% 全是无声）。<br>**待办**：静音 >15% 时需要更激进降级（降采样率/单声道/加长缓冲），现在还没做 |
+| 10 | **安卓 APK 版本链四处不一致（发版前必须对齐）**：平板实装 `versionName=4.1 / versionCode=318`（`cf8eba31`），但 `site/android/version.json` 与站点文案还是 `2.3 / 300` 且指向 **v1.0.27**，`site/android/` 里最新 APK 也只到 `LightScreen-Android-v2.3.apk`；`MainActivity.java` 的应用内 `APP_VER` 是 `v2.2/v2.3`（与包 versionName **完全脱钩**）。另外仓库 Java 副本与 `D:\android-toolchain` 构建副本内容不同（仓库是 v2.2/210，构建副本 v2.3/300）→ 见 §7。**发 4.x 时这四处（APK 文件 / version.json / 站点文案 / APP_VER）要一次改齐** |
 
 ---
 

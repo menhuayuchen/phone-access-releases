@@ -127,7 +127,16 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
     return acc;
   };
   const copies = walk(ROOT).length;
-  ok('config.copies', `product.config.json 副本 ${copies} 份（§9 E12）`, copies === 23 ? '与文档一致' : `文档写 23 份，实际 ${copies} 份 → 更新 §9`);
+  // 2026-11-21：原来这里写死 copies === 23，文档改了以后会永远输出"文档写 23 份 → 更新 §9"
+  // （文档明明已经改成 24）。改成**从 AGENTS.md §9 E12 里读那个数字**再比 —— 自维护，
+  // 不用每次改文档都回来同步这个常量。
+  const mdE12 = read('AGENTS.md') || '';
+  const mE12 = mdE12.match(/全仓有[^0-9]{0,8}(\d+)\s*份/);
+  const docCopies = mE12 ? Number(mE12[1]) : null;
+  ok('config.copies', `product.config.json 副本 ${copies} 份（§9 E12）`,
+    docCopies === null
+      ? '§9 E12 里找不到「全仓有 N 份」这个说法 → 补上，或改这里的正则'
+      : (docCopies === copies ? '与文档一致' : `文档写 ${docCopies} 份，实际 ${copies} 份 → 更新 §9`));
 }
 
 // 文档自身完整性
