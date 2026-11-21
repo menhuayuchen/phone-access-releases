@@ -932,6 +932,7 @@ public class MainActivity extends Activity {
     // 并在 Activity 层直接读相对轴（AXIS_RELATIVE_X/Y —— 内核 REL_X/REL_Y，到屏幕边缘也继续有值），
     // 通过 JS 交给页面现有的 mm 通路。关闭游戏鼠标时一切照旧。
     private volatile boolean rawMouseOn = false;
+    private volatile int rawOffStreak = 0;   // 连续多少次明确的"关"（防页面重载瞬间闪回箭头）
     private PointerIcon transparentPointer = null;
 
     private PointerIcon getTransparentPointer() {
@@ -997,7 +998,12 @@ public class MainActivity extends Activity {
                     if (web != null) {
                         web.evaluateJavascript("(function(){try{return (window.__paGameMouse&&window.__paGameMouse.on)?'1':'0';}catch(e){return '0';}})()", new ValueCallback<String>() {
                             @Override public void onReceiveValue(String v) {
-                                applyRawMouse(v != null && v.contains("1"));
+                                // 2026-11-21（用户实测"还是偶尔看得到安卓箭头"）：原来只认 '1'，
+                                // 页面重载/evaluate 失败时拿到 null 或空串就当成"关闭" → 箭头闪回来。
+                                // 现在：拿不到结果就当没变化；要连续两次明确的 '0' 才关。
+                                if (v == null || v.trim().isEmpty() || v.contains("null")) return;
+                                if (v.contains("1")) { rawOffStreak = 0; applyRawMouse(true); }
+                                else if (++rawOffStreak >= 2) { rawOffStreak = 0; applyRawMouse(false); }
                             }
                         });
                     }
