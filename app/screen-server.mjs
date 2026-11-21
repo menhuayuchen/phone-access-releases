@@ -2533,7 +2533,8 @@ function h264MfWanted() {
   try {
     if (!H264_ENABLED) { h264.mfWhy = 'H.264 通道未启用'; return false; }
     h264.mfAutoReason = '';
-    if (H264_CODEC !== 'hevc') { h264.mfWhy = '当前 codec 是 ' + String(H264_CODEC) + '（mf-dual 只出 hevc）'; return false; }
+    // 2026-11-22：mf-dual 同样支持 H.264（实测 `x 1280 800 5 60 8000 h264 vbr ws` →
+    // h264-init avc1.4D4028、MFT = NVIDIA H.264 Encoder MFT、3.9MB 帧正常）→ 不再把 H.264 设备推去 ffmpeg。
     if (H264_WIN > 0) { h264.mfWhy = '单窗口采集模式不使用 mf-dual'; return false; }
     if (!mfExeOk()) { h264.mfWhy = '缺 bin\\mf-dual.exe'; return false; }
     // 2026-11-21【混合显卡自动启用】：这类机器上 NVENC 物理上不可能，核显硬编是唯一能把画面
@@ -3424,7 +3425,7 @@ function h264Start() {
       }
       h264.dualMode = false;   // 单路：解析器按 9 字节帧头走
       h264.dualProfile = null;
-      const margs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
+      const margs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), String(H264_CODEC),
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
       console.log('h264: [mf] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（自研 Media Foundation 编码器）');
       console.log('h264: [mf] args=' + margs.join(' '));
