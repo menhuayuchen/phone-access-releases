@@ -167,7 +167,9 @@ body.mini #stage { position:fixed; inset:0; flex:none; }
 /* 2026-11-07：真光标/外接鼠标模式下隐藏系统光标，只显示我们自己画的光标 */
 body.mouse-real #overlay, body.mouse-real #vid, body.mouse-real #stage, body.mouse-real canvas { cursor: none !important; }
 /* 2026-11-21（用户反馈"像两个指针在抢鼠标"）：游戏鼠标开着时把本机指针也藏掉 */
-body.gm-on, body.gm-on * { cursor: none !important; }
+body.gm-on, body.gm-on *, html.gm-on, html.gm-on * { cursor: none !important; }
+/* 2026-11-21：真实光标叠加层在用时，旧的 #mcur / 黄点一律不显示（避免"两个光标"） */
+body.mouse-real #mcur, body.mouse-real #dot, body.gm-on #mcur, body.gm-on #dot { display: none !important; }
 @media (max-width: 960px) {
   #hint { display: none !important; }
   #hud { font-size: 11px !important; }
@@ -715,7 +717,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.73';
+  const PA_PAGE_VER = '2026-11-21.75';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -4692,12 +4694,18 @@ async function rtc264AudioStart() {
 window.__paVol = 1;
 window.paVolumeStep = function (d) {
   try {
+    var hasPcm = false, hasVid = false;
+    try { hasPcm = !!(pcmGain && pcmGain.gain); } catch (e1) { }
+    try { hasVid = (typeof vid !== 'undefined') && !!vid && (typeof vid.volume === 'number'); } catch (e2) { }
+    // 两条通路都没有 → 页面确实调不了，返回 -1 让壳回落到系统音量（老代码总是返回数值，这句话从来没生效）
+    if (!hasPcm && !hasVid) return -1;
     var v = Number(window.__paVol);
     if (!(v >= 0 && v <= 1)) v = 1;
     v = Math.max(0, Math.min(1, v + (Number(d) > 0 ? 0.1 : -0.1)));
     window.__paVol = v;
-    // WebRTC 音频是挂在 <video muted=false> 上播的，调它的 volume 就是调这一路声音
-    try { if (typeof vid !== 'undefined' && vid) vid.volume = v; } catch (e) { }
+    if (hasPcm) { try { pcmGain.gain.value = v; } catch (e3) { } }   // PCM/Worklet 这条路（默认就是它）
+    if (hasVid) { try { vid.volume = v; } catch (e4) { } }            // 老 WebRTC 挂 video 的路
+    try { setNote('音量 ' + Math.round(v * 100) + '%', 900); } catch (e5) { }
     return v;
   } catch (e) { return -1; }
 };
@@ -5800,6 +5808,10 @@ async function restartRtc() {
 
 
 let audioCtx = null, audioNode = null, audioWs = null;
+// 2026-11-21（用户实测"音量键调不动"）：PCM 播放是 worklet → destination 直连，中间没有增益节点，
+// 而 paVolumeStep 只改 <video>.volume → 对 PCM 这条路完全没作用（还返回了数值，壳以为调成功、也不回落系统音量）。
+// 现在加一个 GainNode 当作"本机播放音量"的唯一控制点。
+let pcmGain = null;
 // 2026-11-21（换网恢复时声音「非常奇怪」）：
 //  · pcmWsGen —— 每开一条新音频 WS 就 +1，旧 socket 的 onmessage 立刻失效（否则新旧两路会往同一个
 //    worklet 里灌，听感是变调/回声）；
@@ -5859,6 +5871,7 @@ function stopPcmAudio() {
     return;
   }
   if (audioNode) { try { audioNode.disconnect(); } catch (e) {} audioNode = null; }
+  if (pcmGain) { try { pcmGain.disconnect(); } catch (e) {} pcmGain = null; }
   if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
   pcmReset();
 }
@@ -5902,7 +5915,13 @@ async function startPcmAudio() {
 // 改了 worklet 但页面拿到的还是旧文件，白改。用页面版本号做 query 强制刷新。
 await audioCtx.audioWorklet.addModule('/pcm-worklet.js?v=' + encodeURIComponent(PA_PAGE_VER));
           node = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-          node.connect(audioCtx.destination);
+          try {
+            pcmGain = audioCtx.createGain();
+            var _v0 = Number(window.__paVol);
+            pcmGain.gain.value = (_v0 >= 0 && _v0 <= 1) ? _v0 : 1;
+            node.connect(pcmGain);
+            pcmGain.connect(audioCtx.destination);
+          } catch (eg) { try { node.connect(audioCtx.destination); } catch (eg2) { } }
           audioNode = node;
           window.__pcmWorkletReady = 1;
         }
@@ -6047,7 +6066,13 @@ await audioCtx.audioWorklet.addModule('/pcm-worklet.js?v=' + encodeURIComponent(
       if (dupLast) { l[frames - 1] = prevL; r[frames - 1] = prevR; }
       if (window.__pcm) window.__pcm.stat = { playing: R.playing, availMs: Math.round(R.avail / 96), sk: R.trimSkip, dp: R.trimDup, ur: R.underruns, hd: R.hardDrops };
     };
-    sp.connect(audioCtx.destination);
+    try {
+      pcmGain = audioCtx.createGain();
+      var _v1 = Number(window.__paVol);
+      pcmGain.gain.value = (_v1 >= 0 && _v1 <= 1) ? _v1 : 1;
+      sp.connect(pcmGain);
+      pcmGain.connect(audioCtx.destination);
+    } catch (eg3) { try { sp.connect(audioCtx.destination); } catch (eg4) { } }
     audioNode = sp;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     audioWs = new WebSocket(proto + '//' + location.host + '/ws-audio?k=' + encodeURIComponent(KEY));
@@ -6530,7 +6555,7 @@ cmdtext.addEventListener('keydown', (e) => {
 // 光标位置由游戏自己锁定/隐藏；我们只负责把手指位移换算成系统级的相对位移。
 // 状态挂 window：页面有多个 <script> 块，局部变量跨块读不到（实测踩过）。
 window.__paGameMouse = window.__paGameMouse || { on: false, last: { x: 0, y: 0 }, sens: 1.6, stat: { n: 0, dx: 0, dy: 0 } };
-try { if (localStorage.getItem('paGameMouse') === '1') { window.__paGameMouse.on = true; document.body.classList.add('gm-on'); } } catch (e) { }
+try { if (localStorage.getItem('paGameMouse') === '1') { window.__paGameMouse.on = true; document.body.classList.add('gm-on'); document.documentElement.classList.add('gm-on'); } } catch (e) { }
 function paGameOn() { try { return !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e) { return false; } }
 // 2026-11-21：游戏鼠标的"低延迟档"切换（页面侧，只改本机请求）
 function paGameQuality(on) {
@@ -13254,7 +13279,11 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
           localStorage.setItem('paGameMouse', window.__paGameMouse.on ? '1' : '0');
         } catch (er) { }
         paintGm();
-        try { document.body.classList.toggle('gm-on', !!(window.__paGameMouse && window.__paGameMouse.on)); } catch (eg) { }
+        try {
+          var _on = !!(window.__paGameMouse && window.__paGameMouse.on);
+          document.body.classList.toggle('gm-on', _on);
+          document.documentElement.classList.toggle('gm-on', _on);
+        } catch (eg) { }
         // 2026-11-21（用户要求）：开启时用 toast 提示，**不写 HUD**（太碍眼）。
         // 游戏鼠标的操作对象是"电脑真实光标"，所以没选它就先告诉用户去哪儿开。
         try {
@@ -13291,7 +13320,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.73';
+export const PAGE_VER = '2026-11-21.75';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
