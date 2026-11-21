@@ -156,7 +156,7 @@ const rtc = createRtc({ log: (m) => console.log('rtc: ' + m), rawStampFn: () => 
 const input = createInput({ log: (m) => console.log('input: ' + m) });
 // 2026-11-17（输入延迟阶段 0）：输入事件的来源计数（http = 老 /input 通道，ws = 复用视频 WS 的新通道）。
 // 只做可观测性，不参与逻辑；/h264-status 里能看到 http/ws 各发了多少。
-const INPUT_STATS = { http: 0, ws: 0, since: Date.now() };
+const INPUT_STATS = { http: 0, ws: 0, key: 0, mm: 0, move: 0, since: Date.now() };   // 2026-11-21：按类型计数，键盘排障用
 // 2026-11-17（排查单点被当成双击）：记录最近 24 条输入事件（类型/来源/批次号），
 // 通过 /h264-status 的 inRecent 字段读出来 —— 一次点击到底收到几个 click，一目了然。
 const INPUT_RECENT = [];
@@ -5467,7 +5467,7 @@ function attachH264Ws(server, key) {
         if (!m || m.t !== 'in') return;
         const evs = Array.isArray(m.ev) ? m.ev : [];        const __bw = ++INPUT_BATCH;
         touchProbeMark();
-        for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __bw); }
+        for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __bw); try { if (ev && ev.t === 'key') INPUT_STATS.key++; else if (ev && ev.t === 'mm') INPUT_STATS.mm++; else if (ev && ev.t === 'move') INPUT_STATS.move++; } catch (e2) { } }
         INPUT_STATS.ws += evs.length;
       } catch (e) { }
     });
@@ -5580,7 +5580,7 @@ function attachInputWs(server, key) {
         }
       }
     } catch { }
-        for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); }
+        for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); try { if (ev && ev.t === 'key') INPUT_STATS.key++; else if (ev && ev.t === 'mm') INPUT_STATS.mm++; else if (ev && ev.t === 'move') INPUT_STATS.move++; } catch (e2) { } }
         INPUT_STATS.ws += evs.length;
       } catch { }
     });
@@ -11234,6 +11234,7 @@ async function handler(req, res) {
       abr2: { kbps: ABR2.kbps | 0, target: ABR2.target | 0, calm: ABR2.calm | 0 },
       // 2026-11-19：gap 按流分开，排障时能看出是主路还是第二路在掉队
       wsGaps1: h264WsGap1, wsGaps2: h264WsGap2,
+      inKey: INPUT_STATS.key, inMm: INPUT_STATS.mm, inMove: INPUT_STATS.move,
       // 2026-11-19：被推迟的第二路换档（主路有观众时不动主路，等他们走）
       dualPending: h264.dualPending ? { w: h264.dualPending.w, h: h264.dualPending.h, fps: h264.dualPending.fps } : null,
       dualFrames: { s1: (h264.frames1 | 0), s2: (h264.frames2 | 0) },
