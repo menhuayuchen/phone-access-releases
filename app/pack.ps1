@@ -577,6 +577,25 @@ if (Test-Path -LiteralPath $nvencExe) {
 } else {
     Write-WarnLine '没有原生编码器（未找到 app\bin\nvenc.exe）：客户机全部走 ffmpeg 编码路径'
 }
+# 2026-11-21：混合显卡（Optimus）后端 —— 桌面输出挂在核显时 NVENC 物理上不可能，
+# 改用 bin\mf-dual.exe（核显硬件 MFT）。**缺了它，笔记本混合模式下 HEVC 只能退回 ffmpeg**，
+# 这是 2026-11-21 出包审查发现的漏项（原来 pack.ps1 的 bin 清单没有它）。
+$mfExe = Join-Path $AppDir 'bin\mf-dual.exe'
+if (Test-Path -LiteralPath $mfExe) {
+  $binDstMf = Join-Path $stage 'bin'
+  if (-not (Test-Path -LiteralPath $binDstMf)) { $null = New-Item -ItemType Directory -Path $binDstMf -Force }
+  Copy-Item -LiteralPath $mfExe -Destination (Join-Path $binDstMf 'mf-dual.exe') -Force
+  foreach ($dll in @('SharpDX.dll', 'SharpDX.Direct3D11.dll', 'SharpDX.DXGI.dll', 'SharpDX.Mathematics.dll')) {
+    $dstDll = Join-Path $binDstMf $dll
+    if (-not (Test-Path -LiteralPath $dstDll)) {
+      $srcDll = Join-Path $AppDir ('bin\' + $dll)
+      if (Test-Path -LiteralPath $srcDll) { Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force }
+    }
+  }
+  Write-OkLine ('混合显卡后端已带上（bin\mf-dual.exe ' + (Format-Mb (Get-Item -LiteralPath $mfExe).Length) + '）')
+} else {
+  Write-WarnLine '没有混合显卡后端（未找到 app\bin\mf-dual.exe）：Optimus 笔记本会退回 ffmpeg 编码'
+}
 
 # 可选组件：单窗口采集（实验，2026-11-05）。app\bin\win-capture.exe 存在就带上；
 # 缺失时服务端自动回退全屏采集，不影响主流程。
