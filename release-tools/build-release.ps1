@@ -113,6 +113,22 @@ if ($hits.Count -gt 0) {
   throw '清理不彻底，停止出包'
 }
 Write-Host '  [OK] dsh / DeepSeek / 本机信息：0 处'
+  # 2026-11-20【发布红线】：网页控制台（自用功能）**绝不能**进发布版。
+  # 用户决策：DSH/控制台是自用专属；以后可能单独做 agent 类远控产品，届时另立产品线。
+  # 这里直接读打包产物里的配置断言，防止"某次打包忘了关"把控制台带出去。
+  $relCfgPath = Join-Path $pkg 'product.config.json'
+  if (Test-Path -LiteralPath $relCfgPath) {
+    $relCfg = Get-Content -LiteralPath $relCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($relCfg.enableWebConsole -eq $true) {
+      throw '发布版红线：product.config.json 里 enableWebConsole=true —— 网页控制台属自用功能，不许进发布版'
+    }
+    if ($relCfg.runtime -and $relCfg.runtime.webConsolePath) {
+      throw '发布版红线：runtime.webConsolePath 非空 —— 发布版不应携带控制台路径'
+    }
+    Write-Host '  [OK] 网页控制台已关闭（enableWebConsole=false，无 webConsolePath）'
+  } else {
+    Write-WarnLine '断言跳过：打包产物里没有 product.config.json'
+  }
 
 # 双轨断言：发布包里必须是 release 渠道，否则实验接口会被挂出去
 $pkgCfg = Join-Path $pkg 'product.config.json'

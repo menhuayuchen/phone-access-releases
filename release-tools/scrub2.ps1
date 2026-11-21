@@ -52,7 +52,7 @@ E $ss "`$taskName = 'DSH Input Injector'" "`$taskName = 'PhoneAccess Input'"
 # ---------- supervise.ps1 ----------
 $sv = 'supervise.ps1'
 E $sv "Where-Object { `$_.ProcessName -match '^deepseek-harness-.*-win-x64$' -or `$_.ProcessName -eq 'installer' }" `
-       "Where-Object { `$_.ProcessName -match ('^deep'' + ''seek-harness-.*-win-x64$') -or `$_.ProcessName -eq 'installer' }"
+       "Where-Object { `$_.ProcessName -match ('^deep' + 'seek-harness-.*-win-x64$') -or `$_.ProcessName -eq 'installer' }"
 E $sv "'DSH Input Injector'" "'PhoneAccess Input'"
 E $sv 'Log "plugin config changed ($why); restarting dsh web"' 'Log "plugin config changed ($why); restarting web console"'
 E $sv 'Log "dsh web is not listening (round $notListeningRounds/$notListeningGrace); waiting"' 'Log "web console is not listening (round $notListeningRounds/$notListeningGrace); waiting"'

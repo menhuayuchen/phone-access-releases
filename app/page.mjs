@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '__PAGE_VER__';
+  const PA_PAGE_VER = '2026-11-20.33';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -2510,7 +2510,7 @@ const WC264 = {
         // 两者不一致就是"触屏有偏移"和"画面显示不一样"的直接原因。
         // 2026-11-18：跟随用户的「铺满/完整」选择（paFill），否则重连后铺满会被重置回 contain。
         c.style.cssText = "position:absolute;inset:0;width:100%;height:100%;object-fit:"
-          + (paFill ? "cover" : "contain")
+          + paFitMode()
           + ";background:#000;display:block;z-index:3;";
         const st = document.getElementById("stage") || document.body;
         st.appendChild(c);
@@ -5081,7 +5081,8 @@ async function startH264() {
       cv = document.createElement('canvas');
       cv.id = 'wccv';
       // 2026-11-19：新建 canvas 要继承当前「铺满」开关，否则重连后新建的 canvas 又是 contain（黑边自己回来）
-    cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;object-fit:' + (window.__paFill ? 'cover' : 'contain') + ';background:#000;display:none;';
+    // 2026-11-20：与 contentBox() 统一走 paFitMode()（两套真值源 = 全屏后触屏偏移）
+    cv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;object-fit:' + paFitMode() + ';background:#000;display:none;';
       stage.appendChild(cv);
     }
     cv.style.display = 'block';
@@ -6052,6 +6053,18 @@ function paMiniWindow() {
   });
 }
 
+// 2026-11-20 修（「点全屏/退出全屏后触屏巨大偏移」的真因）：
+// paFill 必须**只声明一次**，并且必须在下面的全屏 IIFE **之前**。
+// 原来文件后面（contentBox 上面）还有一句 var paFill = false; —— 页面加载时它会**后执行**，
+// 把 IIFE 刚刚恢复的"全屏"状态重置回 false。结果：
+//   · #vid / wccv canvas 仍按 window.__paFill 渲染成 cover（铺满 + 裁边）
+//   · contentBox() 却按 paFill=false 用 contain 算
+// → 画面是 cover、坐标按 contain，边缘偏移巨大（正是用户报的现象）。
+var paFill = false;
+// 画面适配只有一种模式（2026-11-19 用户定：只做全屏，不再改 object-fit；画面永远 contain、不裁不变形）。
+// video / canvas / contentBox 三处**必须**都走这个函数，别再各写一套 —— 不一致就是触屏偏移。
+function paFitMode() { return 'contain'; }
+
 // 2026-11-18（用户要求）：原「全屏」入口改成「铺满」开关。
 // 原来的全屏 = requestFullscreen() + 锁横屏，实测只在浏览器里有意义
 // （APP 的 WebView 已被 MainActivity 的 sensorLandscape 强制横屏、也本来就是满窗口）。
@@ -6368,6 +6381,9 @@ try {
   window.addEventListener('resize', paBoxDirty, true);
   window.addEventListener('orientationchange', paBoxDirty, true);
   window.addEventListener('scroll', paBoxDirty, true);
+  // 2026-11-20：进出全屏会改布局但**不一定**触发 resize（WebView 里实测不发），
+  // 不这里失效一下，stageRect 会拿旧盒子算一小会儿 → 全屏瞬间点哪儿都偏。
+  document.addEventListener('fullscreenchange', paBoxDirty, true);
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', paBoxDirty, { passive: true });
     window.visualViewport.addEventListener('scroll', paBoxDirty, { passive: true });
@@ -6378,7 +6394,7 @@ try {
 // false = contain（画面完整显示，比例不符时留黑边）—— 默认，平板用它正好零黑边。
 // true  = cover（画面放大填满整屏，超出部分被裁）—— 手机 21.8:9 这类宽屏用它才不留黑边。
 // **坐标映射全部经过 contentBox()**，所以只要这里跟着改，toScreen/toPage 正反向自动同步。
-var paFill = false;
+// 2026-11-20：var paFill 的声明已上移到全屏 IIFE 之前（原来的声明点会把全屏状态重置掉），此处不再重复声明。
 
 function contentBox() {
   // 用 stage 的矩形，而不是 el.getBoundingClientRect()：
@@ -6390,7 +6406,9 @@ function contentBox() {
   const nh = _vs.h;
   if (!nw || !nh || !r.width || !r.height) return r;
   // 铺满用 max（cover：铺满屏幕，超出的裁掉）；完整用 min（contain：都看得到，留黑边）。
-  const scale = paFill
+  // 2026-11-20：几何只认 paFitMode()。paFill 现在只表示"全屏中"（UI 状态），
+  // 绝不能再决定 cover/contain —— 否则全屏时渲染 contain、坐标按 cover 算，边缘偏到离谱。
+  const scale = (paFitMode() === 'cover')
     ? Math.max(r.width / nw, r.height / nh)
     : Math.min(r.width / nw, r.height / nh);
   const w = nw * scale, h = nh * scale;
@@ -6401,9 +6419,14 @@ function contentBox() {
 // 而 getBoundingClientRect() 给的是"布局视口"坐标，两者差一个 scale + 偏移。
 // 这里统一换算成布局视口坐标，后面的映射就与缩放无关了。
 function layoutPoint(cx, cy) {
-  const vv = window.visualViewport;
-  if (!vv || Math.abs(vv.scale - 1) < 0.005) return { x: cx, y: cy };
-  return { x: vv.offsetLeft + cx / vv.scale, y: vv.offsetTop + cy / vv.scale };
+  // 2026-11-20 修（"点哪儿都偏 2/3"）：**不要再拿 visualViewport.scale 换算**。
+  // 页面 meta 是 width=device-width,maximum-scale=1（原生缩放已禁用），但 App 的 WebView
+  // 开了 setUseWideViewPort(true) + setLoadWithOverviewMode(true)，实测**会**把
+  // visualViewport.scale 报成 1.5（= 屏幕 2560 / 布局 1707），这时再除一次就是双重缩放：
+  // 平板点 (1280,800) -> 电脑收到 (853,533)，正好 x2/3（三点标定实测，误差 <1px）。
+  // 指针的 clientX/clientY 与 getBoundingClientRect() 本来就在同一个空间（CSS 布局 px），
+  // 直接恒等返回即可；页面自己的放大走 CSS transform（view.scale），与这里无关。
+  return { x: cx, y: cy };
 }
 
 function toScreen(cx, cy) {
@@ -12685,7 +12708,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-20.32';
+export const PAGE_VER = '2026-11-20.33';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

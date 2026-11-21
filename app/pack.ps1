@@ -586,7 +586,17 @@ if (Test-Path -LiteralPath $winCapExe) {
   Copy-Item -LiteralPath $winCapExe -Destination (Join-Path $binDstWin 'win-capture.exe') -Force
   Write-OkLine ('单窗口采集组件已带上（bin\win-capture.exe，' + (Format-Mb (Get-Item -LiteralPath $winCapExe).Length) + '）')
 } else {
-  Write-WarnLine '没有单窗口采集组件（未找到 app\bin\win-capture.exe）：只影响"单窗口采集（实验）"开关'
+  }
+# 2026-11-20：GDI 全屏采集助手 —— 给"拿不到 DXGI 桌面复制"的机器（虚拟机/云主机/旧驱动）兜底：
+# screen-capture.exe(GDI→BGRA) → ffmpeg -f rawvideo → h264_mf。缺了它这些机器只剩低帧 MJPEG。
+$scExe = Join-Path $AppDir 'bin\screen-capture.exe'
+if (Test-Path -LiteralPath $scExe) {
+  $binDstSc = Join-Path $stage 'bin'
+  if (-not (Test-Path -LiteralPath $binDstSc)) { $null = New-Item -ItemType Directory -Path $binDstSc -Force }
+  Copy-Item -LiteralPath $scExe -Destination (Join-Path $binDstSc 'screen-capture.exe') -Force
+  Write-OkLine ('GDI 采集兜底组件已带上（bin\screen-capture.exe，' + (Format-Mb (Get-Item -LiteralPath $scExe).Length) + '）')
+} else {
+  Write-WarnLine '没有 GDI 采集兜底组件（未找到 app\bin\screen-capture.exe）：虚拟机/云主机类机器只能走低帧 MJPEG'
 }
 
 # 可选组件：B 方案侧车（Pion WebRTC H.264，2026-11-05）。

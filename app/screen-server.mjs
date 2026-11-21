@@ -2457,6 +2457,16 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
   // 2026-11-20：日志前缀按进程类型区分（nvenc → [native]，mf-dual → [mf]）；
   // 解析逻辑完全共用，只是把"这是哪只进程"打进日志，排障时一眼能看出后端。
   const __tag = proc.__mf ? 'mf' : 'native';
+  // 2026-11-20：子进程的 stderr 必须有人读。不读会攒满 64KB 管道让编码器**写阻塞**；
+  // 而且「dup rebuilt after ACCESS_LOST」这类关键诊断只走 stderr，不落到日志等于没打。
+  try {
+    if (proc.stderr) proc.stderr.on('data', (d) => {
+      const s = String(d).trim();
+      if (!s) return;
+      const lines = s.split('\n').filter(Boolean);
+      console.log('h264: [' + __tag + '] ' + lines.slice(-3).join(' | ').slice(0, 400));
+    });
+  } catch { }
   let buf = Buffer.alloc(0);
   let inited = false;
   proc.stdout.on('data', (d) => {
@@ -2850,6 +2860,21 @@ function h264ApplyAspectToOutSize() {
   return true;
 }
 
+// 2026-11-20 新增（DXGI 不可用机器的兜底）：把 capture.exe 已经在产的 JPEG 帧喂给 ffmpeg。
+// 这类机器（虚拟机 / 云主机 / 旧驱动 / 远程会话）DXGI 桌面复制拿不到，capture.exe 会自动退 GDI
+// 仍然能出画面，但 ffmpeg 的 ddagrab 是纯 DXGI → 清晰模式直接不可用，用户只剩 12fps 的 MJPEG。
+// 这里复用 capture.exe 的管道（服务端本来就在读），把每帧 JPEG 写进 ffmpeg 的 stdin，
+// ffmpeg 用 -f mjpeg 解码再交给 h264_mf 编码 —— 像素链路完全不碰 DXGI。
+function h264PipeCaptureAllowed() {
+  // 单窗口采集有自己的链路（win-capture.exe），两种不要叠加
+  if (H264_WIN > 0) return false;
+  // 两路编码依赖 ddagrab 一次采集两路，管道兜底不参与
+  try { if (h264NativeDualOn()) return false; } catch { }
+  // 用户可在配置里关掉：screen.h264.pipeCapture = false
+  try { if (cfgH264 && cfgH264.pipeCapture === false) return false; } catch { }
+  return true;
+}
+
 function h264Start() {
   // killPending：上一只 ffmpeg 还没退干净。**这时绝不能再 spawn**，
   // 否则会同时跑多只编码器、共用一个解析缓冲（2026-11-05 晚就是这样卡死 node 的）。
@@ -2872,7 +2897,12 @@ function h264Start() {
     S2.profile = null;
   }
   // 2026-11-08：桌面复制不可用（虚拟机等）时不要再起 ffmpeg，否则会无限秒退重试
-  if (h264TemporarilyUnavailable()) { h264.lastError = H264_REASON; return; }
+  if (h264TemporarilyUnavailable()) {
+    // 2026-11-20：不再直接放弃 —— 设备能抓到画面（capture.exe 走 GDI）就还有救：
+    // 改走"管道喂帧"链路，绕开 ddagrab/DXGI 依赖。真抓不到时才按原逻辑放弃。
+    if (h264PipeCaptureAllowed()) return h264StartScreenGdi();
+    h264.lastError = H264_REASON; return;
+  }
   if (h264.stopTimer) { clearTimeout(h264.stopTimer); h264.stopTimer = null; }
   if (H264_WIN > 0) return h264StartWindow();
   // 2026-11-06 结论（记录一下，别再试错）：GPU 侧缩放这条路在这台机器上不通 ——
@@ -3052,6 +3082,63 @@ function h264Start() {
   h264AttachEncoder(proc);
 }
 
+// 2026-11-20：GDI 采集兜底 —— 给"拿不到 DXGI 桌面复制"的机器（虚拟机 / 云主机 / 旧驱动）用。
+// 链路：screen-capture.exe（GDI StretchBlt → BGRA stdout）→ ffmpeg(-f rawvideo) → h264_mf。
+// 完全不碰 DXGI；代价是 GDI 抓屏 + swscale 的 CPU（这台实测 1280 宽约 21fps）。
+function h264StartScreenGdi() {
+  const helper = join(HERE, 'bin', 'screen-capture.exe');
+  if (!fileExists(helper)) { h264.lastError = '缺 bin/screen-capture.exe，无法用 GDI 兜底'; console.log('h264: [gdi] ' + h264.lastError); return; }
+  h264ResetCounters();
+  const capFps = Math.max(5, Math.min(30, H264_FPS));
+  const outW = evenDown(Math.min(H264_W, 1920));      // GDI 缩放 + 软件编码，别一上来就 2560
+  let cap = null;
+  try {
+    cap = spawn(helper, [String(capFps), String(outW)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  } catch (e) {
+    h264.lastError = 'GDI 采集启动失败: ' + String((e && e.message) || e);
+    console.log('h264: [gdi] ' + h264.lastError);
+    return;
+  }
+  h264.cap = cap;
+  h264.startedAt = Date.now();
+  console.log('h264: [gdi] 桌面复制不可用 → 改用 GDI 采集喂 ffmpeg（目标宽 ' + outW + ' @' + capFps + 'fps）');
+  let started = false, errBuf = '';
+  const startEncoder = (w, h) => {
+    if (started || h264.cap !== cap) return;
+    started = true;
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', w + 'x' + h, '-r', String(capFps), '-i', 'pipe:0',
+      '-pix_fmt', 'nv12',
+      '-r', String(H264_FPS),                 // 输出强制 CFR（输入是尽力而为的节流帧率）
+      ...h264EncArgs(),
+    ];
+    let ff = null;
+    try { ff = spawn(FFMPEG_EXE, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
+    catch (e) {
+      h264.lastError = String((e && e.message) || e);
+      try { cap.kill(); } catch { }
+      return;
+    }
+    h264.proc = ff;
+    try { cap.stdout.pipe(ff.stdin); } catch { }
+    h264AttachEncoder(ff);
+    console.log('h264: [gdi] encoder ' + w + 'x' + h);
+  };
+  cap.stderr.on('data', (d) => {
+    if (h264.cap !== cap) return;
+    errBuf += String(d);
+    const m = errBuf.match(/SIZE (\d+) (\d+)/);
+    if (m && !started) { errBuf = errBuf.replace(m[0], ''); startEncoder(Number(m[1]), Number(m[2])); }
+  });
+  cap.on('exit', (code) => {
+    if (h264.cap !== cap) return;
+    h264.cap = null;
+    console.log('h264: [gdi] capture exit ' + code);
+    if (h264.proc) { try { h264.proc.kill(); } catch { } }
+    if (h264AnyViewer()) { h264ForceRestart('gdi-capture-exit'); }
+  });
+}
 // 单窗口采集：win-capture.exe 把窗口客户区以 BGRA 原始帧写到 stdout，
 // 直接喂 ffmpeg 的 rawvideo（PrintWindow 即使窗口被挡也能拿到它自己的画面）。
 // 帧率封顶 30：PrintWindow 每帧约 20–60ms，再高也跑不满。
@@ -5454,7 +5541,11 @@ function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) 
 
 // system sound (WASAPI loopback) -> WebRTC audio track + 清晰模式的 PCM WebSocket
 startAudio({
-  pipeName: 'dsh-audio',
+  // 2026-11-21 修【音频完全没声音】：管道名必须与 start-screen.ps1 起 audio.exe 时用的那个一致。
+  // 发布版 scrub 只改了 start-screen.ps1（dsh-audio→pa-audio）、漏了这里 →
+  // 服务端永远连 \\.\pipe\dsh-audio（ENOENT），一条音频都传不出去（用户反馈"手机听不到声音"）。
+  // 现在以 start-screen.ps1 传下来的环境变量为唯一真值源，没传时用本仓默认名兜底。
+  pipeName: process.env.SCREEN_AUDIO_PIPE || 'dsh-audio',
   onChunk: (pcm) => { rtc.audio(pcm); audioPush(pcm); send264Audio(pcm); },
   log: (m) => console.log('audio: ' + m),
 });
@@ -5862,6 +5953,7 @@ function acceptFrame(buf) {
     frame = Buffer.from(jpeg);
     frameStamp = Date.now();
     noteIn();                          // 抓屏侧真实帧率（管道里收到的帧）
+
     if (rtcMode) decoder.push(jpeg);   // feed the source even before a peer arrives: the track needs a frame
     return;
   }

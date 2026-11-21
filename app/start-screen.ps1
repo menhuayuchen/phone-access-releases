@@ -129,7 +129,12 @@ $audioExe = Join-Path $here 'audio.exe'
 if (Test-Path $audioExe) {
   $running = @(Get-Process audio -ErrorAction SilentlyContinue).Count
   if ($running -eq 0) {
-    Start-Detached "cmd.exe /c `"`"$audioExe`" dsh-audio `"$(Join-Path $here 'audio.log')`" > nul 2>&1`"" | Out-Null
+      # 2026-11-21 修【音频完全没声音】：管道名只在这里定义一次，并通过环境变量传给 screen-server.mjs。
+  # 背景：发布版 scrub 只改了本文件的 dsh-audio→pa-audio，漏改 screen-server.mjs 里那处 →
+  # 服务端永远连 \\.\pipe\dsh-audio（ENOENT），一条音频都传不出去。现在两端都读这一个来源。
+  $audioPipe = 'dsh-audio'
+  $env:SCREEN_AUDIO_PIPE = $audioPipe
+  Start-Detached "cmd.exe /c `"`"$audioExe`" $audioPipe `"$(Join-Path $here 'audio.log')`" > nul 2>&1`"" | Out-Null
     Write-Host '[i] starting audio loopback capture'
   }
 }

@@ -1065,6 +1065,52 @@ class NvEncSpike
         catch (Exception ex) { Console.WriteLine("dxgi init failed: " + ex.Message); return false; }
     }
 
+    // 2026-11-20：桌面复制失效（DXGI_ERROR_ACCESS_LOST）后重建 duplication（不动编码器会话）。
+    // 触发场景：独占全屏、改分辨率/刷新率、UAC 安全桌面、锁屏、双显卡切换。
+    static int dupRebuilds = 0;
+    // 2026-11-20：无帧看门狗用的时间戳（Environment.TickCount，毫秒）
+    static int lastGoodFrameAt = 0;
+    static int lastStallRebuildAt = 0;
+    static int stallRebuilds = 0;
+    static bool RebuildDup()
+    {
+        try { if (dup != null) { try { dup.Dispose(); } catch { } dup = null; } } catch { }
+        for (int i = 0; i < 20; i++)
+        {
+            try
+            {
+                using (var d = dev.QueryInterface<SharpDX.DXGI.Device>())
+                using (var a = d.Adapter)
+                using (var o = a.GetOutput(0))
+                using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
+                {
+                    dup = o1.DuplicateOutput(dev);
+                    // MSDN：重建后第一帧不是真实桌面内容，必须丢掉，否则会编出黑帧/花帧
+                    try
+                    {
+                        SharpDX.DXGI.OutputDuplicateFrameInformation fi0;
+                        SharpDX.DXGI.Resource r0;
+                        if (!dup.TryAcquireNextFrame(10, out fi0, out r0).Failure)
+                        {
+                            try { if (r0 != null) r0.Dispose(); } catch { }
+                            try { dup.ReleaseFrame(); } catch { }
+                        }
+                    }
+                    catch { }
+                    dupRebuilds++;
+                    Console.Error.WriteLine("dup rebuilt after ACCESS_LOST (n=" + dupRebuilds + ")");
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (i == 0) Console.Error.WriteLine("dup rebuild retry: " + ex.Message);
+                System.Threading.Thread.Sleep(50);
+            }
+        }
+        return false;
+    }
+
     static bool InitShared()
     {
         try
@@ -1223,13 +1269,40 @@ class NvEncSpike
             {
                 SharpDX.DXGI.OutputDuplicateFrameInformation fi;
                 var hr = dup.TryAcquireNextFrame(0, out fi, out res);
-                if (!hr.Failure && hr.Code != SharpDX.DXGI.ResultCode.WaitTimeout.Code)
+                if (hr.Code == SharpDX.DXGI.ResultCode.AccessLost.Code)
+                {
+                    // 2026-11-20：桌面复制失效（独占全屏 / 改分辨率 / UAC / 锁屏 / 切显卡）后重建，
+                    // 不重启整个编码器 —— 原来这里只认 WaitTimeout，失效后会一直重编旧帧（画面冻结）
+                    // 直到看门狗重启编码器，用户感觉"卡了好一会儿"。
+                    RebuildDup();
+                }
+                else if (!hr.Failure && hr.Code != SharpDX.DXGI.ResultCode.WaitTimeout.Code)
                 {
                     tex = res.QueryInterface<SharpDX.Direct3D11.Texture2D>();
-                    got = true;
+                    got = true; lastGoodFrameAt = Environment.TickCount;
                 }
             }
+            catch (SharpDX.SharpDXException sx)
+            {
+                if (sx.ResultCode.Code == SharpDX.DXGI.ResultCode.AccessLost.Code) RebuildDup();
+                else Console.Error.WriteLine("grab err: " + sx.Message);
+            }
             catch (Exception ex) { Console.Error.WriteLine("grab err: " + ex.Message); }
+
+            // 2026-11-20【无帧看门狗】：显示器休眠 / 锁屏 / 独占全屏 / 换显卡时，
+            // TryAcquireNextFrame 会永远返回 WAIT_TIMEOUT（不是 ACCESS_LOST），于是我们一直重编上一帧：
+            // 客户端看到冻结，进程却活着、字节照流 —— 服务端"无字节才重启"的看门狗永远不会触发
+            // （实测显示器休眠后冻结 90 秒不自愈）。这里自己判：连续 3 秒没真抓到新帧就重建，最多 2 秒一次。
+            if (!got && lastGoodFrameAt != 0 && (Environment.TickCount - lastGoodFrameAt) > 3000)
+            {
+                if ((Environment.TickCount - lastStallRebuildAt) > 5000)
+                {
+                    lastStallRebuildAt = Environment.TickCount;
+                    stallRebuilds++;
+                    if (stallRebuilds <= 2 || (stallRebuilds % 10) == 1) Console.Error.WriteLine("no new frame for >3s -> rebuild dup (stall=" + stallRebuilds + ")");
+                    if (RebuildDup()) lastGoodFrameAt = Environment.TickCount;
+                }
+            }
 
             try
             {

@@ -57,7 +57,17 @@ $logLimitMB = 25
 # “程序仍在运行 / 文件被占用”直接放弃（2026-10-27 的 0.2.1-rc.3 更新就是这么失败的）。
 # 三种来源：手工 maintenance.flag（内容可写秒数，默认 180）、安装器进程在跑、刚下完包。
 $maintenanceFlag = Join-Path $here 'maintenance.flag'
-$updaterPending  = Join-Path $env:LOCALAPPDATA '@deepseek-aidsh-desktop-updater\pending'
+# 2026-11-20 修：这里原来写死本机品牌目录名，发布版 scrub 会把它改成不存在的路径（'@phoneaccess-updater'），
+# 于是"刚下完更新包"这条维护窗口永远不成立 → DSH 更新时守护照常重启控制台，把更新打断。
+# 改成在 %LOCALAPPDATA% 下自动发现 *updater 目录：与品牌名无关，scrub 洗不洗都找得到。
+$updaterRoot = $null
+try {
+  $cand = Get-ChildItem $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue |
+          Where-Object { $_.Name -match 'updater$' } |
+          Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($cand) { $updaterRoot = $cand.FullName }
+} catch { }
+$updaterPending = if ($updaterRoot) { Join-Path $updaterRoot 'pending' } else { Join-Path $env:LOCALAPPDATA '@deepseek-aidsh-desktop-updater\pending' }
 $maintenanceSec  = 180
 $notListeningGrace = 8   # 连续几轮探测不到 8642 才重启（每轮 8 秒 → 约 64 秒）
 # 2026-11-18（用户："我在更新 dsh 的时候别阻止我"）：
@@ -139,7 +149,15 @@ function Get-MaintenanceWindow {
     if ($age -lt $seconds) { return ('maintenance.flag {0}s/{1}s' -f [math]::Round($age), $seconds) }
   }
   $installer = Get-Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProcessName -match '^deepseek-harness-.*-win-x64$' -or $_.ProcessName -eq 'installer' }
+    Where-Object {
+      # 2026-11-20 修：原正则带品牌名，scrub 会把它改成带引号的拼接字面量（永远匹配不到），
+      # 于是更新时守护认不出安装器、立刻把控制台拉回去 → 更新被打断。
+      # 改成两条与品牌无关的判据：①进程路径在更新器目录下；②进程名以 -win-x64 结尾。
+      try {
+        if ($updaterRoot -and $_.Path -and $_.Path.StartsWith($updaterRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+      } catch { }
+      return ($_.ProcessName -match '-win-x64$' -or $_.ProcessName -eq 'installer')
+    }
   if ($installer) { return ('installer running pid={0}' -f $installer[0].Id) }
   $info = Join-Path $updaterPending 'update-info.json'
   if (Test-Path $info) {

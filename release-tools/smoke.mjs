@@ -103,7 +103,7 @@ try {
 
 if (!H) {
   // 服务都没有，后面全跳过 —— 但要说清楚，不能假装通过
-  for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', '采集走管道', '编码器状态', '注入器连接', '音频在走', '关键组件齐全', '端到端 WS 首帧']) {
+for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', '采集走管道', '编码器状态', '注入器连接', '音频在走', '音频管道连接', '关键组件齐全', '端到端 WS 首帧']) {
     skp(n, '服务不可达，无法检查');
   }
 } else {
@@ -154,7 +154,9 @@ if (!H) {
   }
 
   // ⑤ 采集走管道（退回文件模式会拖慢且让守护的帧龄判断失灵）
-  if (H.source === 'pipe') ok('采集走管道', 'source=pipe');
+  // 2026-11-21 修误报：没人看的时候 capture.exe 按设计把帧写文件（不写管道），source=file 是正常的
+  if (H.viewers === 0 && H.source !== 'pipe') skp('采集走管道', 'viewers=0（没人看，写文件是设计行为）');
+  else if (H.source === 'pipe') ok('采集走管道', 'source=pipe');
   else bad('采集走管道', `source=${H.source}（掉回文件模式，抓屏/守护都会变慢或误判）`);
 
   // ⑥ 编码器状态
@@ -187,6 +189,24 @@ if (!H) {
       else if (chunks1 === 0 && chunks2 === 0) skp('音频在走', '没有音频客户端连接（正常：没人开声音）');
       else bad('音频在走', `audioChunks ${chunks1} → ${chunks2}（没增长，采音停了）`);
     } catch (e) { bad('音频在走', e.message); }
+
+  // ⑧b 2026-11-21【补】：音频**管道**是否真的连上。
+  // 事故复盘：两端管道名不一致（服务端 dsh-audio / 启动脚本 pa-audio）时，服务端永远 ENOENT，
+  // audioChunks 恒为 0 → 上面那条"音频在走"只会报 SKIP（"没有音频客户端连接"），**完全掩盖故障**，
+  // 结果发布版装到用户机上"手机一点声音都没有"，画面/输入却全部正常。
+  // 这里直接看日志里最后一次 audio 事件是「连上」还是「断开」。
+  try {
+    const lg = join(DIR, 'screen-server.log');
+    if (!existsSync(lg)) skp('音频管道连接', '没有 screen-server.log');
+    else {
+      const tail = readFileSync(lg, 'utf8').slice(-80000);
+      const iConn = tail.lastIndexOf('[audio] connected');
+      const iDisc = tail.lastIndexOf('[audio] disconnected');
+      if (iConn > iDisc) ok('音频管道连接', '最近一次事件是 connected');
+      else if (iDisc > iConn) bad('音频管道连接', '最近一次是 disconnected（两端管道名不一致？日志找 ENOENT）');
+      else skp('音频管道连接', '日志里还没有 audio 事件');
+    }
+  } catch (e) { skp('音频管道连接', e.message); }
   }
 
   // ⑨ 关键组件齐全
