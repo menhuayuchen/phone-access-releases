@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-20.33';
+  const PA_PAGE_VER = '2026-11-21.34';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -11520,10 +11520,10 @@ bindImg(img);
       + '<div style="color:#5c6169;font-size:11px;margin-top:8px;line-height:1.6">'
       + '没有互联网、也没装 Tailscale 时：电脑开热点（或手机开热点让电脑连），手机连上同一个网络后打开这里的地址。'
       + '局域网/热点现在用 https（电脑自签证书）：手机第一次打开会提示"不安全"，点「继续/高级→继续」即可。'
-      + '这样才是安全上下文，WebRTC 能用、延迟最低（http 下会自动退回 WS 通道，延迟更高）。'
+      + '这样才是安全上下文，WebCodecs 才可用；如果用 http 地址，会退回「MJPEG 低频」（约 5 帧/秒），明显更卡。'
       + '<br><b style="color:#8fb6ff">USB 直连最快</b>（传大文件首选）：手机用数据线连电脑 → 手机设置里打开「USB 网络共享」→ '
-      + '几秒后这里会多出一个标记 USB 的地址，走 USB 带宽（通常 200–400 MB/s），比 Wi-Fi/热点快得多。'
-      + '<br>开启/关闭离线模式时会弹一次管理员授权（放行局域网端口），点「是」即可。</div>');
+      + '几秒后这里会多出一个标记 USB 的地址，走 USB 带宽（USB 3 通常几十 MB/s，但比 Wi-Fi/热点稳定得多）。'
+      + '<br>开启/关闭离线模式会弹一次管理员授权（放行局域网端口），点「是」即可。注意：开关状态会写进本机配置，用完请回到这里关掉。</div>');
 
     // 诊断导出（给卖家排查：编码参数 + 链路状态 + 最近日志，访问密钥已打码）
     body += setSection('出问题时导出诊断',
@@ -12708,7 +12708,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-20.33';
+export const PAGE_VER = '2026-11-21.34';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

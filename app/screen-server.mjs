@@ -11541,6 +11541,33 @@ async function handler(req, res) {
   }
 
   if (url.pathname === '/') {
+    // 2026-11-21【旧页面迁移】：客户机上可能缓存着**旧页面**（表现为 HUD 多一长串调试字段、
+    // 更容易停在 H.264）。这里在页面分发处拦一道：客户端带来的 v= 与当前版本不一致时，
+    // 先给一个只做跳转的引导页，用**当前版本号**重新请求 → 下一次必然命中真页面。
+    // 防循环（用户明确要求，绝不能反复刷新导致崩溃）：
+    //   ① 跳转目标里的 v 是服务端**硬编码的 PAGE_VER**，所以下一次请求一定带正确版本
+    //      → 只有一跳，不可能来回；
+    //   ② v 缺失（老页面从不带 v）时**不拦**，直接给真页面；
+    //   ③ sessionStorage 计数，同一标签页第 3 次进来就不再拦（双保险）；
+    //   ④ 引导页本身 no-store，且不写任何缓存状态。
+    const _rawV = String(url.searchParams.get('v') || '');
+    const _clv = (_rawV.match(/^[0-9][0-9.\-]{0,31}$/) || [''])[0];
+    if (_clv && _clv !== PAGE_VER) {
+      const _target = '/?k=' + encodeURIComponent(KEY) + '&v=' + encodeURIComponent(PAGE_VER);
+      const _plain = '/?k=' + encodeURIComponent(KEY);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        + '<title>正在更新</title>'
+        + '<body style="margin:0;background:#0d0f13;color:#dfe3ea;font:16px/1.6 system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh">'
+        + '<div style="text-align:center;padding:20px"><div>正在更新到最新版…</div>'
+        + '<div style="font-size:13px;color:#7d848c;margin-top:8px">' + _clv + ' → ' + PAGE_VER + '</div></div>'
+        + '<script>(function(){var t=' + JSON.stringify(_target) + ',p=' + JSON.stringify(_plain) + ';'
+        + 'try{var n=+(sessionStorage.getItem("paReloadN")||0);'
+        + 'if(n>=2){location.replace(p);return;}'
+        + 'sessionStorage.setItem("paReloadN",String(n+1));}catch(e){}'
+        + 'setTimeout(function(){location.replace(t);},60);})();</script>');
+      return;
+    }
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
