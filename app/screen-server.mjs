@@ -5098,6 +5098,19 @@ try {
       if (!act.length) return;
       const _oc = String(PRIMARY_OWNER.client || '');
       if (!_oc) { h264ReplanMain('owner-empty'); return; }
+      // 2026-11-21（熔断解除）：某台设备 60 秒没再重连 = 当前档位它跑得住 → 解除禁升
+      try {
+        if (h264.loopBan) {
+          for (const _bc of Object.keys(h264.loopBan)) {
+            const _rs = (h264.reconn && h264.reconn[_bc]) || [];
+            const _lastRe = _rs.length ? _rs[_rs.length - 1] : 0;
+            if (!_lastRe || (Date.now() - _lastRe) > 60000) {
+              delete h264.loopBan[_bc];
+              try { console.log('h264: [loopbreaker] 解除 ' + _bc.slice(0, 12) + ' 的禁升（60 秒稳定）'); } catch { }
+            }
+          }
+        }
+      } catch { }
       if (!primaryOwnerExpected()) { h264ReplanMain('owner-idle'); return; }        // 真闲置 → 交棒
       if (!act.includes(_oc)) { h264ReplanMain('owner-not-watching'); return; }   // 不在观众集合 → 交棒
     } catch { }
@@ -5469,10 +5482,10 @@ function attachH264Ws(server, key) {
           const _c = String(ws.__cid).slice(0, 40);
           const _now = Date.now();
           h264.reconn = h264.reconn || {};
-          const _arr = (h264.reconn[_c] || []).filter(function (x) { return _now - x < 90000; });
+          const _arr = (h264.reconn[_c] || []).filter(function (x) { return _now - x < 60000; });
           _arr.push(_now);
           h264.reconn[_c] = _arr;
-          if (_arr.length >= 3) {
+          if (_arr.length >= 4) {   // 2026-11-21：3 次/90s 太敏感（普通抖动就降档），改成 4 次/60s
             h264.reconn[_c] = [];                       // 判完清零，避免连续触发
             const LADDER = [2560, 2368, 2048, 1920, 1600, 1440, 1280];
             const _curW = Number(H264_W) || 0;
@@ -5480,7 +5493,7 @@ function attachH264Ws(server, key) {
             for (const _w of LADDER) { if (_w < _curW) { _next = _w; break; } }
             if (_next > 0) {
               h264.loopBan = h264.loopBan || {};
-              h264.loopBan[_c] = { w: _next, until: _now + 600000 };
+              h264.loopBan[_c] = { w: _next, until: _now + 180000 };   // 3 分钟（并会随"稳定 60 秒"提前解除）
               try {
                 const _p3 = DEVPROF[_c];
                 if (_p3) {
@@ -10226,10 +10239,10 @@ async function handler(req, res) {
       // 必须连手动请求一起夹 —— 现场就是这么循环的：页面记住 2560，每次连上都解不动。
       try {
         const _ban = h264.loopBan && _dpcid ? h264.loopBan[String(_dpcid).slice(0, 40)] : null;
-        if (_ban && _ban.w > 0 && Date.now() < _ban.until && Number(m.width) > _ban.w) {
+        if (_ban && _ban.w > 0 && Date.now() < _ban.until && m.auto === true && Number(m.width) > _ban.w) {
           if (!h264.__banLogAt || Date.now() - h264.__banLogAt > 30000) {
             h264.__banLogAt = Date.now();
-            console.log('h264: [loopbreaker] 夹住 ' + String(_dpcid).slice(0, 12) + ' 的宽度请求 '
+            console.log('h264: [loopbreaker] 夹住 ' + String(_dpcid).slice(0, 12) + ' 的**自动**宽度请求 '
               + Number(m.width) + ' → ' + _ban.w + '（重连风暴熔断中，10 分钟）');
           }
           m.width = _ban.w;
