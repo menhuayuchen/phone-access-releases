@@ -5006,7 +5006,9 @@ function h264ReplanMain(why) {
     if (!act.length) return;                              // 没人看：不动
     let owner = String(PRIMARY_OWNER.client || '');
     const ownerOk = !!owner && primaryOwnerExpected() && act.includes(owner);
+    let _ownerChanged = false;
     if (!ownerOk) {
+      _ownerChanged = true;
       // 2026-11-21（用户批准 C3/C4）：主人不再"谁先连谁当"，改成
       //   ① 正在操作的那台优先（60 秒内有输入）；
       //   ② 否则**能力更高**（cap/前一次请求的宽度最大）的那台优先；
@@ -5066,10 +5068,15 @@ function h264ReplanMain(why) {
     const cfgWRe = Number((cfgH264 && cfgH264.width) || 0), cfgFRe = Number((cfgH264 && cfgH264.fps) || 0);
     if (cfgWRe >= 640) _wantW = Math.min(_wantW, cfgWRe);
     if (cfgFRe > 0) _wantF = Math.min(_wantF || cfgFRe, cfgFRe);
-    if (_wantW > curW) { try { console.log('h264: [replan] 只降不升：不做 ' + curW + 'x -> ' + _wantW + 'x（升档由设备自己请求）'); } catch { } return; }
+    if (_wantW > curW) {
+      if (!_ownerChanged) { try { console.log('h264: [replan] 只降不升：不做 ' + curW + 'x -> ' + _wantW + 'x（升档由设备自己请求）'); } catch { } return; }
+      // 2026-11-21（事故修复 2）：**主人刚换**时允许升 —— 新主人有自己的能力，采用它的尺寸才合理。
+      // 不修这条的现场：我的测试标签把流压到 1496 后关掉，replan 换回平板却因"只降不升"卡在 1496 上不去。
+      try { console.log('h264: [replan] 主人已换 → 采用新主人尺寸 ' + curW + 'x -> ' + _wantW + 'x'); } catch { }
+    }
     // 2026-11-21（事故修复）：帧率同样**只降不升**（实测 replan 每 8 秒把 60 顶回 90，编码器跟着重建）
     let _wF = _wantF || curF;
-    if (_wF > curF) _wF = curF;
+    if (_wF > curF && !_ownerChanged) _wF = curF;
     const wantW = _wantW, wantF = _wF;
     if (Math.abs(wantW - curW) < 32 && Math.abs(wantF - curF) < 2) return;   // 已在位：不重建
     try { console.log('h264: [replan] 按主人 ' + String(owner).slice(0, 12) + ' 的档案重设主路: ' + curW + 'x@' + curF + ' -> ' + wantW + 'x@' + wantF + '（' + why + '）'); } catch { }
