@@ -61,7 +61,7 @@ static class Sfx
         "• Windows 10 / 11（64 位）\r\n" +
         "• 内存 4 GB 以上（推荐 8 GB）\r\n" +
         "• 首次安装需要管理员权限（会弹一次 UAC 授权框）\r\n" +
-        "• 安装位置：%LOCALAPPDATA%\\PhoneAccess（不写系统目录）\r\n" +
+        "• 安装位置：默认 %LOCALAPPDATA%\\PhoneAccess，也可自己选一个你有写权限的目录（不写系统目录）\r\n" +
         "• 手机与电脑在同一局域网，或都加入同一个 tailnet\r\n" +
         "• 抓屏/编码会占用一部分 CPU，2560 宽档位建议 4 核以上";
 
@@ -461,7 +461,7 @@ static class Sfx
             f.Controls.Add(agree);
 
             Label hint = new Label();
-            hint.Text = "提示：安装程序只写入 %LOCALAPPDATA%\\PhoneAccess，不改系统目录；可随时从「设置-应用」卸载。";
+            hint.Text = "提示：只写入你选的安装目录（默认 %LOCALAPPDATA%\\PhoneAccess），不改系统目录；装完可在「设置-应用」里卸载。";
             hint.ForeColor = Color.DimGray;
             f.Controls.Add(hint);
 
