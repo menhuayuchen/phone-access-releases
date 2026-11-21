@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.36';
+  const PA_PAGE_VER = '2026-11-21.37';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1122,6 +1122,25 @@ function videoSourceSize() {
 }
 const h264 = { ws: null, ms: null, sb: null, queue: [], mime: null, okAt: 0, failTimer: null, appended: 0, supported: null, jumpTimer: null, codec: 'h264' };
 let srcTimer = null, srcSig = '';
+// 2026-11-21（用户实测「换网后画面卡三四秒」）：WS 链路没有断线检测。
+// 换网时旧 TCP 常变成僵尸（readyState 还是 OPEN，但一帧都不来），浏览器要等内核超时才发现 ——
+// 实测换网后 3~4 秒才恢复，最坏能十几秒。这里兜一层：可见 + 清晰模式 + WS 还开着但 2.5 秒没新帧
+// → 主动重连（限流 10 秒一次，避免重启风暴）。服务端会在新观众连入时立刻给 IDR，恢复很快。
+try {
+  setInterval(function () {
+    try {
+      if (state.mode !== 'h264' || document.hidden) return;
+      const w = h264.ws;
+      if (!w || w.readyState !== 1) return;
+      if (!h264.lastFrameAt) return;
+      if (Date.now() - h264.lastFrameAt <= 2500) return;
+      if (Date.now() - (h264.wdAt || 0) <= 10000) return;
+      h264.wdAt = Date.now();
+      try { console.log('h264: WS 2.5 秒没新帧（换网 / 僵尸连接？）→ 主动重连'); } catch (e1) { }
+      try { restartH264(); } catch (e2) { }
+    } catch (e) { }
+  }, 1000);
+} catch (e) { }
 // 2026-11-13（C 方案）：主路主人心跳。见 hbTick() 的注释。
 var hbTimer = null;
 // 2026-11-13（双路高危项）：**所有改画质的请求都必须带 client**。
@@ -5108,6 +5127,7 @@ async function startH264() {
           const p = h264.writer.write(frame);   // VideoFrame 所有权交给 track
           if (p && p.catch) p.catch(function () { try { frame.close(); } catch (e) { } });
           h264.frames++;
+          h264.lastFrameAt = Date.now();   // 2026-11-21：WS 保活判定用（见僵尸连接看门狗）
           h264.fpsN++;
           const now = Date.now();
           if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; try { updateWsHud(); } catch (e) { } }
@@ -5136,6 +5156,7 @@ async function startH264() {
           if (_cv.width !== f.displayWidth || _cv.height !== f.displayHeight) { _cv.width = f.displayWidth; _cv.height = f.displayHeight; }
           h264.ctx.drawImage(f, 0, 0, _cv.width, _cv.height);
           h264.frames++;
+          h264.lastFrameAt = Date.now();   // 2026-11-21：WS 保活判定用（见僵尸连接看门狗）
           h264.fpsN++;
           const now = Date.now();
           if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; try { updateWsHud(); } catch (e) { } }
@@ -5752,16 +5773,27 @@ function pcmPush(f32) {
 
 function stopPcmAudio() {
   if (audioWs) { try { audioWs.close(); } catch (e) {} audioWs = null; }
+  // 2026-11-21（用户实测「切换声音的那一刻还是会有一点点问题」）：**worklet 路径不要再销毁 AudioContext**。
+  // 每次重建都要在主线程重新编译 worklet（addModule）+ 重开音频设备；页面正在解 90fps 视频，
+  // 这一下就是一次掉帧 + 一记咔哒。这里只把播放挂起（suspend≈几毫秒恢复），下次 start 直接复用。
+  if (window.__pcmWorkletReady === 1 && audioCtx && audioNode) {
+    try { audioNode.port.postMessage({ reset: true }); } catch (e) { }
+    try { if (audioCtx.state === 'running') audioCtx.suspend(); } catch (e) { }
+    pcmReset();
+    return;
+  }
   if (audioNode) { try { audioNode.disconnect(); } catch (e) {} audioNode = null; }
   if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
   pcmReset();
 }
 
 async function startPcmAudio() {
-  stopPcmAudio();
+  // 2026-11-21：复用已有的 AudioContext + worklet（见 stopPcmAudio 的说明）；只有第一次才创建。
+  const reuse = !!(window.__pcmWorkletReady === 1 && audioCtx && audioNode);
+  if (!reuse) stopPcmAudio();
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
-    audioCtx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });
+    if (!reuse) audioCtx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });
     // 注意：没有用户手势时 resume() 会一直 pending，不能 await（会把整个函数卡死，
     // 连 ws 都建不起来）。放到最后，用超时兜底。
     const ratio = audioCtx.sampleRate / 48000;
@@ -5770,11 +5802,19 @@ async function startPcmAudio() {
     // 音频线程，主线程解 120fps HEVC 再忙也不会欠载；这直接消除了"偶尔电声"。
     // 拿不到就落回下面的 ScriptProcessor（http/老 WebView）。
     try {
-      if (window.isSecureContext && audioCtx.audioWorklet) {
-        await audioCtx.audioWorklet.addModule('/pcm-worklet.js');
-        const node = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-        node.connect(audioCtx.destination);
-        audioNode = node;
+      if (window.isSecureContext && (reuse || audioCtx.audioWorklet)) {
+        let node;
+        if (reuse) {
+          node = audioNode;
+          try { node.port.postMessage({ reset: true }); } catch (e) { }
+          if (audioCtx.state !== 'running') { Promise.race([audioCtx.resume().catch(() => { }), new Promise((r) => setTimeout(r, 700))]); }
+        } else {
+          await audioCtx.audioWorklet.addModule('/pcm-worklet.js');
+          node = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+          node.connect(audioCtx.destination);
+          audioNode = node;
+          window.__pcmWorkletReady = 1;
+        }
         PCM_RING.avail = 0; PCM_RING.rd = 0; PCM_RING.wr = 0; PCM_RING.playing = false;
         const protoW = location.protocol === 'https:' ? 'wss:' : 'ws:';
         audioWs = new WebSocket(protoW + '//' + location.host + '/ws-audio?k=' + encodeURIComponent(KEY));
@@ -12730,7 +12770,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.36';
+export const PAGE_VER = '2026-11-21.37';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
