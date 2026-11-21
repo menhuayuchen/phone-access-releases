@@ -611,10 +611,6 @@ static class Program
     [DllImport("user32.dll")] static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
     [DllImport("gdi32.dll")] static extern int GetObject(IntPtr h, int c, out BITMAP b);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
-    // 2026-11-21：白色单色光标（I 字）要按"背景反演"重画，需要读光标下方的桌面像素
-    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr hdc, int x, int y);
-    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
     // 2026-11-07：把系统光标位图抓成 PNG（只在形状变化/客户端请求时发，移动时不发，不增加延迟）
     [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr hIcon, int cx, int cy, int istep, IntPtr hbrFlickerFree, int diFlags);
     static IntPtr pngCursor = IntPtr.Zero;
@@ -663,71 +659,6 @@ static class Program
                             int g2 = Math.Min(255, db.G * 255 / a);
                             int b2 = Math.Min(255, db.B * 255 / a);
                             outB.SetPixel(x, y, Color.FromArgb(a, r, g2, b2));
-                        }
-                    }
-                    // 2026-11-21（用户实测：I 字光标在平板上是白的，系统上是黑的）：
-                    // 这类光标在 Windows 上是"对背景反色"渲染的，位图本身永远是白色（实测 94 个白像素、0 个黑像素）。
-                    // 判据：一个黑像素都没有 → 按背景反演；并且**反演后必须复核**，万一变成全透明就还原，
-                    // 绝不能再出现"光标消失"（上一版就是这么搞坏的）。
-                    int _nb = 0, _nw = 0, _nOp = 0;
-                    for (int y = 0; y < H; y++)
-                    {
-                        for (int x = 0; x < W; x++)
-                        {
-                            Color q = outB.GetPixel(x, y);
-                            if (q.A < 16) continue;
-                            _nOp++;
-                            if (q.R < 60 && q.G < 60 && q.B < 60) _nb++;
-                            else if (q.R > 200 && q.G > 200 && q.B > 200) _nw++;
-                        }
-                    }
-                    if (_nb == 0 && _nw > 0 && _nOp > 0)
-                    {
-                        using (var safe = new Bitmap(outB))
-                        {
-                            try
-                            {
-                                int hx2 = 0, hy2 = 0;
-                                ICONINFO hi2;
-                                if (GetIconInfo(hCursor, out hi2))
-                                {
-                                    hx2 = hi2.xHotspot; hy2 = hi2.yHotspot;
-                                    if (hi2.hbmColor != IntPtr.Zero) DeleteObject(hi2.hbmColor);
-                                    if (hi2.hbmMask != IntPtr.Zero) DeleteObject(hi2.hbmMask);
-                                }
-                                POINT cp2; GetCursorPos(out cp2);
-                                IntPtr sc2 = GetDC(IntPtr.Zero);
-                                try
-                                {
-                                    for (int y = 0; y < H; y++)
-                                    {
-                                        for (int x = 0; x < W; x++)
-                                        {
-                                            Color q = outB.GetPixel(x, y);
-                                            if (q.A < 16) continue;
-                                            uint bg = 0x00808080;
-                                            if (sc2 != IntPtr.Zero)
-                                            {
-                                                uint got = GetPixel(sc2, cp2.x - hx2 + x, cp2.y - hy2 + y);
-                                                if ((got & 0xFFFFFF) != 0xFFFFFF || got != 0xFFFFFFFF) bg = got;
-                                            }
-                                            int r2 = 255 - (int)(bg & 0xFF);
-                                            int g3 = 255 - (int)((bg >> 8) & 0xFF);
-                                            int b3 = 255 - (int)((bg >> 16) & 0xFF);
-                                            outB.SetPixel(x, y, Color.FromArgb(255, r2, g3, b3));
-                                        }
-                                    }
-                                }
-                                finally { if (sc2 != IntPtr.Zero) ReleaseDC(IntPtr.Zero, sc2); }
-                            }
-                            catch { }
-                            // 复核：反演后还看得见吗？看不见就还原成原图（宁可白，也不能没有）
-                            int _after = 0;
-                            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { if (outB.GetPixel(x, y).A >= 16) _after++; }
-                            if (_after < 8)
-                            {
-                                using (var g3 = Graphics.FromImage(outB)) { g3.DrawImage(safe, 0, 0, W, H); }
-                            }
                         }
                     }
                     using (var ms = new MemoryStream())
