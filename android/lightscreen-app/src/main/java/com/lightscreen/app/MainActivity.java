@@ -950,10 +950,6 @@ public class MainActivity extends Activity {
     private void setupWebView() {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
-        // 2026-11-21（用户实测：玩游戏按键会弹出平板自带系统键盘）：WebView 不再"聚焦即弹键盘"，
-        // 软键盘只在页面「键盘」按钮里通过 paAppBridge.showKeyboard() 显式打开。
-        // 用反射调用：某些编译用 android.jar 里没有这个符号（实测报"找不到符号"），但运行期一定有（API21+）
-        try { WebSettings.class.getMethod("setShowSoftInputOnFocus", boolean.class).invoke(s, Boolean.FALSE); } catch (Throwable ignored) { }
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
