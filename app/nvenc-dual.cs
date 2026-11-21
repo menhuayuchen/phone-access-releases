@@ -1046,23 +1046,93 @@ class NvEncSpike
     // =====================================================================
     static bool InitDxgi()
     {
+        // 2026-11-21【Optimus/双显卡】：默认适配器不一定是"驱动桌面输出的那块"。
+        // 实测：i7-9750H + GTX 1660Ti 笔记本，桌面挂在 Intel 核显上，而 D3D11 默认给 dGPU，
+        // 于是 GetOutput(0)/DuplicateOutput 失败（ffmpeg 侧报 Selected output not supported）。
+        // 做法：先按原逻辑试默认适配器；失败则枚举所有适配器的所有输出，
+        // 找 AttachedToDesktop=true 的那个，用**它所属的适配器**建 device 再复制。
         try
         {
             dev = new SharpDX.Direct3D11.Device(SharpDX.Direct3D.DriverType.Hardware, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
-            using (var d = dev.QueryInterface<SharpDX.DXGI.Device>())
+            if (TryDuplicateOn(dev)) { Console.WriteLine("dxgi ok " + srcW + "x" + srcH); return true; }
+            Console.WriteLine("dxgi: 默认适配器拿不到桌面复制，开始枚举（Optimus/双显卡）");
+            try { dev.Dispose(); } catch { }
+            dev = null;
+        }
+        catch (Exception ex) { Console.WriteLine("dxgi default adapter failed: " + ex.Message); }
+
+        try
+        {
+            using (var factory = new SharpDX.DXGI.Factory1())
+            {
+                int n = factory.GetAdapterCount1();
+                for (int ai = 0; ai < n; ai++)
+                {
+                    using (var ad = factory.GetAdapter1(ai))
+                    {
+                        int oc = ad.GetOutputCount();
+                        for (int oi = 0; oi < oc; oi++)
+                        {
+                            using (var o = ad.GetOutput(oi))
+                            {
+                                var od = o.Description;
+                                // 这个 SharpDX 版本的 OutputDescription 没有 AttachedToDesktop，
+                                // 用"桌面区域宽高 > 0"当判据（没接显示器的输出是 0）。
+                                if ((od.DesktopBounds.Right - od.DesktopBounds.Left) <= 0) continue;
+                                try
+                                {
+                                    // 2026-11-21【关键边界】：NVENC 只能跑在 NVIDIA 适配器上。
+                                    // 如果桌面输出挂在 Intel/AMD 核显上，DuplicateOutput 会成功，但
+                                    // 之后的 NVENC 初始化必然失败 —— 与其反复重试，不如直接判失败，
+                                    // 让上层走 GDI 兜底（h264StartScreenGdi，约 20fps 但能用）。
+                                    int vendorId = ad.Description.VendorId;
+                                    if (vendorId != 0x10DE)
+                                    {
+                                        Console.WriteLine("dxgi: 桌面挂在非 NVIDIA 适配器(vendor=0x" + vendorId.ToString("X") + ")，跳过（NVENC 用不了）");
+                                        continue;
+                                    }
+                                    var d2 = new SharpDX.Direct3D11.Device(ad, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
+                                    if (TryDuplicateOn(d2))
+                                    {
+                                        dev = d2;
+                                        Console.WriteLine("dxgi ok (adapter " + ai + " output " + oi + ") " + srcW + "x" + srcH);
+                                        return true;
+                                    }
+                                    d2.Dispose();
+                                }
+                                catch (Exception ex2) { Console.WriteLine("dxgi adapter " + ai + " output " + oi + " failed: " + ex2.Message); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("dxgi enumerate failed: " + ex.Message); }
+
+        Console.WriteLine("dxgi init failed: 所有适配器都拿不到桌面复制");
+        return false;
+    }
+
+    // 用给定 device 试复制它所属适配器的 0 号输出；成功则把 dup/srcW/srcH 落定
+    static bool TryDuplicateOn(SharpDX.Direct3D11.Device dv)
+    {
+        try
+        {
+            using (var d = dv.QueryInterface<SharpDX.DXGI.Device>())
             using (var a = d.Adapter)
             using (var o = a.GetOutput(0))
             using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
             {
-                dup = o1.DuplicateOutput(dev);
+                var nd = o1.DuplicateOutput(dv);
+                if (dup != null) { try { dup.Dispose(); } catch { } }
+                dup = nd;
                 var desc = o.Description;
-                srcW = desc.DesktopBounds.Right - desc.DesktopBounds.Left;
-                srcH = desc.DesktopBounds.Bottom - desc.DesktopBounds.Top;
+                srcW = Math.Abs(desc.DesktopBounds.Right - desc.DesktopBounds.Left);
+                srcH = Math.Abs(desc.DesktopBounds.Bottom - desc.DesktopBounds.Top);
+                return srcW > 0 && srcH > 0;
             }
-            Console.WriteLine("dxgi ok " + srcW + "x" + srcH);
-            return true;
         }
-        catch (Exception ex) { Console.WriteLine("dxgi init failed: " + ex.Message); return false; }
+        catch (Exception ex) { Console.WriteLine("duplicate failed: " + ex.Message); return false; }
     }
 
     // 2026-11-20：桌面复制失效（DXGI_ERROR_ACCESS_LOST）后重建 duplication（不动编码器会话）。

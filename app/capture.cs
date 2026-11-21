@@ -693,6 +693,37 @@ static string intervalFile;          // server-written fps cap, so the link can 
         }
     }
 
+    // 2026-11-21：GDI 小区域指纹（128x72 中心）—— GDI 不受 DXGI 桌面复制失效影响，
+    // 用来判断"桌面到底有没有在变"，从而区分"静止桌面"和"采集卡死"。
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+    static DateTime lastProbeAt = DateTime.MinValue;
+    static long lastProbeHash = 0;
+    static long ProbeScreenHash()
+    {
+        try
+        {
+            int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+            if (sw <= 0 || sh <= 0) return 0;
+            const int w = 128, h = 72;
+            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppRgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(Math.Max(0, (sw - w) / 2), Math.Max(0, (sh - h) / 2), 0, 0,
+                                 new Size(w, h), CopyPixelOperation.SourceCopy);
+                ulong hash = 1469598103934665603UL;
+                for (int y = 0; y < h; y += 8)
+                    for (int x = 0; x < w; x += 8)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        uint v = (uint)(c.R | (c.G << 8) | (c.B << 16));
+                        hash = (hash ^ v) * 1099511628211UL;
+                    }
+                return (long)(hash & 0x7FFFFFFFFFFFFFFF);
+            }
+        }
+        catch { return 0; }
+    }
+
     static void RunPipelineDxgi(Rectangle screen, int outW, int outH)
     {
         Bitmap dst = new Bitmap(outW, outH, PixelFormat.Format32bppRgb);   // 和 DXGI 帧同格式，省掉缩放时的格式转换
@@ -714,6 +745,7 @@ static string intervalFile;          // server-written fps cap, so the link can 
         long grabMsSum = 0, encMsSum = 0;
         int grabN = 0, encN = 0;
         DateTime lastFrame = DateTime.Now;
+        DateTime lastFreshAt = DateTime.Now;   // 2026-11-20：无新帧看门狗
 
         try
         {
@@ -738,6 +770,30 @@ static string intervalFile;          // server-written fps cap, so the link can 
                     break;
                 }
                 grabMsSum += (long)(DateTime.Now - grabT0).TotalMilliseconds; grabN++;
+        // 2026-11-21【无新帧看门狗·准确判据】：不能只看"有没有新帧" —— 静止桌面本来就没新帧，
+        // 而卡死时同样没新帧。唯一可靠的区分是：桌面**到底有没有在变**。
+        // 所以每 3 秒用 GDI 抓一小块（128x72 中心区域）算廉价指纹：
+        //   · 指纹变了 → 桌面在变、DXGI 却不给帧 → 真卡死 → 退回 GDI 管线（外层重来）
+        //   · 指纹没变 → 静止桌面 → 什么都不做（绝不误伤）
+        if (!fresh && (DateTime.Now - lastFreshAt).TotalSeconds > 3)
+        {
+            if ((DateTime.Now - lastProbeAt).TotalSeconds >= 3)
+            {
+                lastProbeAt = DateTime.Now;
+                long ph = ProbeScreenHash();
+                if (ph != 0)
+                {
+                    if (lastProbeHash != 0 && ph != lastProbeHash)
+                    {
+                        Log("dxgi stale but screen is changing (GDI probe changed) -> 退回 GDI");
+                        dxgiOk = false;
+                        break;
+                    }
+                    lastProbeHash = ph;
+                }
+            }
+        }
+        if (fresh) { lastFreshAt = DateTime.Now; lastProbeHash = 0; }
 
                 if (fresh)
                 {
