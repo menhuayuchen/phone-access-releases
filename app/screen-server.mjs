@@ -5461,6 +5461,42 @@ function attachH264Ws(server, key) {
     ws.on('close', () => {
       h264.clients.delete(ws);
       console.log('h264: viewer closed (' + h264.clients.size + ')');
+      // 2026-11-21（重连风暴熔断）：数一下这台设备多久重连一次。
+      // 现场教训：页面记住了一个它跑不动的档位（比如 2560），每次连上就解不动 → 掉 → 重连 → 再要 2560，
+      // 单靠"服务端不许改档位"是治不住的，必须由服务端强制降一档并**临时禁升**。
+      try {
+        if (ws.__stream !== 2 && ws.__cid) {
+          const _c = String(ws.__cid).slice(0, 40);
+          const _now = Date.now();
+          h264.reconn = h264.reconn || {};
+          const _arr = (h264.reconn[_c] || []).filter(function (x) { return _now - x < 90000; });
+          _arr.push(_now);
+          h264.reconn[_c] = _arr;
+          if (_arr.length >= 3) {
+            h264.reconn[_c] = [];                       // 判完清零，避免连续触发
+            const LADDER = [2560, 2368, 2048, 1920, 1600, 1440, 1280];
+            const _curW = Number(H264_W) || 0;
+            let _next = 0;
+            for (const _w of LADDER) { if (_w < _curW) { _next = _w; break; } }
+            if (_next > 0) {
+              h264.loopBan = h264.loopBan || {};
+              h264.loopBan[_c] = { w: _next, until: _now + 600000 };
+              try {
+                const _p3 = DEVPROF[_c];
+                if (_p3) {
+                  if (_p3.cap) _p3.cap.w = Math.min(Number(_p3.cap.w) || _next, _next);
+                  if (_p3.lastCap) _p3.lastCap.w = Math.min(Number(_p3.lastCap.w) || _next, _next);
+                  _p3.step = Math.min(DEVPROF_PLAN.length - 1, (Number(_p3.step) || 0) + 1);
+                  _p3.lastStepAt = _now;
+                }
+              } catch { }
+              console.log('h264: [loopbreaker] ' + _c.slice(0, 12) + ' 90 秒内重连 ' + _arr.length
+                + ' 次 → 强制降到 ' + _next + ' 宽（10 分钟内不许再升）');
+              try { h264ForceRestart('loopbreaker'); } catch { }
+            }
+          }
+        }
+      } catch { }
       // 2026-11-21：**不要在这里立刻释放主人**。短暂断线（页面重连/切网/息屏）一释放，
       // 另一台设备的自动请求就会在缝隙里改主路（实测就是这么把 1920 改成 1496 的）。
       // 交给心跳租约（30 秒）+ 10 秒巡检：真闲置了会自动交棒，不会一直霸占。
@@ -10186,6 +10222,19 @@ async function handler(req, res) {
           + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
       } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
+      // 2026-11-21（重连风暴熔断 · 后半段）：熔断后 10 分钟内，这台设备的请求**不许超过**禁升值。
+      // 必须连手动请求一起夹 —— 现场就是这么循环的：页面记住 2560，每次连上都解不动。
+      try {
+        const _ban = h264.loopBan && _dpcid ? h264.loopBan[String(_dpcid).slice(0, 40)] : null;
+        if (_ban && _ban.w > 0 && Date.now() < _ban.until && Number(m.width) > _ban.w) {
+          if (!h264.__banLogAt || Date.now() - h264.__banLogAt > 30000) {
+            h264.__banLogAt = Date.now();
+            console.log('h264: [loopbreaker] 夹住 ' + String(_dpcid).slice(0, 12) + ' 的宽度请求 '
+              + Number(m.width) + ' → ' + _ban.w + '（重连风暴熔断中，10 分钟）');
+          }
+          m.width = _ban.w;
+        }
+      } catch { }
       // 记录当前档位模式：auto:true=全自动（会受视觉无损上限约束），否则=手动（完全按用户选择）
       try { if (m.auto === true) H264_MODE_AUTO = true; else if (m.auto === false) H264_MODE_AUTO = false; } catch { }
       // 2026-11-21（事故修复）：记下每台设备的**实时请求**，replan 一律不得高于它。
