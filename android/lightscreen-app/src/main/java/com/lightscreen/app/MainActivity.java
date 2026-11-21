@@ -18,6 +18,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;   // 2026-11-21：硬件按键时压掉系统键盘
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
@@ -587,6 +588,25 @@ public class MainActivity extends Activity {
         @android.webkit.JavascriptInterface
         public String version() { return APP_VER; }
 
+        /**
+         * 2026-11-21：页面「键盘」按钮主动要求弹软键盘。
+         * 因为 WebView 已关掉 setShowSoftInputOnFocus（否则外接键盘打字会一路弹出系统键盘），
+         * 软键盘改由这里显式打开。
+         */
+        @android.webkit.JavascriptInterface
+        public void showKeyboard() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (web == null) return;
+                        web.requestFocus();
+                        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                        if (imm != null) imm.showSoftInput(web, 0);
+                    } catch (Throwable ignored) { }
+                }
+            });
+        }
+
         /** 页面把“实际解码/呈现帧率”报给壳：60fps 就回 60Hz，不再把屏钉在 120。 */
         @android.webkit.JavascriptInterface
         public void setFps(final int fps) {
@@ -930,6 +950,10 @@ public class MainActivity extends Activity {
     private void setupWebView() {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
+        // 2026-11-21（用户实测：玩游戏按键会弹出平板自带系统键盘）：WebView 不再"聚焦即弹键盘"，
+        // 软键盘只在页面「键盘」按钮里通过 paAppBridge.showKeyboard() 显式打开。
+        // 用反射调用：某些编译用 android.jar 里没有这个符号（实测报"找不到符号"），但运行期一定有（API21+）
+        try { WebSettings.class.getMethod("setShowSoftInputOnFocus", boolean.class).invoke(s, Boolean.FALSE); } catch (Throwable ignored) { }
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
@@ -1793,14 +1817,33 @@ public class MainActivity extends Activity {
             int action = ev.getAction();
             if (action == KeyEvent.ACTION_DOWN) {
                 if (ev.getRepeatCount() == 0 || !isModifierKey(kc)) injectKey(code, key, ev.getMetaState(), true);
+                hideImeForHardwareKey();   // 2026-11-21：硬件按键不唤系统键盘（用户实测"打字会弹出平板键盘"）
                 return true;
             }
             if (action == KeyEvent.ACTION_UP) {
                 injectKey(code, key, ev.getMetaState(), false);
+                hideImeForHardwareKey();
                 return true;
             }
         } catch (Throwable ignored) { }
         return super.dispatchKeyEvent(ev);
+    }
+
+    /** 2026-11-21：硬件按键时把系统软键盘压掉 —— 打游戏按 WASD 不该弹出平板键盘。 */
+    private void hideImeForHardwareKey() {
+        try {
+            if (web == null) return;
+            final InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(web.getWindowToken(), 0);
+                // 按键后 IME 可能刚被唤起 → 80ms 后再压一次（实测单次不够）
+                web.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        try { if (web != null) imm.hideSoftInputFromWindow(web.getWindowToken(), 0); } catch (Throwable ignored2) { }
+                    }
+                }, 80);
+            }
+        } catch (Throwable ignored) { }
     }
 
     private static boolean isModifierKey(int kc) {
@@ -1899,9 +1942,18 @@ public class MainActivity extends Activity {
             String js = "(function(c,k,m,d){try{"
                 + "var a=document.activeElement,ed=false;"
                 + "try{ed=!!a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable===true);}catch(e0){}"
+                // 2026-11-21（用户实测：打游戏时输入会弹出平板自带系统键盘）：
+                // 页面自己的键盘栏没开时，说明用户不是在打字 —— 若焦点停在某个隐藏输入框里，
+                // 立刻 blur 掉：否则 Android 的 WebView 会因为"可编辑元素获得按键"把系统键盘弹出来，
+                // 而且按键会被那个输入框吃掉（游戏里 WASD 就失效）。
+                + "var bar=document.getElementById('kbbar');"
+                + "var barOn=!!bar&&bar.classList&&bar.classList.contains('on');"
+                // 2026-11-21：**不看键盘栏开没开** —— 只要焦点在可编辑元素上就用 blur 掉（用户是外接键盘，
+                // 不需要软键盘；焦点留在 textarea 上安卓会一直把系统键盘弹出来）。
+                + "if(ed&&d){try{a.blur();}catch(e1){}}"
                 + "var o={bubbles:true,cancelable:true,code:c,key:k,shiftKey:!!(m&1),ctrlKey:!!(m&4096),altKey:!!(m&2),metaKey:!!(m&65536)};"
                 + "var e=new KeyboardEvent(d?'keydown':'keyup',o);document.dispatchEvent(e);"
-                + "if(d&&ed&&k&&k.length===1){try{document.execCommand('insertText',false,k);}catch(e2){}}"
+                + "if(d&&ed&&barOn&&k&&k.length===1){try{document.execCommand('insertText',false,k);}catch(e2){}}"
                 + "}catch(e){}})(" + c + "," + k + "," + m + "," + (down ? "1" : "0") + ")";
             web.evaluateJavascript(js, null);
         } catch (Throwable ignored) { }

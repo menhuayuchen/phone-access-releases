@@ -713,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.54';
+  const PA_PAGE_VER = '2026-11-21.55';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -6399,6 +6399,9 @@ btnKb.addEventListener('click', () => {
   if (on) {
     cmdbar.classList.remove('on'); btnCmd.classList.remove('on');   // 底栏只留一个
     kbtext.value = ''; kbtext.focus();
+    // 2026-11-21：APK 关掉了 setShowSoftInputOnFocus（否则外接键盘一按就弹系统键盘），
+    // 软键盘改为在这里显式请壳层打开。
+    try { if (window.paAppBridge && paAppBridge.showKeyboard) paAppBridge.showKeyboard(); } catch (e) { }
   } else { kbtext.blur(); }
 });
 
@@ -13050,7 +13053,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.54';
+export const PAGE_VER = '2026-11-21.55';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

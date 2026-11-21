@@ -611,27 +611,161 @@ static class Program
     [DllImport("user32.dll")] static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
     [DllImport("gdi32.dll")] static extern int GetObject(IntPtr h, int c, out BITMAP b);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr h);
+    // 2026-11-21：真光标位图要逐像素读 Windows 自己的掩码/彩色位图（DrawIconEx 画不准单色光标）
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr hdc, int x, int y);
+    // 2026-11-21：单色光标要按 Windows 的规则"对背景 XOR 反演"，所以要读光标下方的桌面像素
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
     // 2026-11-07：把系统光标位图抓成 PNG（只在形状变化/客户端请求时发，移动时不发，不增加延迟）
     [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr hIcon, int cx, int cy, int istep, IntPtr hbrFlickerFree, int diFlags);
     static IntPtr pngCursor = IntPtr.Zero;
     static string pngB64 = "";
+    // 2026-11-21（用户实测"真光标有黑边不准、I 字在平板上变成白色"）：
+    // 原来用 DrawIconEx 往透明 32bpp 位图上画 —— 单色光标（I 字/十字）要走 AND/XOR 掩码，
+    // 在透明底上被画成"白块"，黑边也丢。现在直接读光标自己的位图逐像素合成：
+    //   · 彩色光标：取 ARGB；alpha 全 0 时用 AND 掩码补（很多光标没有 alpha 通道）
+    //   · 单色光标：hbmMask 高 2 倍，上半 AND（1=透明）、下半 XOR（1=白 / 0=黑）
+    // 2026-11-21（用户实测"真光标黑边不准、I 字在平板上变成白色"）：
+    // 原来的做法是 DrawIconEx 往透明位图上画 —— 单色光标（I 字/十字）走 AND/XOR 掩码，
+    // 落在透明底上会被画成白色、边框也丢。单看掩码位图同样不可靠（系统共享光标句柄的位图可能是空的，
+    // 实测 IDC_IBEAM 读出来全透明）。**正解：双底色反解 alpha** ——
+    //   同一个光标分别画在黑底和白底上，两图相减就得到 (255-alpha)，再按预乘公式反解出真彩。
+    // 单色/彩色光标通吃，也不依赖 alpha 通道是否存在，画出来就是 Windows 上看到的像素。
     static string CursorPng(IntPtr hCursor, int w, int h)
     {
         try
         {
-            using (var b = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            // ---- 单色光标：AND/XOR 掩码 + 背景反演（Windows 真实行为）----
+            ICONINFO mi;
+            if (GetIconInfo(hCursor, out mi) && mi.hbmColor == IntPtr.Zero && mi.hbmMask != IntPtr.Zero)
             {
-                using (var g = Graphics.FromImage(b))
+                IntPtr mdc = CreateCompatibleDC(IntPtr.Zero);
+                IntPtr mold = mdc != IntPtr.Zero ? SelectObject(mdc, mi.hbmMask) : IntPtr.Zero;
+                try
                 {
-                    g.Clear(Color.Transparent);
-                    IntPtr hdc = g.GetHdc();
-                    try { DrawIconEx(hdc, 0, 0, hCursor, w, h, 0, IntPtr.Zero, 3); }
-                    finally { g.ReleaseHdc(hdc); }
+                    int MW = Math.Max(1, Math.Min(256, w > 0 ? w : 32));
+                    int MH = Math.Max(1, Math.Min(256, h > 0 ? h : 32));
+                    int hx = mi.xHotspot, hy = mi.yHotspot;
+                    POINT cp; GetCursorPos(out cp);
+                    IntPtr screen = GetDC(IntPtr.Zero);
+                    using (var mb = new Bitmap(MW, MH, PixelFormat.Format32bppArgb))
+                    {
+                        for (int y = 0; y < MH; y++)
+                        {
+                            for (int x = 0; x < MW; x++)
+                            {
+                                uint andPx = GetPixel(mdc, x, y);
+                                uint xorPx = GetPixel(mdc, x, y + MH);
+                                bool clear_ = (andPx & 0xFF) != 0;          // AND=1 → 透明
+                                bool inv = (xorPx & 0xFF) != 0;             // XOR=1 → 反演背景
+                                if (clear_ || !inv) { mb.SetPixel(x, y, Color.Transparent); continue; }
+                                uint bg = screen != IntPtr.Zero ? GetPixel(screen, cp.x - hx + x, cp.y - hy + y) : 0x00FFFFFF;
+                                int br = (int)(bg & 0xFF), bgc = (int)((bg >> 8) & 0xFF), bbc = (int)((bg >> 16) & 0xFF);
+                                mb.SetPixel(x, y, Color.FromArgb(235, 255 - br, 255 - bgc, 255 - bbc));
+                            }
+                        }
+                        if (screen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screen);
+                        using (var ms2 = new MemoryStream())
+                        {
+                            mb.Save(ms2, ImageFormat.Png);
+                            return Convert.ToBase64String(ms2.ToArray());
+                        }
+                    }
                 }
-                using (var ms = new MemoryStream())
+                finally
                 {
-                    b.Save(ms, ImageFormat.Png);
-                    return Convert.ToBase64String(ms.ToArray());
+                    try { if (mold != IntPtr.Zero) SelectObject(mdc, mold); } catch { }
+                    try { DeleteDC(mdc); } catch { }
+                    try { if (mi.hbmMask != IntPtr.Zero) DeleteObject(mi.hbmMask); } catch { }
+                }
+            }
+            // ---- 彩色光标：双底色反解 alpha（已验证：箭头的白填充 + 黑描边都对）----
+            int W = Math.Max(1, Math.Min(256, w));
+            int H = Math.Max(1, Math.Min(256, h));
+            using (var onBlack = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            using (var onWhite = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            {
+                using (var gb = Graphics.FromImage(onBlack))
+                {
+                    gb.Clear(Color.Black);
+                    IntPtr hd = gb.GetHdc();
+                    try { DrawIconEx(hd, 0, 0, hCursor, W, H, 0, IntPtr.Zero, 3); }
+                    finally { gb.ReleaseHdc(hd); }
+                }
+                using (var gw = Graphics.FromImage(onWhite))
+                {
+                    gw.Clear(Color.White);
+                    IntPtr hd = gw.GetHdc();
+                    try { DrawIconEx(hd, 0, 0, hCursor, W, H, 0, IntPtr.Zero, 3); }
+                    finally { gw.ReleaseHdc(hd); }
+                }
+                using (var outB = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+                {
+                    for (int y = 0; y < H; y++)
+                    {
+                        for (int x = 0; x < W; x++)
+                        {
+                            Color db = onBlack.GetPixel(x, y);
+                            Color dw = onWhite.GetPixel(x, y);
+                            int dd = Math.Max(Math.Abs(dw.R - db.R), Math.Max(Math.Abs(dw.G - db.G), Math.Abs(dw.B - db.B)));
+                            int a = 255 - dd;
+                            if (a <= 4) { outB.SetPixel(x, y, Color.Transparent); continue; }
+                            int r = Math.Min(255, db.R * 255 / a);
+                            int g2 = Math.Min(255, db.G * 255 / a);
+                            int b2 = Math.Min(255, db.B * 255 / a);
+                            outB.SetPixel(x, y, Color.FromArgb(a, r, g2, b2));
+                        }
+                    }
+                    // 2026-11-21（用户实测 I 字变白）：有些系统光标（I 字/十字）在 Windows 上是"对背景反演"渲染的，
+                    // 位图本身永远是白色 —— 直接画就是白 I 字（白底上等于看不见）。判据：一个黑像素都没有 → 按反演渲染。
+                    int _nb = 0, _nw = 0;
+                    for (int y = 0; y < H; y++)
+                    {
+                        for (int x = 0; x < W; x++)
+                        {
+                            Color q = outB.GetPixel(x, y);
+                            if (q.A < 16) continue;
+                            if (q.R < 60 && q.G < 60 && q.B < 60) _nb++;
+                            else if (q.R > 200 && q.G > 200 && q.B > 200) _nw++;
+                        }
+                    }
+                    if (_nb == 0 && _nw > 0)
+                    {
+                        ICONINFO hi2; int hx2 = 0, hy2 = 0;
+                        if (GetIconInfo(hCursor, out hi2))
+                        {
+                            hx2 = hi2.xHotspot; hy2 = hi2.yHotspot;
+                            if (hi2.hbmColor != IntPtr.Zero) DeleteObject(hi2.hbmColor);
+                            if (hi2.hbmMask != IntPtr.Zero) DeleteObject(hi2.hbmMask);
+                        }
+                        POINT cp2; GetCursorPos(out cp2);
+                        IntPtr sc2 = GetDC(IntPtr.Zero);
+                        try
+                        {
+                            for (int y = 0; y < H; y++)
+                            {
+                                for (int x = 0; x < W; x++)
+                                {
+                                    Color q = outB.GetPixel(x, y);
+                                    if (q.A < 16) continue;
+                                    uint bg2 = sc2 != IntPtr.Zero ? GetPixel(sc2, cp2.x - hx2 + x, cp2.y - hy2 + y) : 0x00FFFFFF;
+                                    int r2 = 255 - (int)(bg2 & 0xFF);
+                                    int g3 = 255 - (int)((bg2 >> 8) & 0xFF);
+                                    int b3 = 255 - (int)((bg2 >> 16) & 0xFF);
+                                    outB.SetPixel(x, y, Color.FromArgb(235, r2, g3, b3));
+                                }
+                            }
+                        }
+                        finally { if (sc2 != IntPtr.Zero) ReleaseDC(IntPtr.Zero, sc2); }
+                    }
+                    using (var ms = new MemoryStream())
+                    {
+                        outB.Save(ms, ImageFormat.Png);
+                        return Convert.ToBase64String(ms.ToArray());
+                    }
                 }
             }
         }
