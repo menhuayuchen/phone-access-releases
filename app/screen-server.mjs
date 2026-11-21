@@ -1719,8 +1719,14 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       } catch { }
       if (effGap >= 2) {
         ABR.calm = 0;
-        // 2026-11-19：客户端报的"持续卡"比服务端 gap 更值得信任 → 降幅 0.65 → 0.7（仍属重降）
-        apply(ABR.kbps * 0.7, '5 秒内 ' + effGap + ' 次跟不上' + whyCli);
+        // 2026-11-21（用户定的职责分工：码率只为流畅）：**分级降**。
+        // 真拥塞（本窗口丢帧 ≥30 / 丢音频块 ≥20）立刻 ×0.7，保流畅不打折；
+        // 但"只是跟不上/客户端报卡"这类软信号按连续窗口递进：1 次 ×0.9、2 次 ×0.82、≥3 次 ×0.7。
+        // 原来一律 ×0.7 —— 一次噪声就能把码率砍掉 30%，随后又慢慢爬回来，用户看到的就是"一下糊一下清晰"。
+        const _consec = (ABR.consec | 0) + 1;
+        ABR.consec = _consec;
+        const _f = hardBad ? 0.7 : (_consec >= 3 ? 0.7 : (_consec === 2 ? 0.82 : 0.9));
+        apply(ABR.kbps * _f, '5 秒内 ' + effGap + ' 次跟不上（连续第 ' + _consec + ' 个窗口 → ×' + _f + '）' + whyCli);
         ABR.soft = ABR.kbps; ABR.softAt = now;
         if (!ABR.badFrom) ABR.badFrom = now;      // 2026-11-20：本轮拥塞开始
         ABR.badLast = now;
@@ -1731,6 +1737,7 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 2026-11-19：客户端"偶发卡"这一档再放缓到 ×0.92（实测 22M 上偶发 90~104ms 属噪声，
         // 用 0.9 会累积成"一路掉到 16M"）。
         ABR.calm = 0;
+        ABR.consec = (ABR.consec | 0) + 1;
         apply(ABR.kbps * (cli.level >= 1 && dGap < 1 ? 0.92 : 0.9), '5 秒内 1 次跟不上（温和降）' + whyCli);
         ABR.soft = ABR.kbps; ABR.softAt = now;
         if (!ABR.badFrom) ABR.badFrom = now;      // 2026-11-20：本轮拥塞开始
@@ -1738,6 +1745,8 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         noteFastOvershoot();
       } else {
         ABR.calm++;
+        // 2026-11-21：干净窗口 → 连续拥塞计数清零（分级降只惩罚"连续"）
+        ABR.consec = 0;
         // 2026-11-20（软顶按"本轮拥塞持续多久"过期）：
         // 起因（真机实测，2026-11-20）：同一 Tailscale 隧道灌 3 路大文件 6 秒 → 码率 50000→35000，
         // 之后软顶把它钉在 37800，**要等满 180 秒**才允许再往上爬。用户的感受就是
@@ -1782,7 +1791,11 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         //   · 降：立刻、幅度大（0.9 / 0.65）—— 保流畅优先；
         //   · 升：必须**连续 3 个窗口（15 秒）零 gap**，且每次只吃掉剩余差距的 1/4。
         // 这样一次网络抖动换来的是一次干净下降 + 15 秒后才慢慢爬，不会再抖。
-        if (ABR.calm >= 3 && ABR.kbps < ceiling) {
+        // 2026-11-21（死区 · 用户定的职责分工）：**离上限越近，试探越慢、步子越小**。
+        // 原来每 15 秒 +8% 会一路顶到上限 → 一次抖动掉 30% → 再爬，这就是"横跳"本身。
+        // 现在 70% 以上只在连续 30 秒（6 个窗口）完全干净时 +5%；以下仍走 15 秒 / +8%。
+        const _nearTop = ABR.kbps >= ceiling * 0.7;
+        if (ABR.calm >= (_nearTop ? 6 : 3) && ABR.kbps < ceiling) {
           // 2026-11-19（收敛 · 修"每两分钟又卡一次"）：别直接冲回上限。
           // 上一次卡顿时的码率记在 ABR.soft（软顶）里，只在它上面**小步试探**（+8%），
           // 3 分钟没再卡才允许忘掉软顶、重新冲上限 —— 这样"偶尔探一下"能保留向上收敛的能力，
@@ -1799,8 +1812,9 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
             else upTo = Math.min(ceiling, Math.max(Math.round(ABR.soft * 1.08), Math.round(ABR.soft) + 800));
           }
           if (ABR.kbps < upTo) {
-            const step = Math.max(ABR.kbps * 1.08, ABR.kbps + (upTo - ABR.kbps) / 4);
-            apply(Math.min(step, upTo), '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应'
+            const _gain = _nearTop ? 1.05 : 1.08;
+            const step = Math.max(ABR.kbps * _gain, ABR.kbps + (upTo - ABR.kbps) / (_nearTop ? 6 : 4));
+            apply(Math.min(step, upTo), '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应' + (_nearTop ? '（近上限：慢试探 +5%）' : '')
               + (ABR.soft > 0 ? ('（软顶 ' + upTo + '）') : ''));
             ABR.calm = 0;
           }
