@@ -41,7 +41,9 @@ Write-Host '============================================================' -Foreg
 Write-Host ''
 
 # ---- 读配置（拿安装目录和端口）----
-$installRoot = Join-Path $env:LOCALAPPDATA 'PhoneAccess'
+# 2026-11-21：安装位置可自选，卸载器就在安装根里 -> 直接用自己的目录（原来写死 LOCALAPPDATA，
+# 装到 D:\PhoneAccess 的客户会去删一个不存在的目录，等于卸不掉）。
+$installRoot = if ($here) { $here } else { Join-Path $env:LOCALAPPDATA 'PhoneAccess' }
 $screenPort = 8660
 $enableDsh = $false
 $cfgPath = Join-Path $here 'product.config.json'
@@ -78,7 +80,7 @@ if ($looksLikeDev) {
     Write-Host ('      判定目录：' + $installRoot) -ForegroundColor Red
     Write-Host ''
     Write-Host '      要卸载的安装目录一般是：' -ForegroundColor Yellow
-    Write-Host ('        ' + (Join-Path $env:LOCALAPPDATA 'PhoneAccess')) -ForegroundColor Yellow
+    Write-Host ('        ' + $installRoot) -ForegroundColor Yellow
     Write-Host '      请双击那个目录里的 uninstall.cmd，不要用源码目录里的这份。' -ForegroundColor Yellow
     Write-Host ''
     if (-not $NoPause) { $null = Read-Host '按回车关闭窗口' }
@@ -281,6 +283,15 @@ if ($keepLic -and (-not $RemoveLicence)) {
         Write-Host ('     ' + $licPath) -ForegroundColor Gray
     } catch { Warn '许可证没能保留，如有需要请联系卖家补发' }
 }
+
+# 2026-11-21：删掉「设置-应用」里的卸载项（安装时写入的那个键）。
+try {
+  $unKey = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LightScreen'
+  if (Test-Path -LiteralPath $unKey) {
+    Remove-Item -LiteralPath $unKey -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host '  已从「设置-应用」里移除本程序。' -ForegroundColor Gray
+  }
+} catch { }
 
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor Green

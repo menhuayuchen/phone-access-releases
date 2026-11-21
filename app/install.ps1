@@ -661,7 +661,12 @@ function Invoke-RobocopyCopy {
       # 原来只排除了 screen.key，所以客户改过的配置重装一次就回到出厂值了。
       # 新装机上这个文件本来就缺，所以复制完再补一份默认值（见下面的补默认配置代码）。
       'product.config.json', 'licence.json', 'licence.state.json', 'machine.id',
-      'elevated-step.log', 'elevated-step.err.log'
+      'elevated-step.log', 'elevated-step.err.log',
+      # 2026-11-21（升级安全加固）：下面这些都是**每台机器自己的运行状态**。
+      # 以前靠"打包时恰好没带上"来保护，等于靠运气；现在显式排除 ——
+      # 哪怕哪天有人把生产目录里的它们打进包，升级也不会覆盖客户机上已有的那份。
+      'device-profiles.json', 'h264-quality.state.json', 'product.config.local.json',
+      '*.bak', '*.bak-*'
   )
   # 改动（真实安装测试暴露的严重 bug）：原来这里写的是目录**名字**，靠 robocopy /XD 匹配。
   # 但 /XD 给的若是裸名字，会匹配树上**任意层级**的同名目录 —— 于是
@@ -930,9 +935,35 @@ try {
   $script:ConfigSource = $null
 }
 
+# 2026-11-21：安装位置允许用户自选，所以"装到哪"按下面四级顺序定。
+# 顺序不能乱 —— 尤其第 2 级：本机已经装过时**必须原地升级**，
+# 否则会装成两份（旧的那份文件还在、计划任务却被指向新目录，等于一半已装一半残留）。
+$script:ExistingInstallLocation = ''
+try {
+  $unKeyProbe = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LightScreen'
+  if (Test-Path -LiteralPath $unKeyProbe) {
+    $locProp = Get-ItemProperty -LiteralPath $unKeyProbe -ErrorAction SilentlyContinue
+    if ($locProp -and $locProp.InstallLocation -and (Test-Path -LiteralPath ([string]$locProp.InstallLocation))) {
+      $script:ExistingInstallLocation = [string]$locProp.InstallLocation
+    }
+  }
+  if (-not $script:ExistingInstallLocation) {
+    # 兼容老版本装的（那时还没写注册表）：默认目录里有配置就算已装。
+    $legacyProbe = Join-Path $env:LOCALAPPDATA 'PhoneAccess'
+    if (Test-Path -LiteralPath (Join-Path $legacyProbe 'product.config.json')) {
+      $script:ExistingInstallLocation = $legacyProbe
+    }
+  }
+} catch { }
+if ($script:ExistingInstallLocation) {
+  Write-Note ('检测到本机已安装：' + $script:ExistingInstallLocation + ' -> 本次原地升级（不另装一份）')
+}
+
 $script:InstallRoot = ''
 if ($InstallTo) {
   $script:InstallRoot = $InstallTo
+} elseif ($script:ExistingInstallLocation) {
+  $script:InstallRoot = $script:ExistingInstallLocation
 } elseif ($script:ConfigSource -and $script:ConfigSource.installDir) {
   $script:InstallRoot = [string]$script:ConfigSource.installDir
 } else {
@@ -2454,6 +2485,36 @@ try {
   Write-Host ''
   Write-Host '  出问题：双击桌面「轻屏」文件夹里的「自查」，把里面的报告发给卖家。'
   Write-Host '  桌面入口：打开「轻屏」文件夹 → 启动 / 自查 / 停止 / 手机入口 / 离线模式'
+
+  # 2026-11-21：写「设置-应用」卸载项。
+  #   为什么要补：Sfx 的安装前弹窗一直写着"可随时从「设置-应用」卸载"，
+  #   但产品**从来没写过这个键**（本机实测 Uninstall 里根本没有它）—— 客户按提示去找会扑空。
+  #   写 HKCU，不需要管理员；同时把 InstallLocation 记下来，
+  #   以后升级/重装靠它认路（见上面 InstallRoot 的第 2 级）。
+  try {
+    $unRoot = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    $unKey = Join-Path $unRoot 'LightScreen'
+    if (-not (Test-Path -LiteralPath $unRoot)) { $null = New-Item -Path $unRoot -Force }
+    if (-not (Test-Path -LiteralPath $unKey)) { $null = New-Item -Path $unKey -Force }
+    $verForReg = ''
+    try {
+      $cfgRegPath = Join-Path $script:InstallRoot 'product.config.json'
+      if (Test-Path -LiteralPath $cfgRegPath) {
+        $verForReg = [string]((Get-Content -LiteralPath $cfgRegPath -Raw -Encoding UTF8 | ConvertFrom-Json).version)
+      }
+    } catch { }
+    Set-ItemProperty -LiteralPath $unKey -Name 'DisplayName' -Value '轻屏（LightScreen）电脑端'
+    Set-ItemProperty -LiteralPath $unKey -Name 'InstallLocation' -Value $script:InstallRoot
+    Set-ItemProperty -LiteralPath $unKey -Name 'UninstallString' -Value ('"' + (Join-Path $script:InstallRoot 'uninstall.cmd') + '"')
+    Set-ItemProperty -LiteralPath $unKey -Name 'Publisher' -Value 'LightScreen'
+    $null = New-ItemProperty -LiteralPath $unKey -Name 'NoModify' -Value 1 -PropertyType DWord -Force
+    $null = New-ItemProperty -LiteralPath $unKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force
+    if ($verForReg) { Set-ItemProperty -LiteralPath $unKey -Name 'DisplayVersion' -Value $verForReg }
+    Write-Ok ('已注册到「设置-应用」（卸载入口 + 安装位置）：' + $script:InstallRoot + '  版本 ' + $verForReg)
+  } catch {
+    Write-WarnLine ('注册「设置-应用」卸载项失败（不影响使用，可用安装目录里的 uninstall.cmd）：' + $_.Exception.Message)
+  }
+
   if ($summaryPath) {
     Write-Host ''
     Write-Host '  这次安装的报告（可以发给卖家留档）：'

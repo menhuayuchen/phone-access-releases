@@ -102,6 +102,7 @@ static class Sfx
 
         // 已安装 = 升级场景，跳过声明弹窗（老客户更新时不该再被拦一次）
         bool installed = uiNeeded && !forceUi && IsInstalled();
+        string chosenDir = null;   // 全新安装时用户在弹窗里选的目录；null = 交给 install.ps1 自己定（默认 / 已安装位置）
 
         if (uiNeeded && !installed)
         {
@@ -109,7 +110,8 @@ static class Sfx
             if (con != IntPtr.Zero) { try { ShowWindow(con, SwHide); } catch { } }
             try
             {
-                if (!ShowConsentDialog())
+                chosenDir = ShowConsentDialog();
+                if (chosenDir == null)
                 {
                     Console.WriteLine("[i] 未同意条款，安装已取消。");
                     return 2;
@@ -247,6 +249,8 @@ static class Sfx
         // 2026-11-20 第一版改动里多传了 -NoPause，等于把这个询问悄悄删掉了，已撤掉。
         // -NoLogo：别把 PowerShell 的启动横幅和真正的错误挤在同一个窗口里。
         psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + installerPs1 + "\" -NonInteractive";
+        if (!string.IsNullOrEmpty(chosenDir)) psi.Arguments += " -InstallTo \"" + chosenDir.TrimEnd('\\') + "\"";
+
         psi.WorkingDirectory = root;
         psi.UseShellExecute = true;
         int installRc = -1;
@@ -286,13 +290,83 @@ static class Sfx
     // 安装位置与 product.config.json 的 installDir 保持一致（%LOCALAPPDATA%\PhoneAccess）。
     static bool IsInstalled()
     {
+        // 2026-11-21：安装位置可以由用户选，所以不能只认默认目录 ——
+        // 否则装在 D:\PhoneAccess 的机器会被判成"没装过"，弹窗再问一次；
+        // 客户若顺手选了默认目录，就装成两份（旧的那份文件还在、计划任务却指向新的）。
+        return ExistingInstallDir() != null;
+    }
+
+    // 默认安装位置（全新安装时的预填值）
+    static string DefaultInstallDir()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhoneAccess");
+    }
+
+    // 本机已经装在哪：先看「设置-应用」里我们自己写的 InstallLocation（升级靠它认路），
+    // 再看默认目录里有没有 product.config.json（兼容老版本装的，那时还没写注册表）。
+    // 返回 null = 没装过。
+    static string ExistingInstallDir()
+    {
         try
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhoneAccess");
-            return File.Exists(Path.Combine(dir, "product.config.json"))
-                || File.Exists(Path.Combine(dir, "install.cmd"));
+            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LightScreen"))
+            {
+                if (k != null)
+                {
+                    string loc = k.GetValue("InstallLocation") as string;
+                    if (!string.IsNullOrEmpty(loc) && Directory.Exists(loc)) return loc;
+                }
+            }
         }
-        catch { return false; }
+        catch { }
+        try
+        {
+            string d = DefaultInstallDir();
+            if (File.Exists(Path.Combine(d, "product.config.json")) || File.Exists(Path.Combine(d, "install.cmd"))) return d;
+        }
+        catch { }
+        return null;
+    }
+
+    // 校验用户选的目录；返回 null = 通过，否则返回给客户看的原因。
+    // 为什么必须校验：程序会往**自己的目录**写日志/密钥/许可证/设备记忆，
+    // 所以装到 Program Files 这类"只有管理员能写"的目录 = 装得上、之后跑不起来。
+    static string ValidateInstallDir(string dir)
+    {
+        if (dir == null || dir.Trim().Length == 0) return "请选择安装位置。";
+        try { dir = Path.GetFullPath(Environment.ExpandEnvironmentVariables(dir.Trim())).TrimEnd('\\'); }
+        catch { return "这个路径不合法。"; }
+        if (dir.Length <= 3) return "不能直接装在盘符根目录（例如 C:\\）。请再建一层文件夹，例如 D:\\PhoneAccess。";
+        string[] bad =
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\'),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\'),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\'),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\')
+        };
+        foreach (string b in bad)
+        {
+            if (b.Length > 0 && dir.StartsWith(b + "\\", StringComparison.OrdinalIgnoreCase))
+                return "不能装在系统目录（Windows / Program Files / ProgramData）里。\r\n"
+                     + "本程序要往自己的目录写日志和密钥，标准用户在那里没有写权限，装完会跑不起来。\r\n"
+                     + "请换一个你自己的目录，例如 D:\\PhoneAccess。";
+        }
+        bool createdHere = false;
+        try
+        {
+            if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); createdHere = true; }
+            string probe = Path.Combine(dir, ".pa-writetest-" + Guid.NewGuid().ToString("N") + ".tmp");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+            // 只是校验，别给客户留个空文件夹（取消安装时它会一直躺在那）
+            if (createdHere) { try { Directory.Delete(dir, false); } catch { } }
+        }
+        catch (Exception ex)
+        {
+            return "这个目录写不进去：" + ex.Message + "\r\n请换一个有写权限的目录，例如 D:\\PhoneAccess。";
+        }
+        return null;
     }
 
     // 实测一段文字按给定宽度换行后的高度（不写死像素；DPI/字体变了也跟着走）
@@ -308,9 +382,9 @@ static class Sfx
     // 结构：标题 -> 一句话说明 -> 配置要求 -> [折叠] 免责声明（点开才显示）-> 同意勾选 -> 按钮
     // 布局：所有 Y 由 Layout() 动态算（见下），**不要**再写死 Location/Size。
     // 关键行为：没勾选「同意」时，安装按钮是禁用的；点关闭/取消 = 不安装。
-    static bool ShowConsentDialog()
+    static string ShowConsentDialog()
     {
-        bool agreed = false;
+        string chosenDir = null;   // null = 未同意/取消
 
         using (Form f = new Form())
         {
@@ -339,6 +413,25 @@ static class Sfx
             GroupBox req = new GroupBox();
             req.Text = "配置要求";
             f.Controls.Add(req);
+
+            // 2026-11-21（客户反馈"可以让用户自己选安装位置"）：安装位置一行。
+            // 默认仍是 %LOCALAPPDATA%\PhoneAccess，想换就点「浏览…」。
+            Label dirLabel = new Label();
+            dirLabel.Text = "安装位置：";
+            dirLabel.AutoSize = true;
+            f.Controls.Add(dirLabel);
+
+            TextBox dirBox = new TextBox();
+            f.Controls.Add(dirBox);
+
+            Button browse = new Button();
+            browse.Text = "浏览…";
+            f.Controls.Add(browse);
+
+            Label dirHint = new Label();
+            dirHint.ForeColor = Color.DimGray;
+            dirHint.AutoSize = false;
+            f.Controls.Add(dirHint);
 
             Label reqText = new Label();
             reqText.Text = RequirementsText;
@@ -381,6 +474,18 @@ static class Sfx
             cancel.Text = "取消";
             f.Controls.Add(cancel);
 
+            // 已装过 -> 锁定目录（原地升级）；全新安装 -> 预填默认值并允许改。
+            // 锁定这条很重要：升级时另选目录 = 装成两份，旧计划任务被改指新目录、
+            // 旧文件留在原地，客户以后卸载只会删掉一份。
+            string existing = ExistingInstallDir();
+            bool dirLocked = existing != null;
+            dirBox.Text = dirLocked ? existing : DefaultInstallDir();
+            dirBox.ReadOnly = dirLocked;
+            browse.Enabled = !dirLocked;
+            dirHint.Text = dirLocked
+                ? "本机已安装在这个目录，本次为原地升级（位置不可改，避免装成两份）。"
+                : "默认装到当前用户目录；也可以点「浏览…」换一个你自己的、有写权限的文件夹（不要选 Program Files）。";
+
             const int padX = 26;
             const int innerW = 608;
             const int reqInnerW = 584;
@@ -403,6 +508,17 @@ static class Sfx
                 reqText.Size = new Size(reqInnerW, reqH);
                 req.Size = new Size(innerW, reqH + 30);   // +30 = GroupBox 标题栏 + 上下留白
                 y = req.Bottom + 8;
+
+                dirLabel.Location = new Point(padX, y + 6);
+                browse.Size = new Size(78, 26);
+                browse.Location = new Point(padX + innerW - 78, y);
+                dirBox.Location = new Point(dirLabel.Right + 6, y + 2);
+                dirBox.Size = new Size(browse.Left - 6 - (dirLabel.Right + 6), 24);
+                y = browse.Bottom + 4;
+
+                dirHint.Location = new Point(padX, y);
+                dirHint.Size = new Size(innerW, MeasureTextH(dirHint.Text, dirHint.Font, innerW));
+                y = dirHint.Bottom + 10;
 
                 toggle.Location = new Point(padX, y);
                 toggle.Size = new Size(innerW, 32);
@@ -462,16 +578,40 @@ static class Sfx
                 install.Enabled = agree.Checked;
             };
 
+            browse.Click += delegate
+            {
+                using (FolderBrowserDialog fb = new FolderBrowserDialog())
+                {
+                    fb.Description = "选择安装位置（建议 D:\\PhoneAccess 这类自己的目录）";
+                    fb.ShowNewFolderButton = true;
+                    try { fb.SelectedPath = dirBox.Text; } catch { }
+                    if (fb.ShowDialog() == DialogResult.OK && !string.IsNullOrEmpty(fb.SelectedPath))
+                    {
+                        dirBox.Text = fb.SelectedPath;
+                    }
+                }
+            };
+
             install.Click += delegate
             {
                 if (!agree.Checked) return;
-                agreed = true;
+                string dir = dirBox.Text;
+                if (!dirLocked)
+                {
+                    string why = ValidateInstallDir(dir);
+                    if (why != null)
+                    {
+                        MessageBox.Show(f, why, "安装位置不能用", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+                chosenDir = dir.Trim();
                 f.Close();
             };
 
             cancel.Click += delegate
             {
-                agreed = false;
+                chosenDir = null;
                 f.Close();
             };
 
@@ -484,7 +624,7 @@ static class Sfx
             f.ShowDialog();
         }
 
-        return agreed;
+        return chosenDir;
     }
 
     static void ReadExact(Stream s, byte[] buf, int count)

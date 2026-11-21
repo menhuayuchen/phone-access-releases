@@ -37,7 +37,8 @@ param(
 $ErrorActionPreference = 'Continue'
 
 if (-not $ProductDir) {
-    $ProductDir = Join-Path $env:LOCALAPPDATA 'PhoneAccess'
+    # 2026-11-21：安装位置允许用户自选，本脚本就躺在安装根里 -> 以自己所在目录为准。
+    $ProductDir = if ($PSScriptRoot) { $PSScriptRoot } else { Join-Path $env:LOCALAPPDATA 'PhoneAccess' }
 }
 
 $logFile = Join-Path $ProductDir 'audio-watchdog.log'
