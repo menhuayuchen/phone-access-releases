@@ -67,7 +67,7 @@ public class MainActivity extends Activity {
     /** 2026-11-12：版本号写进"更多"菜单标题。
      *  起因：改完 UI 重新打包后，因为复制命令路径写错，下载目录里留的还是旧包，
      *  用户下了旧包以为"没改"。有了版本号，一眼就能确认装的是哪一版。 */
-    private static final String APP_VER = "v2.2 · 11-14";
+    private static final String APP_VER = "v2.4";
 
     /** v1.7：网络失败后的退避重连（3s / 10s / 30s，之后每 30s 一次），成功加载后清零 */
     private int retryCount = 0;
@@ -871,7 +871,7 @@ public class MainActivity extends Activity {
     }
 
     // 2026-11-14：检查安卓壳更新（读官网 version.json，只比 versionCode；有新版给下载按钮）
-    private static final int APP_CODE = 210;   // 与 build-apk.ps1 的 -VersionCode 保持同步
+    private static final int APP_CODE = 319;   // 与 build-apk.ps1 的 -VersionCode 保持同步
     private static final String UPDATE_JSON = "https://menhuayuchen.github.io/phone-access-releases/android/version.json";
     // 2026-11-18：原生播放器的请求码（它的「设置」按钮要把用户送回页面的设置面板）
     private static final int REQ_NATIVE = 0x4E41;

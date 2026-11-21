@@ -60,7 +60,7 @@ import javax.net.ssl.X509TrustManager;
  *
  * 启动（真机调试）：
  *   adb shell am start -n com.lightscreen.app/.NativePlayerActivity \
- *       --es base "wss://dsh-laptop.tailb9b4f0.ts.net" --es key "<访问密钥>" --es client "native-test"
+ *       --es base "wss://<你的机器名>.<tailnet>.ts.net" --es key "<访问密钥>" --es client "native-test"
  */
 public class NativePlayerActivity extends Activity implements SurfaceHolder.Callback {
 
