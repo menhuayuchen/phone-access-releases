@@ -3002,6 +3002,15 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
         if (h264.dualMode && (ws.__stream === 2 ? 2 : 1) !== sid) continue;
         try { h264SendFrame(ws, ts, key, data); } catch { }
       }
+      // 2026-11-22【让 HTTP/RTC 也吃上原生零拷贝】：RTC 的两条进料口（Pion 侧车 feed264 /
+      // DataChannel h264RtcSendFrame）以前**只挂在 ffmpeg 的 fMP4 解析分支**上，原生编码器
+      // （nvenc/mf）的帧只进 WS —— 所以只收 H.264 的设备（尤其 http 入口走 WebRTC）永远吃不到
+      // 零拷贝，必须让 ffmpeg 起来。这里把原生帧也喂进去：参数集取自 init（spsPpsPrefix 按
+      // hvcC/avcC 拼），AVCC→Annex-B 由 feed264 内部的 annXB 负责。只喂主路（第二路走 S2 通道）。
+      if (!h264.dualMode || sid === 1) {
+        try { h264RtcSendFrame({ ts: ts, key: key, data: data }); } catch { }
+        try { feed264(key, data); } catch { }
+      }
     }
     if (off > 0) buf = buf.subarray(off);
   });
@@ -3732,7 +3741,11 @@ function h264Stop() {
   // 编码器一停就把 codec 愿望**恢复成配置默认（HEVC）** —— 否则下一次启动还会是 H.264，
   // 你平板（能解 HEVC）就再也回不到零拷贝原生编码了。
   try {
-    if (h264.__h264Temporary) {
+    // 2026-11-22【真 bug】：切 codec 的路径是 h264Ensure → 置 startQueued → h264Stop → 退出后重启。
+    // 而这里原来无条件把 WANT 复位成 HEVC，于是"刚设好的 h264"在重启前被抹掉 → 重启出来还是 HEVC
+    // → RTC 侧车等 5 秒拿不到 h264 init → `codec-init-timeout` / 503（http 入口那台就永远吃不到 h264）。
+    // 判据：本次停是为了**重启切换**（startQueued=true）时不要复位，只有真正收工才恢复配置默认。
+    if (h264.__h264Temporary && !h264.startQueued) {
       h264.__h264Temporary = 0;
       H264_WANT_CODEC = H264_CODEC_CFG;
       console.log('h264: 临时 H.264 结束，编码器下次启动恢复成 ' + H264_CODEC_CFG);
@@ -3795,7 +3808,7 @@ function h264Ensure(wantCodec, force) {
       if (__others === 0) {
         if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
           h264.__lockWarnedAt = Date.now();
-          console.log('h264: 只有 1 个观众且它要 H.264 → 允许切 ffmpeg H.264（原生模式让位，H.264 也是硬编）');
+          console.log('h264: 只有 1 个观众且它要 H.264 → 主路切 H.264（原生编码器/ffmpeg 都会是硬编；原生帧也会喂 RTC 侧车）');
         }
       } else {
         if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
@@ -3909,7 +3922,7 @@ async function offerSessionCodec(desired) {
       if (__others2 === 0) {
         __allowH264Switch = true;
         try { h264.__h264Temporary = 1; } catch (e) { }   // 编码器一停就回 HEVC（见 h264Stop）
-        console.log('[rtc264-offer] 客户端要 h264，且没有其他观众 → 允许切 ffmpeg H.264（原生让位，之后自动回 HEVC）');
+        console.log('[rtc264-offer] 客户端要 h264，且没有其他观众 → 主路切 H.264（2026-11-22 起原生编码器也支持 H.264，且原生帧已喂 RTC 侧车 → 零拷贝不再让位给 ffmpeg）');
       } else {
         console.log('[rtc264-offer] native-hevc-only：客户端要 h264，但还有 ' + __others2 + ' 个其他观众 → 让页面走兜底');
         // 2026-11-21 修（真机日志抓到 TypeError）：这里原来写的是
@@ -3929,6 +3942,12 @@ async function offerSessionCodec(desired) {
   rtc264IdleSince = 0;
   // 2026-11-13：切帧率/切 codec 时 offer 会撞上 h264Stop 的退出窗口。给这次 offer 记一个
   // pending 标记：h264Stop 的 exit 回调看到它就会兑现排队的启动，不再出现 503。
+  // 2026-11-22【真 bug 补丁】：帧输入 socket 只在"侧车进程被本进程 spawn 时"连一次
+  // （start264 的 child.on('spawn') 里）。服务端重启后，上一只侧车进程可能还活着 →
+  // start264 直接复用/跳过 → conn264 永远是 null → **feed264 静默丢弃每一帧**
+  // （症状：RTC 协商成功、codec 也对，但客户端 vid=0x0、侧车 framesIn=0）。
+  // 这里在每次建会话前补一次，和 5 秒轮询里的那条补连逻辑一致。
+  try { if ((!conn264 || conn264.destroyed) && side264) connect264Feed(); } catch { }
   h264.offerPending = (h264.offerPending | 0) + 1;
   let ii = null;
   try {
