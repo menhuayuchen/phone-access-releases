@@ -145,8 +145,16 @@ for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', 
   } catch (e) { skp('页面模板完整', '仓库不可读：' + e.message); }
 
   // ④ 抓屏在出帧（注意：viewers=0 时抓屏会主动挂起，age 变大是正常的）
-  if (H.viewers === 0) {
-    skp('抓屏在出帧', `viewers=0（没人看，抓屏按设计挂起），age=${H.age}s`);
+  // 2026-11-21 修误报（真机踩到，有 WS 观众但 JPEG 观众为 0 → 两项假红）：
+  // capture.exe 是按 **JPEG 观众数**（安装目录的 viewers.count）决定抓不抓的；
+  // health 的 viewers 把 WS/HEVC 观众也算进去了 → 有 HEVC 观众、JPEG 观众 0 时 capture 按设计挂起，
+  // 此时 age 变大、source=file 都是**正常**的。必须看 viewers.count 才准。
+  let _jpegViewers = null;
+  try { _jpegViewers = Number(String(readFileSync(join(DIR, 'viewers.count'), 'utf8')).trim()); } catch { }
+  const _capParked = (H.viewers === 0) || _jpegViewers === 0;
+  const _parkWhy = H.viewers === 0 ? 'viewers=0（没人看）' : ('JPEG 观众=0（capture 按设计挂起）');
+  if (_capParked) {
+    skp('抓屏在出帧', `${_parkWhy}，age=${H.age}s 属正常`);
   } else if (H.age >= 0 && H.age < 6) {
     ok('抓屏在出帧', `viewers=${H.viewers} age=${H.age}s in=${H.inFps}fps cap=${H.cap}ms`);
   } else {
@@ -154,8 +162,7 @@ for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', 
   }
 
   // ⑤ 采集走管道（退回文件模式会拖慢且让守护的帧龄判断失灵）
-  // 2026-11-21 修误报：没人看的时候 capture.exe 按设计把帧写文件（不写管道），source=file 是正常的
-  if (H.viewers === 0 && H.source !== 'pipe') skp('采集走管道', 'viewers=0（没人看，写文件是设计行为）');
+  if (_capParked && H.source !== 'pipe') skp('采集走管道', `${_parkWhy}，写文件是设计行为`);
   else if (H.source === 'pipe') ok('采集走管道', 'source=pipe');
   else bad('采集走管道', `source=${H.source}（掉回文件模式，抓屏/守护都会变慢或误判）`);
 
