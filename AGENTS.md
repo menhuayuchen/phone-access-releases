@@ -1,6 +1,6 @@
 # 轻屏（LightScreen）· Agent 开工必读 —— **本文是动这个项目前第一份要读的文件**
 
-> **最后校验：2026-11-21**（方法：`node release-tools\check-agents.mjs`；本次新增 混合显卡后端分流（nvenc --probe → mf）/ 跨适配器共享纹理不可行的实测结论 / 2 条坑 + 1 个探针）
+> **最后校验：2026-11-21**（方法：`node release-tools\check-agents.mjs`；本次新增 混合显卡后端分流（nvenc --probe → mf）/ 跨适配器共享纹理不可行的实测结论 / 音频"变怪"根因更正 / 3 条坑 + 2 个探针台架）
 > **下次必查**：§2 里任何参数被改 / 发版前 / 距上次校验 >14 天或 >50 commit。
 > 校验红了 = 本文与代码已经不一致，**先更新文档再继续干活**。
 
@@ -184,6 +184,7 @@ cd D:\download\办共\phone-access-product
 | **限速台架（把"被运营商限速"变成可读数）** | `release-tools\limit-lab.cjs` —— 纯用户态 TCP 令牌桶，**不需要管理员**（`New-NetQosPolicy`/Clumsy 都要 UAC）。桶速率可在运行中改，同一条连接走过 无限速→30M→20M→10M→5M→放开；**只统计后半段稳态**；`--repeat N` 出中位数（单轮方差可达 33 个百分点）；`--client <id>` 带设备标识才能测档位记忆 |
 | **档位 A/B 台架（降分辨率 vs 降帧率）** | `release-tools\tier-lab.cjs` —— 固定限速下对比多个档位的 **bpp（清晰度代理）** 与 **帧超时 p95（流畅度代理）**。档位在观众连上前设好（**不触发中途重建**）、全程 `persist:false` 不写配置、`finally` 必恢复并回读校验 |
 | **ABR 双向探针** | `release-tools\abr-probe.cjs` —— 会**自己先连观众**（原先要求"跑之前已经有人在看"，没人看时 `abrKbps` 恒 0 → 假红）；观察窗用 `--after 50`（`smoke.mjs` 里已这么配） |
+| **音频播放引擎台架**（真实 `pcm-worklet.js`，离线 A/B） | `release-tools\pcm-worklet-sim.cjs` —— 把 worklet 原文件加载进 Node VM，用虚拟时间轴喂 PCM + 注入"服务端丢块 → audio-skip"，量**静音ms/最长段/欠载/目标水位/重启耗时**。`--variant` 之流见头部注释；2026-11-21 用它否决了两个候选改法 |
 | **跨适配器共享纹理可行性探针** | `app\xadapter-probe.cs`（编成 `bin\xadapter-probe.exe`）—— 在"桌面挂核显"的机器上跑一次就能判定"共享纹理喂 NVENC"到底行不行；**只建纹理，不抓屏、不打搅生产** |
 
 ---
@@ -245,6 +246,7 @@ cd D:\download\办共\phone-access-product
 | "`docs/架构盘点.md` / `STATUS.md` 描述的是现状" | **已过期**（page.mjs 1,095 行时代），行号全失效 | 代码涨了 10 倍 |
 | "`product.config.json` 里写着 GOP 已改成 0.5 秒" | **该注释是 2026-11-08 的陈旧文案**，实际 GOP=2 秒（`nvenc-dual.cs:57`）。注释已在 2026-11-18 修正 | 照抄注释会把 GOP 改回 0.5 → 1MB 巨帧 → 花屏 |
 | "改 `page.mjs` 必须管理员/UAC 重启才生效" | **不需要管理员**：`POST /restart-service`（300ms 后 exit，守护进程拉起，`screen-server.mjs:8030`）。"必须重启"仍然对 | 早期没有可用的重启接口 |
+| ~~"音频和视频共用一条 WebSocket，所以视频大帧把音频堵住"~~（2026-11-21 交接文档 B 的根因） | **音频从来是独立的 `/ws-audio`**（`attachAudioWs`：`setNoDelay`、10ms/1920B 一块）；视频走 `/ws-h264`。服务端在音频 socket `bufferedAmount > 64KB`（≈340ms）时**丢块**并每 200ms 发 `{"type":"audio-skip","ms":N}`，页面收到就整段清空缓冲重攒水位 —— 这才是弱网下"声音变怪"的**客户端侧**机制 | 当时那句根因是**猜的**，没核对代码。照它改会去动 WS 通道（白改）。核实位置：`screen-server.mjs` 的 `attachAudioWs`/`audioPush`、`page.mjs` 的 audio-skip 处理、`pcm-worklet.js` |
 | ~~"`release-tools\check-page.mjs` 路径不存在"~~ | **该结论是错的**：文件存在且仍有效（2026-11-11）。它查"模板完整性+整文件语法"，`app\check-page-js.mjs` 查"内嵌 script 语法"，**两个都要跑** | 2026-11-18 一次审计误报，被 `check-agents.mjs` 抓到 —— 记这里当"审计也会错"的样本 |
 
 ### 10.1 已修：自动档码率曾被"设备记忆"架空（2026-11-18）
