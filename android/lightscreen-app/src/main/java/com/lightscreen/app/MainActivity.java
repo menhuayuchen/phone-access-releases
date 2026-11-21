@@ -934,7 +934,8 @@ public class MainActivity extends Activity {
     private volatile boolean rawMouseOn = false;
     private volatile int rawOffStreak = 0;
     private volatile int rawBtnState = 0;
-    private volatile int capBtnState = 0;   // 指针捕获期间的按键位（捕获事件里自带完整掩码）
+    private volatile int capBtnState = 0;
+    private volatile int captureLostCount = 0;   // 指针捕获被系统收回的次数（补过几次）   // 指针捕获期间的按键位（捕获事件里自带完整掩码）
     private final java.util.ArrayList<Integer> apkHeld = new java.util.ArrayList<>();   // APK 侧推断的已按下键（栈：后按的在后面）   // 上一次的鼠标按键位掩码（用于差分判定按了哪个键）   // 连续多少次明确的"关"（防页面重载瞬间闪回箭头）
     private PointerIcon transparentPointer = null;
 
@@ -1067,7 +1068,22 @@ public class MainActivity extends Activity {
                                 // 页面重载/evaluate 失败时拿到 null 或空串就当成"关闭" → 箭头闪回来。
                                 // 现在：拿不到结果就当没变化；要连续两次明确的 '0' 才关。
                                 if (v == null || v.trim().isEmpty() || v.contains("null")) return;
-                                if (v.contains("1")) { rawOffStreak = 0; applyRawMouse(true); applyGestureExclusion(); }
+                                if (v.contains("1")) {
+                                    rawOffStreak = 0;
+                                    applyRawMouse(true);
+                                    applyGestureExclusion();
+                                    // 2026-11-21（用户实测"我们的箭头和系统箭头分开"= 两个光标）：根因是
+                                    // **指针捕获掉了** —— 捕获一丢，系统指针（48px，看着就像电脑光标）就回来了，
+                                    // 而页面的真实光标叠加层照旧显示。这里每 400ms 巡检一次，掉了立刻补。
+                                    try {
+                                        if (web != null && !web.hasPointerCapture()) {
+                                            web.requestFocus();
+                                            web.requestPointerCapture();
+                                            captureLostCount++;
+                                            android.util.Log.d("LSIN", "pointerCapture re-req #" + captureLostCount);
+                                        }
+                                    } catch (Throwable e) { }
+                                }
                                 else if (++rawOffStreak >= 2) { rawOffStreak = 0; applyRawMouse(false); }
                             }
                         });
