@@ -713,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.48';
+  const PA_PAGE_VER = '2026-11-21.49';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7178,6 +7178,15 @@ overlay.addEventListener('pointerdown', (e) => {
   // 2026-11-21：游戏鼠标模式**不发绝对定位** —— 绝对 move 会把光标钉到手指位置，3D 游戏里会立刻甩视角。
   if (paGameOn()) {
     window.__paGameMouse.last = { x: q.x, y: q.y };
+    // 2026-11-21（用户指出的正确做法）：游戏模式的"真光标"就是设置里的「电脑真实光标」。
+    // 它是 #mcur 位图，位置由 /ws-exp 推的 {t:"cur"} 自动跟随（游戏模式没本地预测 → 完全以电脑为准），
+    // 这里只负责**启动那条绘制循环**并把系统光标藏掉；黄点仍然不画。
+    try {
+      if (window.__paExp && window.__paExp.real) {
+        try { document.body.classList.add('mouse-real'); } catch (e0) { }
+        if (window.__paCurLocal) window.__paCurLocal(p.x, p.y);
+      }
+    } catch (e1) { }
   } else {
     queue({ t: 'move', x: p.x, y: p.y });
   }
@@ -7187,8 +7196,8 @@ overlay.addEventListener('pointerdown', (e) => {
   if (window.__paExp && window.__paExp.real) {
     try { if (window.__paCurLocal) window.__paCurLocal(p.x, p.y); } catch (e) { }
   }
-  hideMouseCur();
-  if (!paGameOn()) showDot(q.x, q.y);    // 游戏模式不画虚拟光标（真光标由系统/游戏负责）
+  if (!(paGameOn() && window.__paExp && window.__paExp.real)) hideMouseCur();   // 游戏模式保留电脑真实光标
+  if (!paGameOn()) showDot(q.x, q.y);    // 游戏模式不画黄点（用电脑真实光标）
   // 2026-11-09：按住就开始转进度环，转满同长按触发（550ms）
   try { startLongRing(q.x, q.y); } catch (e) { }
   longTimer = setTimeout(() => {
@@ -12932,7 +12941,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.48';
+export const PAGE_VER = '2026-11-21.49';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
