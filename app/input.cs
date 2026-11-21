@@ -679,37 +679,62 @@ static class Program
                     }
                     if (_nb == 0 && _nw > 0 && _nOp > 0)
                     {
+                        // 2026-11-21（用户第二次反馈"还是有很多倒钩"）：单色光标是 1bit 硬掩码，48px 位图再被页面缩放，
+                        // 1px 硬描边在斜角/曲线上必然长台阶。改成 **4× 超采样 + 圆形软化描边 + 高质量缩回**：
+                        //   · 笔画按块填黑（4×4），黑边仍是纯黑、粗细不变；
+                        //   · 白描边用"到最近笔画中心的距离"算覆盖率（圆形核），斜角自然变淡，不再出现方块疙瘩；
+                        //   · 最后 HighQualityBicubic 缩回原尺寸 → 边缘是抗锯齿的软边。
                         bool[,] op = new bool[W, H];
                         for (int y = 0; y < H; y++)
                             for (int x = 0; x < W; x++)
                                 op[x, y] = outB.GetPixel(x, y).A >= 16;
-                        // ① 笔画涂黑（保留原 alpha，细笔画不会变粗）
-                        for (int y = 0; y < H; y++)
-                            for (int x = 0; x < W; x++)
-                                if (op[x, y]) outB.SetPixel(x, y, Color.FromArgb(outB.GetPixel(x, y).A, 0, 0, 0));
-                        // ② 透明处描一圈白 —— **按邻域覆盖率做抗锯齿**：
-                        // 上一版是"8 邻域非黑即白"的硬描边，遇到弯曲笔画（I 字两端、手形、缩放箭头）
-                        // 会在斜角/台阶处长出"倒刺"。这里正交邻居算 1.0、对角只算 0.35，
-                        // 覆盖率 0~1 映射成 alpha，斜角处自然变淡 → 曲线边缘是软的，没有锯齿疙瘩。
-                        for (int y = 0; y < H; y++)
+                    
+                        const int SS = 4;
+                        int BW = W * SS, BH = H * SS;
+                        double dMax = SS * 1.35;                 // 描边宽度 ≈1.35px（按最终尺寸算）
+                        using (var big = new Bitmap(BW, BH, PixelFormat.Format32bppArgb))
                         {
-                            for (int x = 0; x < W; x++)
+                            using (var gb = Graphics.FromImage(big))
                             {
-                                if (op[x, y]) continue;
-                                double cov = 0;
-                                if (x > 0 && op[x - 1, y]) cov += 1.0;
-                                if (x < W - 1 && op[x + 1, y]) cov += 1.0;
-                                if (y > 0 && op[x, y - 1]) cov += 1.0;
-                                if (y < H - 1 && op[x, y + 1]) cov += 1.0;
-                                if (x > 0 && y > 0 && op[x - 1, y - 1]) cov += 0.35;
-                                if (x < W - 1 && y > 0 && op[x + 1, y - 1]) cov += 0.35;
-                                if (x > 0 && y < H - 1 && op[x - 1, y + 1]) cov += 0.35;
-                                if (x < W - 1 && y < H - 1 && op[x + 1, y + 1]) cov += 0.35;
-                                if (cov <= 0.01) continue;
-                                if (cov > 1.0) cov = 1.0;
-                                int ohA = (int)Math.Round(200 * cov);
-                                if (ohA < 8) continue;
-                                outB.SetPixel(x, y, Color.FromArgb(ohA, 255, 255, 255));
+                                gb.Clear(Color.Transparent);
+                                using (var brBlack = new SolidBrush(Color.FromArgb(255, 0, 0, 0)))
+                                {
+                                    for (int y = 0; y < H; y++)
+                                        for (int x = 0; x < W; x++)
+                                            if (op[x, y]) gb.FillRectangle(brBlack, x * SS, y * SS, SS, SS);
+                                }
+                            }
+                            for (int by = 0; by < BH; by++)
+                            {
+                                for (int bx = 0; bx < BW; bx++)
+                                {
+                                    if (big.GetPixel(bx, by).A != 0) continue;
+                                    int mx = bx / SS, my = by / SS;
+                                    double best = 1e9;
+                                    for (int dy = -1; dy <= 1; dy++)
+                                    {
+                                        for (int dx = -1; dx <= 1; dx++)
+                                        {
+                                            int nx = mx + dx, ny = my + dy;
+                                            if (nx < 0 || ny < 0 || nx >= W || ny >= H || !op[nx, ny]) continue;
+                                            double cx = nx * SS + SS / 2.0, cy = ny * SS + SS / 2.0;
+                                            double ddx = bx + 0.5 - cx, ddy = by + 0.5 - cy;
+                                            double d = Math.Sqrt(ddx * ddx + ddy * ddy);
+                                            if (d < best) best = d;
+                                        }
+                                    }
+                                    if (best > dMax) continue;
+                                    int aa = (int)Math.Round(215.0 * (1.0 - best / dMax));
+                                    if (aa < 8) continue;
+                                    big.SetPixel(bx, by, Color.FromArgb(aa, 255, 255, 255));
+                                }
+                            }
+                            using (var g2 = Graphics.FromImage(outB))
+                            {
+                                g2.Clear(Color.Transparent);
+                                g2.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                g2.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                                g2.DrawImage(big, new Rectangle(0, 0, W, H), 0, 0, BW, BH, System.Drawing.GraphicsUnit.Pixel);
                             }
                         }
                     }
