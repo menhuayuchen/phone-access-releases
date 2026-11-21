@@ -287,6 +287,21 @@ let H264_REQ = { width: H264_W, fps: H264_FPS, kbps: H264_KBPS };
 // 只在 auto:true 的请求里写；用户显式改档（不带 auto）时清空 —— 这条规则保证：
 // **自动调整永远不冒充用户的选择**。
 let H264_AUTO = { at: 0, from: 0, to: 0 };
+// 2026-11-21（用户定的策略）：**只在「全自动」档**给一个"视觉无损"的码率上限；
+// 用户在设置里手动选的档位**一律照旧**（手动档有绝对权威，配置里的 kbps 就是它的上限）。
+// 判断依据：最近一次生效的画质请求是 auto:true 还是 auto:false。
+let H264_MODE_AUTO = true;
+function abrAutoCeiling() {
+  // 自动档上限 = 像素率 x bpp。0.12 bpp 对桌面/文字类画面已经"看不出差别"：
+  //   1920x1200@90 → ~25M；2560x1600@60 → ~29.5M；1280x800@60 → ~7.4M
+  // 夹在 6M~40M：太小会让大屏发糊，太大又回到今天的问题。
+  try {
+    const px = Math.max(1, Number(H264_W) || 0) * Math.max(1, Number(H264_H) || 0);
+    const fps = Math.max(1, Number(H264_FPS) || 0);
+    const cap = Math.round(px * fps * 0.12 / 1000);
+    return Math.max(6000, Math.min(40000, cap));
+  } catch { return 40000; }
+}
 // 原生分辨率：ddagrab 直喂 NVENC（零拷贝，不经过滤器）。2026-11-07 实测踩坑：
 // 这台机器（当前显卡 + 当前 ffmpeg）做不了 d3d11→nv12 的自动转换，零拷贝路径直接
 // `-40 Function not implemented`，ffmpeg 秒退重试，画面全黑（2560 宽时必现，1920 走过滤器所以正常）。
@@ -1587,7 +1602,18 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       }
       if (!h264.proc || !h264.proc.__native) return;
       const now = Date.now();
-      const ceiling = Math.max(3000, Number(H264_KBPS) || 0);   // 上限 = 用户/配置设的值
+      // 2026-11-21：**天花板分两种**（用户定的策略）：
+      //   · 全自动档 → 视觉无损上限（bpp），避免"冲到 50M 再大跌 30% x2 → 17M"的来回横跳；
+      //   · 手动档   → 完全按配置值（用户在设置里选的就是权威，不做任何暗改）。
+      const hardCeil = Math.max(3000, Number(H264_KBPS) || 0);
+      const autoCeil = abrAutoCeiling();
+      const ceiling = H264_MODE_AUTO ? Math.min(hardCeil, autoCeil) : hardCeil;
+      try {
+        if (H264_MODE_AUTO && ceiling < hardCeil && ABR.kbps >= ceiling - 500 && (!ABR.__autoCeilLogAt || Date.now() - ABR.__autoCeilLogAt > 60000)) {
+          ABR.__autoCeilLogAt = Date.now();
+          console.log('h264: [abr] 自动档已到视觉无损上限 ' + ceiling + 'kbps（配置上限 ' + hardCeil + '，手动档不受此限）');
+        }
+      } catch { }
       // 2026-11-18（用户实测"流量下浏览器很卡、APP 端还好"→ 定位到两个原因）：
       // ① 两端的档位记忆不同：浏览器 2368×1480(3.5M 像素) / APP 1920×1200(2.3M 像素)，
       //    同样带宽下浏览器要多扛 52% 像素 → 更容易卡（这是"同一网络两端表现不同"的直接原因）。
@@ -10034,6 +10060,8 @@ async function handler(req, res) {
           kbps: (Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : H264_KBPS)
         },
         auto: H264_AUTO,
+        autoMode: !!H264_MODE_AUTO,
+        autoCeil: abrAutoCeiling(),
         prof: _prof,
         // 2026-11-18（收敛闭环·最后一环）：**这台设备实测过的上限**（device-profiles 的 cap.w，不含阶梯降档）。
         // 为什么必须有：服务端 devProfNoteOk 已能把上限从 1920 提到 2368（实测稳定 120 秒），
@@ -10094,6 +10122,8 @@ async function handler(req, res) {
           + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
       } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
+      // 记录当前档位模式：auto:true=全自动（会受视觉无损上限约束），否则=手动（完全按用户选择）
+      try { if (m.auto === true) H264_MODE_AUTO = true; else if (m.auto === false) H264_MODE_AUTO = false; } catch { }
       // 2026-11-21（画质横跳的正面拦截）：主路档位只认主路主人。
       // 实测现场：平板在 1920x1200/45M 好好地看，电脑标签页一连上就按它自己的 1496x934/17M 重建主路，
       // 而且它关了也不还 —— 用户看到"一下糊一下清晰"。非主人的自动请求在这里直接回绝。
