@@ -1509,7 +1509,7 @@ class NvEncSpike
         ref uint numMode, [Out] SdModeInfo[] modes, IntPtr currentTopologyId);
     [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SdSdrWhite info);
 
-    static float ReadSdrWhiteScale()
+    static float ReadSdrWhiteScale(bool log = true)
     {
         try
         {
@@ -1528,7 +1528,7 @@ class NvEncSpike
                 if (DisplayConfigGetDeviceInfo(ref info) != 0) continue;
                 if (info.SDRWhiteLevel == 0) continue;
                 float scale = info.SDRWhiteLevel / 1000.0f;      // 单位 = 1/1000 × 80nits → 直接就是 scRGB 倍数
-                Console.Error.WriteLine("[hdr] SDR 白点 = " + (info.SDRWhiteLevel * 0.08f).ToString("F0")
+                if (log) Console.Error.WriteLine("[hdr] SDR 白点 = " + (info.SDRWhiteLevel * 0.08f).ToString("F0")
                     + " nits → scRGB 归一化倍数 " + scale.ToString("F2"));
                 return scale;
             }
@@ -1672,6 +1672,21 @@ class NvEncSpike
         int now = Environment.TickCount;
         if (now - csCheckAt < 2000) return;
         csCheckAt = now;
+        // 【2026-11-21 夜·踩到】白点复查必须放在"色彩空间有没有变"之外：
+        // 用户只关 HDR（或系统改了"SDR 内容亮度"）时，色彩空间可能压根不变、也不会发 ACCESS_LOST，
+        // 旧实现只在建管线时读一次白点 → 残留的 3.00 会把画面除成一片暗（实测关 HDR 后明显发暗）。
+        // 这里每 2 秒（同一节流）核一次，变了只刷常量缓冲，不重建 duplication。
+        if (srcHdr)
+        {
+            float s = ReadSdrWhiteScale(false);
+            if (Math.Abs(s - tmScale) > Math.Max(0.02f, tmScale * 0.02f))
+            {
+                tmScale = s;
+                TonemapSetParams();
+                Console.Error.WriteLine("[hdr] SDR 白点变了 → 归一化倍数 " + s.ToString("F2") + "（只刷参数，未重建 duplication）");
+            }
+        }
+
         try
         {
             using (var d = dev.QueryInterface<SharpDX.DXGI.Device>())
@@ -1682,6 +1697,7 @@ class NvEncSpike
                 var cs = ReadColorSpace(o1);
                 if (cs == curCs) return;
                 Console.Error.WriteLine("[hdr] 桌面色彩空间变了 " + curCs + " → " + cs + "，重建 duplication");
+
                 if (!RebuildDup()) Console.Error.WriteLine("[hdr] 重建 duplication 失败（下一圈再试）");
             }
         }
