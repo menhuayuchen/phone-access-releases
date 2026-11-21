@@ -661,6 +661,52 @@ static class Program
                             outB.SetPixel(x, y, Color.FromArgb(a, r, g2, b2));
                         }
                     }
+                    // 2026-11-21（用户实测：I 字在平板上是白的，系统上是黑的；前两次我用"背景反演"都把它画没了）：
+                    // 改成**不依赖背景**的画法 —— 单色/白字光标一律重画成「黑色笔画 + 白色细描边」。
+                    // 白色描边保证在黑背景上也看得见，黑色笔画保证在白背景上是黑的（和系统一致），
+                    // 而且整个过程只改颜色、不删像素 → **不可能变成不可见**。
+                    int _nb = 0, _nw = 0, _nOp = 0;
+                    for (int y = 0; y < H; y++)
+                    {
+                        for (int x = 0; x < W; x++)
+                        {
+                            Color q = outB.GetPixel(x, y);
+                            if (q.A < 16) continue;
+                            _nOp++;
+                            if (q.R < 60 && q.G < 60 && q.B < 60) _nb++;
+                            else if (q.R > 200 && q.G > 200 && q.B > 200) _nw++;
+                        }
+                    }
+                    if (_nb == 0 && _nw > 0 && _nOp > 0)
+                    {
+                        bool[,] op = new bool[W, H];
+                        for (int y = 0; y < H; y++)
+                            for (int x = 0; x < W; x++)
+                                op[x, y] = outB.GetPixel(x, y).A >= 16;
+                        // ① 笔画涂黑（保留原 alpha，细笔画不会变粗）
+                        for (int y = 0; y < H; y++)
+                            for (int x = 0; x < W; x++)
+                                if (op[x, y]) outB.SetPixel(x, y, Color.FromArgb(outB.GetPixel(x, y).A, 0, 0, 0));
+                        // ② 透明处描一圈白（8 邻域，1px）
+                        for (int y = 0; y < H; y++)
+                        {
+                            for (int x = 0; x < W; x++)
+                            {
+                                if (op[x, y]) continue;
+                                bool near = false;
+                                for (int dy = -1; dy <= 1 && !near; dy++)
+                                {
+                                    for (int dx = -1; dx <= 1; dx++)
+                                    {
+                                        int nx = x + dx, ny = y + dy;
+                                        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+                                        if (op[nx, ny]) { near = true; break; }
+                                    }
+                                }
+                                if (near) outB.SetPixel(x, y, Color.FromArgb(210, 255, 255, 255));
+                            }
+                        }
+                    }
                     using (var ms = new MemoryStream())
                     {
                         outB.Save(ms, ImageFormat.Png);
