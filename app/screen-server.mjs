@@ -1417,7 +1417,7 @@ const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, 
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
 const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
-function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; }
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; }
 function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
 
 // ---- 2026-11-19（客户端"到达空档"上报 → 让自动档真正收敛到不卡的码率）----
@@ -1524,6 +1524,8 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       };
       if (!ABR.at) {
         ABR.at = now; ABR.gaps0 = h264WsGap1; ABR.target = ceiling;
+        // 2026-11-21：丢帧/丢音频块的基线也要在这里起算（见下面 dDrops/dAudio 的注释）
+        ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
         ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = '';   // 2026-11-20：带宽维度会话统计从这里开始
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
@@ -1535,11 +1537,21 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       if (now - ABR.at < 5000) return;
       const dGap = h264WsGap1 - ABR.gaps0;
       ABR.at = now; ABR.gaps0 = h264WsGap1;
-      // 2026-11-19：把**客户端到达空档**并进同一个信号（见 CLIENT_HEALTH 的注释）。
-      // 服务端 gap 是"迟到信号"，客户端空档是"已经在发生"；取更严重的那个。
+      // 2026-11-21（用户实测「网差了画面卡很久、自适应像没生效」）：**丢帧 / 丢音频块才是硬证据**。
+      // 原来只数"进入等关键帧的次数"：一次持续拥塞只 +1 → ABR 看不到正在发生的事，继续往上爬。
+      // 手机端现场：abrKbps 顶满 30000，服务端 wsDrops=1394、audioDropChunks=912，
+      // 客户端 worklet ur≈5175 / sk≈4806（音频被饿死 → 微小电音 / 开声音瞬间变形）。
+      // 现在把这两类"已经丢了的数据"并进同一个拥塞信号：
+      //   ≥30 帧（≈1/3 秒）或 ≥20 个音频块（≈200ms）→ 当重降处理；只要丢过 → 至少温和降。
+      const dDrops = Math.max(0, h264WsDropCount - (ABR.drops0 | 0));
+      const dAudio = Math.max(0, audioDropChunks - (ABR.audioDrops0 | 0));
+      ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
       const cli = h264ClientHealthState();
-      const effGap = Math.max(dGap, cli.level);
-      const whyCli = cli.level > 0 ? ('（客户端：5 秒内最大空档 ' + cli.gap + 'ms，≥120ms 的秒数 ' + cli.badSec + '）') : '';
+      const hardBad = dDrops >= 30 || dAudio >= 20;
+      const softBad = dDrops > 0 || dAudio > 0;
+      const effGap = Math.max(dGap, cli.level, hardBad ? 2 : (softBad ? 1 : 0));
+      const whyCli = (cli.level > 0 ? ('（客户端：5 秒内最大空档 ' + cli.gap + 'ms，≥120ms 的秒数 ' + cli.badSec + '）') : '')
+        + ((dDrops || dAudio) ? ('（本窗口丢帧 ' + dDrops + ' / 丢音频块 ' + dAudio + '）') : '');
       // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
       if (ABR.target !== ceiling) { ABR.target = ceiling; ABR.kbps = ceiling; ABR.calm = 0; return; }
       // 2026-11-20：快恢复的"学习型软天花板"。
