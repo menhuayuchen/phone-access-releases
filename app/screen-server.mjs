@@ -1405,10 +1405,24 @@ function fwRunPending() {
     const rec = JSON.parse(String(readFileSync(FW_PENDING, "utf8") || "{}").replace(/^\uFEFF/, ""));
     const action = rec && rec.action === "off" ? "off" : "on";
     const fresh = rec && Number(rec.at) > 0 && (Date.now() - Number(rec.at)) < 600000;   // 10 分钟内有效
-    try { unlinkSync(FW_PENDING); } catch { }
-    if (!fresh) { try { console.log("screen-server: [fw] 待办已过期，忽略（action=" + action + "）"); } catch { } return; }
+    // 2026-11-21：**不要在这里删标记** —— 真正执行动作的是计划任务里的 firewall-apply.ps1，
+    // 它读完再删。服务端先删会让任务看到 no pending file（实测踩到）。
+    if (!fresh) { try { unlinkSync(FW_PENDING); } catch { } try { console.log("screen-server: [fw] 待办已过期，忽略（action=" + action + "）"); } catch { } return; }
     const fw = join(HERE, "offline-firewall.ps1");
     if (!fileExists(fw)) { try { console.log("screen-server: [fw] offline-firewall.ps1 不存在，跳过"); } catch { } return; }
+    // 2026-11-21（真机实测）：优先用安装时注册的「最高权限」计划任务 —— 服务进程里提权拿不到桌面，
+    // 那条路从来就没成功过。任务名由安装器写在 firewall-task.txt（品牌名被 scrub 也不影响）。
+    try {
+      const taskFile = join(HERE, "firewall-task.txt");
+      let taskName = "";
+      try { if (fileExists(taskFile)) taskName = String(readFileSync(taskFile, "utf8") || "").replace(/^\uFEFF/, "").trim(); } catch { }
+      if (taskName) {
+        const sch = "C:\\Windows\\System32\\schtasks.exe";
+        spawn(sch, ["/run", "/tn", taskName], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+        try { console.log("screen-server: [fw] 已用计划任务触发防火墙放行（" + taskName + "，无需 UAC）"); } catch { }
+        return;
+      }
+    } catch (e) { try { console.log("screen-server: [fw] 计划任务触发失败 " + String(e && e.message || e)); } catch { } }
     const psExe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
     // 数组形式传参，避免把长路径+参数拼成字符串时的引号地狱
     const inner = "Start-Process -FilePath '" + psExe + "' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','" + fw + "','-Action','" + action + "') -Verb RunAs -WindowStyle Hidden";

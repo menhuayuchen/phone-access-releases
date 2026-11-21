@@ -1790,6 +1790,29 @@ try {
         -Trigger @($triggerLogon, $triggerRepeat) -Settings $settings -ErrorAction Stop `
         -Description '轻屏控制：登录时自动启动，并每 2 分钟自检恢复'
       Write-Ok '开机自启和自动恢复已经注册（重启后不用你手动点任何东西）'
+      # 2026-11-21（真机实测的 bug）：画面服务由计划任务以 Limited 权限运行，它里面
+      # Start-Process -Verb RunAs 拿不到可用桌面 → /offline/on 的防火墙放行**从来没生效过**
+      # （配置写对了、端口也监听了，但规则没变 → 手机连不上）。
+      # 正解：注册一个 RunLevel=Highest 的计划任务（无触发器），运行期服务只 schtasks /run 触发，
+      # 用户永远不用点 UAC。任务名写到 firewall-task.txt，服务端据此触发（品牌名被 scrub 也不影响）。
+      try {
+        $fwTaskName = $taskName + ' 防火墙'
+        $fwApply = Join-Path $script:InstallRoot 'firewall-apply.ps1'
+        if (Test-Path -LiteralPath $fwApply) {
+          $fwExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $fwAction = New-ScheduledTaskAction -Execute $fwExe -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $fwApply + '"') -WorkingDirectory $script:InstallRoot
+          $fwPrincipal = New-ScheduledTaskPrincipal -UserId $userIdForTask -LogonType Interactive -RunLevel Highest
+          $fwSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+          $fwExisting = Get-ScheduledTask -TaskName $fwTaskName -ErrorAction SilentlyContinue
+          if ($fwExisting) { Unregister-ScheduledTask -TaskName $fwTaskName -Confirm:$false -ErrorAction SilentlyContinue }
+          $null = Register-ScheduledTask -TaskName $fwTaskName -Action $fwAction -Principal $fwPrincipal -Settings $fwSettings -ErrorAction Stop `
+            -Description '轻屏控制：按需放行/恢复局域网防火墙（由画面服务触发，最高权限，无需 UAC）'
+          Set-Content -LiteralPath (Join-Path $script:InstallRoot 'firewall-task.txt') -Value $fwTaskName -Encoding UTF8
+          Write-Ok '局域网防火墙的「最高权限」通道已注册（以后开局域网不用点 UAC）'
+        }
+      } catch {
+        Write-Note ('防火墙计划任务注册失败（不影响主功能；开局域网时仍会尝试弹一次 UAC）：' + [string]$_.Exception.Message)
+      }
 # 2026-11-08：清理重复自启任务（历史版本装过 PhoneAccess Autostart 等别名，和 DSH Phone Access
 # 都指向 run-autostart.vbs；两个任务各每 2 分钟跑一次 → 每分钟左右重复启动一次）。
 try {
