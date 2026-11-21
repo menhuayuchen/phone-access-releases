@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.66';
+  const PA_PAGE_VER = '2026-11-21.67';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7179,6 +7179,16 @@ let mouseBtnDown = -1;
 // 电脑上右键就一直按着（游戏里等于一直处于瞄准态，点什么都没反应）。
 // 改成集合：每个键独立 down/up；再用 e.buttons 位掩码兜底补抬。
 const mouseBtns = new Set();
+// 2026-11-21（真机日志）：**这台设备 e.button 会报错**（右键按下报 2、抬起却报 0），
+// 但 e.buttons 位掩码始终是对的（左=1、右=2、中=4）。所以按键身份一律从位掩码差出来。
+let mouseMask = 0;
+function paMaskBtns(mask) {
+  const out = [];
+  if (mask & 1) out.push(0);
+  if (mask & 2) out.push(1);
+  if (mask & 4) out.push(2);
+  return out;
+}
 // 2026-11-07：设置里的"接鼠标自动切换"开关（事件委托，面板重建也不丢）
 document.addEventListener('click', function (e) {
   var t = e.target;
@@ -7251,21 +7261,29 @@ overlay.addEventListener('pointerdown', (e) => {
     // 2026-11-21（用户实测"游戏里长按右键不生效"）：以前右键在 pointerdown 直接 return，
     // 靠 contextmenu 发一次 {t:'click',b:1} —— 那是"按下+抬起"一瞬完成，**按住无效**。
     // 现在物理键直接映射：左=0、右=1、中=2，按下发 down、抬起发 up（按住多久就按多久）。
-    const mb = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
-    mouseBtnDown = mb;
+    const _nowMask = (e.buttons | 0);
+    const _added = _nowMask & ~mouseMask;
+    mouseMask = _nowMask;
+    const _btns = paMaskBtns(_added);
+    mouseBtnDown = _btns.length ? _btns[0] : -1;
+    paDbg('PD mask=' + _nowMask + ' add=' + _added + ' gm=' + (paGameOn() ? 1 : 0));
+    for (const _mb of _btns) {
+      if (paGameOn() && _mb === 1) {
+        // 游戏模式：右键 = 开关式按住（点一下按住、再点一下松开）
+        if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
+        else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
+        continue;
+      }
+      if (!mouseBtns.has(_mb)) { mouseBtns.add(_mb); queue({ t: 'down', b: _mb }); }
+    }
+    if (_btns.length) { try { flushQueue(); } catch (e7) { } }
+    const mb = mouseBtnDown;
+    if (mb < 0) { e.preventDefault(); return; }
     // 2026-11-21（真机日志实测）：这台设备的 Android **不投递"第二个鼠标键"**（按住右键再按左键
     // 时我们的窗口收不到任何事件），所以"右键按住 + 左键开火"在系统层就不可能实现。
     // 游戏模式下把右键改成**开关式按住**：点一下 = 一直按住（ADS/瞄准保持），再点一下 = 松开。
     // 这样左手右键开关瞄准、右手左键随时开火，不再需要同时按住两个键。
-    if (paGameOn() && mb === 1) {
-      if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
-      else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
-      try { flushQueue(); } catch (e3) { }
-      try { buzz(8); } catch (e4) { }
-      e.preventDefault();
-      return;
-    }
-    if (!mouseBtns.has(mb)) { mouseBtns.add(mb); queue({ t: 'down', b: mb }); }
+    // （按键已经在上面按位掩码处理完）
     try { overlay.setPointerCapture(e.pointerId); } catch (err) { }
     e.preventDefault();
     return;
@@ -7516,11 +7534,15 @@ overlay.addEventListener('pointerup', (e) => {
   if (isMousePtr(e)) {
     // 2026-11-21：独立释放"这次抬起的那个键"，其余按 e.buttons 位掩码兜底补抬，
     // 保证电脑上不会有按键卡在按下状态（组合键、丢事件都能自愈）。
-    paDbg('PU b=' + e.button + ' btns=' + e.buttons + ' set=' + Array.from(mouseBtns).join(''));
-    // 游戏模式下的右键是"开关式按住"，抬起不能把它松开
-    if (paGameOn() && e.button === 2) { try { window.__paGameMouse.moved = false; } catch (e5) { } e.preventDefault(); return; }
-    const mbUp = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
-    if (mouseBtns.delete(mbUp)) queue({ t: 'up', b: mbUp });
+    const _upMask = (e.buttons | 0);
+    const _removed = mouseMask & ~_upMask;
+    mouseMask = _upMask;
+    paDbg('PU mask=' + _upMask + ' rem=' + _removed + ' set=' + Array.from(mouseBtns).join(''));
+    for (const _mb of paMaskBtns(_removed)) {
+      if (paGameOn() && _mb === 1) continue;    // 右键开关：抬起不松开（要再点一下才松）
+      if (mouseBtns.delete(_mb)) queue({ t: 'up', b: _mb });
+    }
+    try { flushQueue(); } catch (e8) { }
     try {
       const mask = Number(e.buttons) || 0;
       if (mask === 0) {
@@ -13162,7 +13184,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.66';
+export const PAGE_VER = '2026-11-21.67';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
