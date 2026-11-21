@@ -166,6 +166,8 @@ body.mini #stage { position:fixed; inset:0; flex:none; }
 #cmdout.on { display:block; }
 /* 2026-11-07：真光标/外接鼠标模式下隐藏系统光标，只显示我们自己画的光标 */
 body.mouse-real #overlay, body.mouse-real #vid, body.mouse-real #stage, body.mouse-real canvas { cursor: none !important; }
+/* 2026-11-21（用户反馈"像两个指针在抢鼠标"）：游戏鼠标开着时把本机指针也藏掉 */
+body.gm-on, body.gm-on * { cursor: none !important; }
 @media (max-width: 960px) {
   #hint { display: none !important; }
   #hud { font-size: 11px !important; }
@@ -713,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.57';
+  const PA_PAGE_VER = '2026-11-21.58';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -6494,7 +6496,7 @@ cmdtext.addEventListener('keydown', (e) => {
 // 光标位置由游戏自己锁定/隐藏；我们只负责把手指位移换算成系统级的相对位移。
 // 状态挂 window：页面有多个 <script> 块，局部变量跨块读不到（实测踩过）。
 window.__paGameMouse = window.__paGameMouse || { on: false, last: { x: 0, y: 0 }, sens: 1.6, stat: { n: 0, dx: 0, dy: 0 } };
-try { if (localStorage.getItem('paGameMouse') === '1') window.__paGameMouse.on = true; } catch (e) { }
+try { if (localStorage.getItem('paGameMouse') === '1') { window.__paGameMouse.on = true; document.body.classList.add('gm-on'); } } catch (e) { }
 function paGameOn() { try { return !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e) { return false; } }
 // 2026-11-21：游戏鼠标的"低延迟档"切换（页面侧，只改本机请求）
 function paGameQuality(on) {
@@ -13031,6 +13033,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
           localStorage.setItem('paGameMouse', window.__paGameMouse.on ? '1' : '0');
         } catch (er) { }
         paintGm();
+        try { document.body.classList.toggle('gm-on', !!(window.__paGameMouse && window.__paGameMouse.on)); } catch (eg) { }
         // 2026-11-21（用户要求）：开启时用 toast 提示，**不写 HUD**（太碍眼）。
         // 游戏鼠标的操作对象是"电脑真实光标"，所以没选它就先告诉用户去哪儿开。
         try {
@@ -13067,7 +13070,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.57';
+export const PAGE_VER = '2026-11-21.58';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
