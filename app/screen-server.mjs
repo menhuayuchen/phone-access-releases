@@ -5017,6 +5017,14 @@ function h264ReplanMain(why) {
     let lim = null;
     try { lim = devProfCeiling(owner); } catch { }
     if (!lim || !(Number(lim.w) > 0)) return;
+    // 2026-11-21（**事故修复**）：设备的**实时请求**优先于任何档案记忆。
+    // 现场：平板每 8 秒请求 1920x1200@60（它能解的上限），replan 每次观众变化都用档案里的 2560x1600@90
+    // 把它顶掉 → 解不动 → 掉线 → 重连 → 又 replan（反复重连的真凶）。
+    const _live = (h264.liveReq && h264.liveReq[String(owner).slice(0, 40)]) || null;
+    if (_live && _live.at && (now - _live.at) < 15000) {
+      try { if (!h264.__replanSkipAt || now - h264.__replanSkipAt > 300000) { h264.__replanSkipAt = now; console.log('h264: [replan] 跳过：主人 ' + String(owner).slice(0, 12) + ' 刚在 ' + Math.round((now - _live.at) / 1000) + ' 秒前实时请求过（以它为准）'); } } catch { }
+      return;
+    }
     const curW = Number(H264_W) || 0, curF = Number(H264_FPS) || 0;
     // 2026-11-21（实测纠正）：**不能拿纸面 devCap 当目标**。刚刚实测 replan 把主路从 1920x@60 推到
     // 2560x@90（该设备 cap 写着 2560，但它上次真实请求是 1920）→ 平板解不动/发糊。
@@ -5029,11 +5037,19 @@ function h264ReplanMain(why) {
       if (_lc && Number(_lc.w) > 0) { _wantW = Number(_lc.w); _wantF = Number(_lc.fps) || 0; }
     } catch { }
     if (!(_wantW > 0)) { _wantW = Number(lim.w); _wantF = Number(lim.fps) || 0; }
+    // 2026-11-21：设备实时请求过的值 = 它的真实能力上限，replan 不得越过
+    if (_live) {
+      if (Number(_live.w) > 0 && _wantW > Number(_live.w)) _wantW = Number(_live.w);
+      if (Number(_live.fps) > 0 && _wantF > Number(_live.fps)) _wantF = Number(_live.fps);
+    }
     const cfgWRe = Number((cfgH264 && cfgH264.width) || 0), cfgFRe = Number((cfgH264 && cfgH264.fps) || 0);
     if (cfgWRe >= 640) _wantW = Math.min(_wantW, cfgWRe);
     if (cfgFRe > 0) _wantF = Math.min(_wantF || cfgFRe, cfgFRe);
     if (_wantW > curW) { try { console.log('h264: [replan] 只降不升：不做 ' + curW + 'x -> ' + _wantW + 'x（升档由设备自己请求）'); } catch { } return; }
-    const wantW = _wantW, wantF = _wantF || curF;
+    // 2026-11-21（事故修复）：帧率同样**只降不升**（实测 replan 每 8 秒把 60 顶回 90，编码器跟着重建）
+    let _wF = _wantF || curF;
+    if (_wF > curF) _wF = curF;
+    const wantW = _wantW, wantF = _wF;
     if (Math.abs(wantW - curW) < 32 && Math.abs(wantF - curF) < 2) return;   // 已在位：不重建
     try { console.log('h264: [replan] 按主人 ' + String(owner).slice(0, 12) + ' 的档案重设主路: ' + curW + 'x@' + curF + ' -> ' + wantW + 'x@' + wantF + '（' + why + '）'); } catch { }
     // 复用 /h264-quality 的完整夹取/重启逻辑（本机自调用；异步不阻塞）
@@ -10138,6 +10154,13 @@ async function handler(req, res) {
       const _dpcid = String(m.client || '').slice(0, 40);
       // 记录当前档位模式：auto:true=全自动（会受视觉无损上限约束），否则=手动（完全按用户选择）
       try { if (m.auto === true) H264_MODE_AUTO = true; else if (m.auto === false) H264_MODE_AUTO = false; } catch { }
+      // 2026-11-21（事故修复）：记下每台设备的**实时请求**，replan 一律不得高于它。
+      try {
+        if (_dpcid && Number(m.width) > 0) {
+          h264.liveReq = h264.liveReq || {};
+          h264.liveReq[String(_dpcid).slice(0, 40)] = { w: Number(m.width) || 0, fps: Number(m.fps) || 0, kbps: Number(m.kbps) || 0, at: Date.now() };
+        }
+      } catch { }
       // 2026-11-21（画质横跳的正面拦截）：主路档位只认主路主人。
       // 实测现场：平板在 1920x1200/45M 好好地看，电脑标签页一连上就按它自己的 1496x934/17M 重建主路，
       // 而且它关了也不还 —— 用户看到"一下糊一下清晰"。非主人的自动请求在这里直接回绝。
@@ -10339,6 +10362,17 @@ async function handler(req, res) {
         if (m.auto === true && _dpcid && Number(m.width) > 0 && Number(m.width) < Number(H264_W)) {
           let _devFailNow = (typeof m.devFail === 'string' && m.devFail) ? true : (Number(m.devFail) === 1);
           let _devEvidence = _devFailNow;
+          // 2026-11-21（事故修复）：**设备自报的解码上限就是设备压力证据**。
+          // 平板知道自己解不动 2560，只会请求 1920；上一版把它当"没有证据"拦掉 → 永远降不下来 → 反复重连。
+          try {
+            const _dcw = Number(m.devCap && m.devCap.w ? m.devCap.w : 0);
+            if (_dcw > 0 && Number(m.width) <= _dcw) _devEvidence = true;
+            if (!_devEvidence) {
+              const _p2 = DEVPROF[String(_dpcid).slice(0, 40)];
+              const _capW = _p2 && _p2.cap ? (Number(_p2.cap.w) || 0) : 0;
+              if (_capW > 0 && Number(m.width) < _capW) _devEvidence = true;   // 它请求的比它有能力解的更小 = 它自己知道解不动
+            }
+          } catch { }
           if (!_devEvidence) {
             try {
               const _p = DEVPROF[String(_dpcid).slice(0, 40)];
