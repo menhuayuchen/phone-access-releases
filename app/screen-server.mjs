@@ -2141,6 +2141,88 @@ function h264ResetCounters() {
 // 默认关闭：配置 screen.h264.nativeEncoder = true 才走；失败/缺文件自动回退 ffmpeg。
 // ============================================================================
 const NATIVE_ENC_EXE = join(HERE, 'bin', 'nvenc.exe');
+// ============================================================================
+// 2026-11-21【A 的落地 · 跨适配器"两全其美"】先问「谁在驱动桌面」，再决定用哪个后端。
+//
+// 为什么**不做**"跨适配器共享纹理"（原计划 A）：
+//   · NVENC 只能编 NVIDIA 显存里的帧；而"跨适配器共享"在 D3D11 的资源 misc 标志里**没有**这一项
+//     （D3D12 才有 D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER / D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER），
+//     要用就得再叠 D3D12 + D3D11On12 + NVENC 注册，层数多、驱动差异大；
+//   · 就算通了，每帧还要多一次跨 PCIe 拷贝 + keyed mutex 同步（2560x1600@90 大约 0.55GB/s），
+//     做不好就是花屏/卡死（原计划里自己写的风险）。
+// 改成**谁驱动桌面谁编码**，一台机器两种世界都能用：
+//   · 桌面在 NVIDIA（独显直连 / MUX）→ nvenc.exe（零拷贝，最快）
+//   · 桌面在核显（混合显卡 / Optimus）→ mf-dual.exe（在**驱动桌面的那块卡**上做硬件 MFT 编码，
+//     只需要一次 NV12 回读，完全不跨适配器）
+// 探测 = nvenc.exe --probe：只枚举适配器（EnumOutputs + 桌面尺寸），**不复制、不建会话**，
+// 所以绝不打搅正在跑的编码器；结果缓存 30 秒。
+// ============================================================================
+const NVENC_PROBE_TTL = 30000;
+// 2026-11-21：**测试钩子**（不是功能）—— 这个文件存在时，用它的内容替代真实探测结果。
+// 目的：不用切显卡模式、不用重启服务，就能在本机验证"混合显卡 → 自动改走 mf"这条分流。
+// 生产环境不该有这个文件；用它时日志会大声提示。验完必须删掉。
+const NVENC_PROBE_OVERRIDE = join(HERE, 'h264-probe-override.json');
+let nvencProbeCache = { at: 0, info: null, err: '' };
+let nvencProbeSig = '';
+function h264NvencProbeReset() { nvencProbeCache = { at: 0, info: null, err: '' }; nvencProbeSig = ''; }
+function h264NvencProbe(allowRun) {
+  const now = Date.now();
+  if (now - nvencProbeCache.at < NVENC_PROBE_TTL) return nvencProbeCache.info;
+  if (!allowRun) return nvencProbeCache.info;
+  nvencProbeCache.at = now;
+  try {
+    if (fileExists(NVENC_PROBE_OVERRIDE)) {
+      const j = JSON.parse(readFileSync(NVENC_PROBE_OVERRIDE, 'utf8'));
+      if (j && j.probe === 1) {
+        nvencProbeCache = { at: now, info: j, err: '' };
+        console.log('h264: [probe] !! 读 h264-probe-override.json（测试钩子，不是真实探测）：nvidiaOwnsDesktop='
+          + j.nvidiaOwnsDesktop + '，桌面=' + (j.desktop ? j.desktop.name : '无'));
+        return j;
+      }
+    }
+  } catch (e) { console.log('h264: [probe] override 文件无效，忽略：' + String((e && e.message) || e)); }
+  try {
+    if (!fileExists(NATIVE_ENC_EXE)) { nvencProbeCache = { at: now, info: null, err: '缺 bin\\nvenc.exe' }; return null; }
+    const t0 = Date.now();
+    const out = execFileSync(NATIVE_ENC_EXE, ['--probe'], { timeout: 3000, encoding: 'utf8', windowsHide: true });
+    const dt = Date.now() - t0;
+    if (dt > 150) console.log('h264: [probe] nvenc --probe 用了 ' + dt + 'ms（偏慢，可能驱动没热）');
+    const lines = String(out || '').split(/\r?\n/).filter(function (s) { return s.trim().length > 0; });
+    const info = JSON.parse(lines[lines.length - 1] || '{}');
+    if (!info || info.probe !== 1) throw new Error('probe 输出不是预期 JSON');
+    nvencProbeCache = { at: now, info: info, err: '' };
+    const sig = info.nvidia + '/' + info.nvidiaOwnsDesktop + '/' + (info.desktop ? info.desktop.vendor : '');
+    if (sig !== nvencProbeSig) {      // 只在"结论变化"时打日志，免得每 30 秒刷一行
+      nvencProbeSig = sig;
+      console.log('h264: [probe] 适配器：nvidia=' + (info.nvidia ? '有' : '无')
+        + '，桌面主人=' + (info.desktop ? (info.desktop.name + '（' + info.desktop.vendor + ' ' + info.desktop.w + 'x' + info.desktop.h + '）') : '无')
+        + ' → NVENC ' + (info.nvidiaOwnsDesktop ? '可用' : '不可用'));
+    }
+    return info;
+  } catch (e) {
+    nvencProbeCache = { at: now, info: null, err: String((e && e.message) || e).slice(0, 160) };
+    return null;
+  }
+}
+// 适配器状态（后端选择 + /h264-status 共用）。known=false = 没探过/探测失败 →
+// **绝不能**据此禁用 nvenc（宁可按老路试一次）。
+function h264AdapterState() {
+  const info = nvencProbeCache.info;
+  if (!info) return { known: false, err: nvencProbeCache.err };
+  return {
+    known: true,
+    nvidia: !!info.nvidia,
+    nvidiaOwnsDesktop: !!info.nvidiaOwnsDesktop,
+    desktop: info.desktop || null,
+    adapters: Array.isArray(info.adapters) ? info.adapters : [],
+    // 真混合显卡：机器里有 NVIDIA 卡，但桌面是别的适配器在驱动 → NVENC 物理上编不了
+    optimus: !!(info.nvidia && !info.nvidiaOwnsDesktop && info.desktop),
+  };
+}
+// 混合显卡上自动启用 mf（这是那类机器**唯一**的硬件编码路径）；显式关掉用 encoders.mfAuto=false
+function mfAutoOk() {
+  try { const e = cfgH264 && cfgH264.encoders; return !(e && e.mfAuto === false); } catch { return true; }
+}
 function h264NativeWanted() {
   if (!H264_ENABLED) return false;
   // 2026-11-17（体检）：连续起不来就冷却 2 分钟，避免和 ffmpeg 抢同一块桌面复制反复抖动
@@ -2148,7 +2230,22 @@ function h264NativeWanted() {
   if (H264_CODEC !== 'hevc') return false;
   if (H264_ENCODER !== 'nvenc') return false;
   if (!fileExists(NATIVE_ENC_EXE)) return false;
-  try { return !!(cfgH264 && cfgH264.nativeEncoder === true); } catch { return false; }
+  try { if (!(cfgH264 && cfgH264.nativeEncoder === true)) return false; } catch { return false; }
+  // 2026-11-21：桌面不在 NVIDIA 卡上 → NVENC 物理上编不了（真机 2026-11-20：混合模式下
+  // OpenEncodeSessionEx 全版本失败 → 100% 黑屏）。探测没跑过/失败时不拦，按老路试一次。
+  try {
+    const ad = h264AdapterState();
+    if (ad.known && !ad.nvidiaOwnsDesktop) {
+      h264.nativeWhy = ad.optimus
+        ? ('桌面输出在 ' + ((ad.desktop && ad.desktop.name) || '核显') + '（' + ((ad.desktop && ad.desktop.vendor) || '?')
+           + ' ' + ((ad.desktop && ad.desktop.w) || '?') + 'x' + ((ad.desktop && ad.desktop.h) || '?')
+           + '），NVENC 只能编 NVIDIA 显存里的帧')
+        : '桌面不在 NVIDIA 适配器上，NVENC 用不了';
+      return false;
+    }
+    h264.nativeWhy = '';
+  } catch { }
+  return true;
 }
 
 // ============================================================================
@@ -2178,10 +2275,19 @@ function mfCfgOn() { try { return H264_MF_CFG === true; } catch { return false; 
 function h264MfWanted() {
   try {
     if (!H264_ENABLED) { h264.mfWhy = 'H.264 通道未启用'; return false; }
-    if (!mfCfgOn()) { h264.mfWhy = '开关 screen.h264.encoders.mf 未开（默认 false）'; return false; }
+    h264.mfAutoReason = '';
     if (H264_CODEC !== 'hevc') { h264.mfWhy = '当前 codec 是 ' + String(H264_CODEC) + '（mf-dual 只出 hevc）'; return false; }
     if (H264_WIN > 0) { h264.mfWhy = '单窗口采集模式不使用 mf-dual'; return false; }
     if (!mfExeOk()) { h264.mfWhy = '缺 bin\\mf-dual.exe'; return false; }
+    // 2026-11-21【混合显卡自动启用】：这类机器上 NVENC 物理上不可能，核显硬编是唯一能把画面
+    // 从 GDI 兜底（~20fps）里救出来的路 —— 所以不等人工开开关。其它机器仍按开关（默认关）走。
+    const __ad = h264AdapterState();
+    const __auto = mfAutoOk() && __ad.known && __ad.optimus;
+    if (!mfCfgOn() && !__auto) { h264.mfWhy = '开关 screen.h264.encoders.mf 未开（默认 false）'; return false; }
+    if (__auto && !mfCfgOn()) {
+      h264.mfAutoReason = '混合显卡自动启用：桌面在 ' + ((__ad.desktop && __ad.desktop.name) || '核显')
+        + ('（' + ((__ad.desktop && __ad.desktop.vendor) || '?') + '），NVENC 只能编 NVIDIA 显存里的帧');
+    }
     const until = Number(h264.mfDownUntil) || 0;
     if (until > Date.now()) {
       h264.mfWhy = '失败冷却，还剩 ' + Math.ceil((until - Date.now()) / 1000) + ' 秒'
@@ -2215,6 +2321,34 @@ function h264EncBackend() {
     if (h264MfWanted()) return 'mf';
     return 'ffmpeg';
   } catch { return 'ffmpeg'; }
+}
+// 2026-11-21：为什么在用这个后端（混合显卡/适配器归因）。排障、用户沟通只看这一条。
+function h264BackendWhy(backend, mfWhy) {
+  try {
+    if (backend === 'nvenc') return '桌面输出在 NVIDIA 适配器上 → 零拷贝 NVENC';
+    if (backend === 'mf') {
+      if (h264.mfAutoReason) return h264.mfAutoReason + ' → 核显硬编';
+      return '配置开关启用了 Media Foundation 后端（核显/独显的硬件 MFT）';
+    }
+    const ad = h264AdapterState();
+    if (!ad.known) return '适配器探测未跑（下次起编码器时探测）';
+    if (ad.optimus) return (h264.nativeWhy || '桌面不在 NVIDIA') + '；mf 不可用：' + (mfWhy || '未知');
+    return '';
+  } catch { return ''; }
+}
+function h264AdapterJson() {
+  try {
+    const ad = h264AdapterState();
+    if (!ad.known) return null;
+    return {
+      nvidia: ad.nvidia,
+      nvidiaOwnsDesktop: ad.nvidiaOwnsDesktop,
+      optimus: ad.optimus,
+      desktop: ad.desktop ? (ad.desktop.name + ' ' + ad.desktop.w + 'x' + ad.desktop.h) : null,
+      desktopVendor: ad.desktop ? ad.desktop.vendor : null,
+      adapters: ad.adapters.length,
+    };
+  } catch { return null; }
 }
 // mf 起不来/不出帧时的统一冷却：10 分钟 + 写清原因，然后回落 ffmpeg。
 function h264MfDown(why) {
@@ -2672,6 +2806,18 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     // 2026-11-17（体检）：原生编码器也会因为**瞬时** GPU 资源起不来（实测 MapInputResource rc=8，
     // 上一个编码器刚被杀、显存没回收）。以前这里直接退出 → 页面 5 秒没画面 → 掉兜底。
     // 现在：有限重试；连续失败则 2 分钟内改用 ffmpeg，避免反复黑屏。
+    if (code === 4) {
+      // 2026-11-21【混合显卡】：桌面输出不在 NVIDIA 适配器（Optimus / 用户切了显示模式）。
+      // 这不是"重试能好"的错误 —— 3 次 3/6/9 秒的重试期用户看到的是黑屏。
+      // 立刻重置探测、短冷却，让下一轮直接改走核显硬编（mf），失败再退 ffmpeg/GDI。
+      h264NvencProbeReset();
+      h264.nativeDownUntil = Date.now() + 60000;
+      h264.nativeRetry = 0;
+      h264.lastError = 'NVENC 用不了：桌面输出不在 NVIDIA 适配器（混合显卡模式）→ 改用核显硬编（mf）';
+      console.log('h264: [native] exit=4（桌面不在 NVIDIA）→ 重置探测，立即改走 mf/ffmpeg');
+      if (h264AnyViewer()) setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 300);
+      return;
+    }
     if (code === 3) {                   // 编码器自己要求重启（分辨率变了）
       setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 300);
       return;
@@ -2896,12 +3042,21 @@ function h264Start() {
     S2.codecFallback = false;
     S2.profile = null;
   }
+  // 2026-11-21：每次起编码器前**先探一次适配器**（缓存 30 秒，纯枚举、不打搅桌面复制）。
+  // 后面的 "用 nvenc 还是 mf" 全靠它；探测失败就按老路试（known=false 不禁用 nvenc）。
+  try { h264NvencProbe(true); } catch { }
   // 2026-11-08：桌面复制不可用（虚拟机等）时不要再起 ffmpeg，否则会无限秒退重试
   if (h264TemporarilyUnavailable()) {
-    // 2026-11-20：不再直接放弃 —— 设备能抓到画面（capture.exe 走 GDI）就还有救：
-    // 改走"管道喂帧"链路，绕开 ddagrab/DXGI 依赖。真抓不到时才按原逻辑放弃。
-    if (h264PipeCaptureAllowed()) return h264StartScreenGdi();
-    h264.lastError = H264_REASON; return;
+    // 2026-11-21【混合显卡例外】：ffmpeg 的 ddagrab 按**默认适配器**取输出，在混合模式下必然失败，
+    // 会把这条路标记成"不可用"并一路进 GDI 兜底 —— 但 mf-dual 自己会找"有桌面的那块适配器"，
+    // 必须让它先试（否则混合显卡用户永远停在 20fps 的 GDI 上）。
+    const __adG = h264AdapterState();
+    if (!__adG.optimus) {
+      // 2026-11-20：不再直接放弃 —— 设备能抓到画面（capture.exe 走 GDI）就还有救：
+      // 改走"管道喂帧"链路，绕开 ddagrab/DXGI 依赖。真抓不到时才按原逻辑放弃。
+      if (h264PipeCaptureAllowed()) return h264StartScreenGdi();
+      h264.lastError = H264_REASON; return;
+    }
   }
   if (h264.stopTimer) { clearTimeout(h264.stopTimer); h264.stopTimer = null; }
   if (H264_WIN > 0) return h264StartWindow();
@@ -10537,6 +10692,10 @@ async function handler(req, res) {
       ffEncoder: H264_ENCODER,
       // 2026-11-20：mf 后端为什么没在用（'' = 正在用；nvenc 优先时也会写明）
       mfWhy: __mfWhy,
+      // 2026-11-21【混合显卡】：为什么在用/不在用某个后端 + 适配器归因（谁在驱动桌面）。
+      // 这条是给"这台机器为什么不用 NVENC"一个可读的答复，不用再去翻日志。
+      backendWhy: h264BackendWhy(__encBackend, __mfWhy),
+      nvencAdapter: h264AdapterJson(),
       // 2026-11-12 HEVC P1：编码器 codec 灰度状态。页面据此决定"这次能不能要 hevc"。
       codec: H264_CODEC,
       codecDefault: H264_CODEC_CFG,

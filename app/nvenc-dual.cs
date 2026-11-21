@@ -27,6 +27,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 class NvEncSpike
 {
@@ -1044,18 +1045,191 @@ class NvEncSpike
     // =====================================================================
     //  共享初始化
     // =====================================================================
+    // 2026-11-21【A 的落地 · 跨适配器"两全其美"】退出码（服务端 screen-server.mjs 据此选后端）：
+    //   4 = 机器上有 NVIDIA 卡，但桌面输出挂在**别的适配器**上（Optimus / 混合显卡）。
+    //       NVENC 只能编 NVIDIA 显存里的帧；跨适配器共享纹理在 D3D11 的资源 misc 标志里**没有**
+    //       对应项（D3D12 才有 ALLOW_CROSS_ADAPTER / SHARED_CROSS_ADAPTER）。所以这不是
+    //       "这台机器不行"，而是"这个后端不行"：上层应改用 bin\mf-dual.exe —— 在**驱动桌面的
+    //       那块卡**上做硬件编码，只需要一次 NV12 回读，不需要跨适配器。
+    //   5 = 一个桌面输出都拿不到（虚拟机 / 远程会话 / 锁屏）—— mf 同样没戏，上层走 GDI 兜底。
+    //   6 = DXGI 通了但 NVENC 初始化失败（驱动 / 会话 / 资源）。
+    const int EXIT_NO_NVIDIA_DESKTOP = 4;
+    const int EXIT_NO_DESKTOP = 5;
+    const int EXIT_ENC_FAIL = 6;
+
+    static bool forceNonNvidia = false;         // 仅测试：把 NVIDIA 适配器当成"非 NVIDIA"，用来在本机复现混合显卡路径
+    static bool sawNvidiaAdapter = false;       // 机器里存在 NVIDIA 适配器
+    static bool sawOtherDesktopOutput = false;  // 有非 NVIDIA 适配器在驱动桌面（= 真混合显卡）
+
+    static bool HasArg(string name)
+    {
+        if (s_args == null) return false;
+        foreach (var a in s_args) if (a == name) return true;
+        return false;
+    }
+
+    class AdInfo
+    {
+        public int idx, vendor, outputs, deskW, deskH;
+        public string name = "";
+        public bool nvidia;
+        public bool ownsDesktop { get { return deskW > 0 && deskH > 0; } }
+    }
+
+    // 枚举所有适配器 + 每块适配器的"桌面区域"。只查描述，**不建 device、不复制**
+    // （DuplicateOutput 是单消费者，探测时绝不能去抢生产的桌面复制）。
+    static List<AdInfo> EnumAdapters()
+    {
+        var list = new List<AdInfo>();
+        try
+        {
+            using (var factory = new SharpDX.DXGI.Factory1())
+            {
+                int n = factory.GetAdapterCount1();
+                for (int i = 0; i < n; i++)
+                {
+                    try
+                    {
+                        using (var ad = factory.GetAdapter1(i))
+                        {
+                            var d = ad.Description;
+                            var ai = new AdInfo();
+                            ai.idx = i;
+                            ai.vendor = d.VendorId;
+                            ai.name = (d.Description ?? "").Trim();
+                            ai.nvidia = (d.VendorId == 0x10DE);
+                            try { ai.outputs = ad.GetOutputCount(); } catch { }
+                            // 没接显示器的输出 DesktopBounds 是 0；取面积最大的那个当"这块卡上的桌面"。
+                            // （这个 SharpDX 版本的 OutputDescription 没有 AttachedToDesktop。）
+                            for (int oi = 0; oi < ai.outputs; oi++)
+                            {
+                                try
+                                {
+                                    using (var o = ad.GetOutput(oi))
+                                    {
+                                        var od = o.Description;
+                                        int w = od.DesktopBounds.Right - od.DesktopBounds.Left;
+                                        int h = od.DesktopBounds.Bottom - od.DesktopBounds.Top;
+                                        if (w > 0 && h > 0 && w * h > ai.deskW * ai.deskH) { ai.deskW = w; ai.deskH = h; }
+                                    }
+                                }
+                                catch { }
+                            }
+                            list.Add(ai);
+                        }
+                    }
+                    catch (Exception ex) { Console.Error.WriteLine("dxgi enum adapter " + i + ": " + ex.Message); }
+                }
+            }
+        }
+        catch (Exception ex) { Console.Error.WriteLine("dxgi enum failed: " + ex.Message); }
+        return list;
+    }
+
+    static int VendorOf(SharpDX.Direct3D11.Device dv)
+    {
+        try
+        {
+            using (var d = dv.QueryInterface<SharpDX.DXGI.Device>())
+            using (var a = d.Adapter) return a.Description.VendorId;
+        }
+        catch { return 0; }
+    }
+
+    // 2026-11-21：--probe 只回答一个问题「谁在驱动桌面」，不复制、不建 NVENC 会话。
+    // 输出**一行 JSON 到 stdout**（调用方也用它做"这台机器该用哪个后端"的判定）：
+    //   nvidia=true + nvidiaOwnsDesktop=false + desktop!=null  → 混合显卡，NVENC 用不了 → 走 mf-dual
+    static int ProbeMode()
+    {
+        var ads = EnumAdapters();
+        bool nvidiaPresent = false, nvidiaOwnsDesktop = false;
+        string desktopJson = "null";
+        var sb = new StringBuilder();
+        foreach (var a in ads)
+        {
+            if (a.nvidia) nvidiaPresent = true;
+            // forceNonNvidia 只影响"谁算桌面主人"，不影响 nvidiaPresent（用来在本机模拟混合显卡）
+            bool nvForDesktop = a.nvidia && !forceNonNvidia;
+            if (a.ownsDesktop && nvForDesktop) nvidiaOwnsDesktop = true;
+            if (a.ownsDesktop)
+            {
+                desktopJson = "{\"idx\":" + a.idx + ",\"vendor\":\"0x" + a.vendor.ToString("x4") + "\",\"name\":\""
+                    + JsonStr(a.name) + "\",\"w\":" + a.deskW + ",\"h\":" + a.deskH + "}";
+            }
+            if (sb.Length > 0) sb.Append(',');
+            sb.Append("{\"idx\":").Append(a.idx)
+              .Append(",\"vendor\":\"0x").Append(a.vendor.ToString("x4")).Append('"')
+              .Append(",\"name\":\"").Append(JsonStr(a.name)).Append('"')
+              .Append(",\"nvidia\":").Append(a.nvidia ? "true" : "false")
+              .Append(",\"outputs\":").Append(a.outputs)
+              .Append(",\"desktopW\":").Append(a.deskW)
+              .Append(",\"desktopH\":").Append(a.deskH)
+              .Append('}');
+        }
+        // adapters 为空 = 枚举失败 / 没有适配器 → 上层按"不知道"处理（宁可按老路试一次），
+        // 绝不能因为探测失败就永久禁用 nvenc。
+        string json = "{\"probe\":1"
+            + ",\"fakeNoNvidia\":" + (forceNonNvidia ? "true" : "false")
+            + ",\"nvidia\":" + (nvidiaPresent ? "true" : "false")
+            + ",\"nvidiaOwnsDesktop\":" + (nvidiaOwnsDesktop ? "true" : "false")
+            + ",\"desktop\":" + desktopJson
+            + ",\"adapters\":[" + sb + "]}";
+        Console.Out.WriteLine(json);
+        Console.Out.Flush();
+        return 0;
+    }
+
+    static string JsonStr(string s)
+    {
+        if (s == null) return "";
+        var sb = new StringBuilder();
+        foreach (char c in s)
+        {
+            if (c == '\\' || c == '"') sb.Append('\\').Append(c);
+            else if (c < 0x20) sb.Append(' ');
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    static int ExitNoDesktopOrMismatch()
+    {
+        // 有 NVIDIA 卡 + 桌面挂在别的卡上 = 真混合显卡（Optimus）→ 让上层改走核显硬编（mf）
+        if (sawNvidiaAdapter && sawOtherDesktopOutput) return EXIT_NO_NVIDIA_DESKTOP;
+        return EXIT_NO_DESKTOP;
+    }
+
     static bool InitDxgi()
     {
         // 2026-11-21【Optimus/双显卡】：默认适配器不一定是"驱动桌面输出的那块"。
         // 实测：i7-9750H + GTX 1660Ti 笔记本，桌面挂在 Intel 核显上，而 D3D11 默认给 dGPU，
         // 于是 GetOutput(0)/DuplicateOutput 失败（ffmpeg 侧报 Selected output not supported）。
-        // 做法：先按原逻辑试默认适配器；失败则枚举所有适配器的所有输出，
-        // 找 AttachedToDesktop=true 的那个，用**它所属的适配器**建 device 再复制。
+        // 做法：先按原逻辑试默认适配器（**但必须先验厂商**），失败则枚举所有适配器，
+        // 找有桌面的那个，用**它所属的适配器**建 device 再复制。
+        forceNonNvidia = HasArg("--force-nonNvidia");
+        var ads = EnumAdapters();
+        foreach (var a in ads)
+        {
+            if (a.nvidia) sawNvidiaAdapter = true;
+            if (a.ownsDesktop && !(a.nvidia && !forceNonNvidia)) sawOtherDesktopOutput = true;
+            Console.WriteLine("dxgi: 适配器 [" + a.idx + "] " + a.name + " vendor=0x" + a.vendor.ToString("x4")
+                + " outputs=" + a.outputs + (a.ownsDesktop ? (" 桌面 " + a.deskW + "x" + a.deskH) : " 无桌面"));
+        }
+
         try
         {
             dev = new SharpDX.Direct3D11.Device(SharpDX.Direct3D.DriverType.Hardware, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
-            if (TryDuplicateOn(dev)) { Console.WriteLine("dxgi ok " + srcW + "x" + srcH); return true; }
-            Console.WriteLine("dxgi: 默认适配器拿不到桌面复制，开始枚举（Optimus/双显卡）");
+            int dvVendor = VendorOf(dev);
+            // 2026-11-21【关键边界·补洞】：原来这里直接 TryDuplicateOn，不看厂商。
+            // 若默认适配器恰好是核显（不少笔记本就是这样），复制会成功，但后面 NVENC 必然失败
+            // → 用户侧"没画面但能操控"（真机 2026-11-20 事故：OpenEncodeSessionEx rc=15/1）。
+            if (dvVendor == 0x10DE && !forceNonNvidia && TryDuplicateOn(dev))
+            {
+                Console.WriteLine("dxgi ok " + srcW + "x" + srcH);
+                return true;
+            }
+            Console.WriteLine("dxgi: 默认适配器 vendor=0x" + dvVendor.ToString("x4")
+                + " 不可用（NVENC 要求 NVIDIA 且能复制桌面），开始枚举（Optimus/双显卡）");
             try { dev.Dispose(); } catch { }
             dev = null;
         }
@@ -1065,45 +1239,35 @@ class NvEncSpike
         {
             using (var factory = new SharpDX.DXGI.Factory1())
             {
-                int n = factory.GetAdapterCount1();
-                for (int ai = 0; ai < n; ai++)
+                foreach (var ai in ads)
                 {
-                    using (var ad = factory.GetAdapter1(ai))
+                    if (!ai.ownsDesktop) continue;      // 没接显示器的适配器不可能复制出桌面
+                    try
                     {
-                        int oc = ad.GetOutputCount();
-                        for (int oi = 0; oi < oc; oi++)
+                        using (var ad = factory.GetAdapter1(ai.idx))
                         {
-                            using (var o = ad.GetOutput(oi))
+                            // 2026-11-21【关键边界】：NVENC 只能跑在 NVIDIA 适配器上。
+                            // 桌面挂在 Intel/AMD 核显上时 DuplicateOutput 会成功，但之后的
+                            // NVENC 初始化必然失败 —— 与其反复重试，不如直接判失败，
+                            // 让上层换后端（混合显卡 → mf-dual；其它 → GDI 兜底）。
+                            int vendorId = ad.Description.VendorId;
+                            if (vendorId != 0x10DE || forceNonNvidia)
                             {
-                                var od = o.Description;
-                                // 这个 SharpDX 版本的 OutputDescription 没有 AttachedToDesktop，
-                                // 用"桌面区域宽高 > 0"当判据（没接显示器的输出是 0）。
-                                if ((od.DesktopBounds.Right - od.DesktopBounds.Left) <= 0) continue;
-                                try
-                                {
-                                    // 2026-11-21【关键边界】：NVENC 只能跑在 NVIDIA 适配器上。
-                                    // 如果桌面输出挂在 Intel/AMD 核显上，DuplicateOutput 会成功，但
-                                    // 之后的 NVENC 初始化必然失败 —— 与其反复重试，不如直接判失败，
-                                    // 让上层走 GDI 兜底（h264StartScreenGdi，约 20fps 但能用）。
-                                    int vendorId = ad.Description.VendorId;
-                                    if (vendorId != 0x10DE)
-                                    {
-                                        Console.WriteLine("dxgi: 桌面挂在非 NVIDIA 适配器(vendor=0x" + vendorId.ToString("X") + ")，跳过（NVENC 用不了）");
-                                        continue;
-                                    }
-                                    var d2 = new SharpDX.Direct3D11.Device(ad, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
-                                    if (TryDuplicateOn(d2))
-                                    {
-                                        dev = d2;
-                                        Console.WriteLine("dxgi ok (adapter " + ai + " output " + oi + ") " + srcW + "x" + srcH);
-                                        return true;
-                                    }
-                                    d2.Dispose();
-                                }
-                                catch (Exception ex2) { Console.WriteLine("dxgi adapter " + ai + " output " + oi + " failed: " + ex2.Message); }
+                                Console.WriteLine("dxgi: 桌面挂在非 NVIDIA 适配器(vendor=0x" + vendorId.ToString("x4")
+                                    + ")，跳过（NVENC 用不了）");
+                                continue;
                             }
+                            var d2 = new SharpDX.Direct3D11.Device(ad, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
+                            if (TryDuplicateOn(d2))
+                            {
+                                dev = d2;
+                                Console.WriteLine("dxgi ok (adapter " + ai.idx + ") " + srcW + "x" + srcH);
+                                return true;
+                            }
+                            d2.Dispose();
                         }
                     }
+                    catch (Exception ex2) { Console.WriteLine("dxgi adapter " + ai.idx + " failed: " + ex2.Message); }
                 }
             }
         }
@@ -1236,9 +1400,18 @@ class NvEncSpike
     // =====================================================================
     //  Main
     // =====================================================================
-    static void Main(string[] args)
+    static int Main(string[] args)
     {
         s_args = args;
+        // 2026-11-21：--probe 只枚举适配器、输出一行 JSON，不抓屏、不建会话。
+        // 必须在 Console.SetOut(Console.Error) 之前返回 —— 它要往真正的 stdout 写。
+        // DPI 感知要在探测**之前**设：不设的话 DesktopBounds 会被 DPI 虚拟化（实测 2560x1600 报成 1707x1067）。
+        forceNonNvidia = HasArg("--force-nonNvidia")
+            // 仅测试钩子：让 --probe 在"这台机器其实有 NVIDIA 驱动桌面"的情况下也报混合显卡，
+            // 用来验证服务端的后端分流（生产环境永远不设这个环境变量）。
+            || Environment.GetEnvironmentVariable("PA_PROBE_FORCE_NON_NVIDIA") == "1";
+        try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
+        if (HasArg("--probe")) return ProbeMode();
         // 参数：0=out(ws) 1=w1 2=h1 3=seconds 4=fps1 5=kbps1 6=codec 7=rc 8=ws  [9=dual 10=w2 11=h2 12=fps2 13=kbps2]
         int w1 = args.Length > 1 ? int.Parse(args[1]) : 1920;
         int h1 = args.Length > 2 ? int.Parse(args[2]) : 1200;
@@ -1252,11 +1425,12 @@ class NvEncSpike
 
         try { timeBeginPeriod(1); } catch { }
         try { Console.SetOut(Console.Error); } catch { }   // stdout 只放二进制协议，日志走 stderr
-        try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
+        // （DPI 感知已在 Main 开头设过；这里不再重复。）
 
-        if (!InitDxgi()) { Console.Error.WriteLine("FAIL: dxgi"); return; }
-        if (!InitShared()) { Console.Error.WriteLine("FAIL: videoproc"); return; }
-        if (!LoadNvenc()) return;
+        // 2026-11-21：失败必须带**可区分**的退出码 —— 服务端靠它决定"换后端"还是"重试"。
+        if (!InitDxgi()) { Console.Error.WriteLine("FAIL: dxgi"); return ExitNoDesktopOrMismatch(); }
+        if (!InitShared()) { Console.Error.WriteLine("FAIL: videoproc"); return EXIT_ENC_FAIL; }
+        if (!LoadNvenc()) return EXIT_ENC_FAIL;
 
         var encs = new List<Enc>();
         // 2026-11-19：源裁剪矩形用**具名参数** --crop=L,T,W,H（缺省/0 = 不裁，保持老行为）。
@@ -1306,7 +1480,7 @@ class NvEncSpike
                     break;
                 }
                 Console.Error.WriteLine("FAIL: init stream " + e.idx);
-                return;
+                return EXIT_ENC_FAIL;
             }
         }
         StartControlReader(encs);
@@ -1454,6 +1628,7 @@ class NvEncSpike
             try { if (e.session != IntPtr.Zero && fDestroy != null) fDestroy(e.session); } catch { }
         }
         Console.Error.WriteLine("PASS: 编码结束");
+        return 0;
     }
 
     static void Zero(IntPtr p, int n)
