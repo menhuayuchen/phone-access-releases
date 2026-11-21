@@ -2457,7 +2457,10 @@ function h264NativeWanted() {
   if (!H264_ENABLED) return false;
   // 2026-11-17（体检）：连续起不来就冷却 2 分钟，避免和 ffmpeg 抢同一块桌面复制反复抖动
   try { if (h264.nativeDownUntil && Date.now() < h264.nativeDownUntil) return false; } catch { }
-  if (H264_CODEC !== 'hevc') return false;
+  // 2026-11-22：**不再把 H.264 设备推去 ffmpeg**。实测 nvenc.exe 主路编 H.264 完全没问题
+  // （`x 1280 800 5 60 8000 h264 vbr ws` → h264-init avc1.640028、2.7MB 帧正常；双路的第二路
+  // 本来就一直在编 h264）。以前这里只放 hevc，于是"单台设备只收 h264 → 主路切 h264 → 原生被门禁挡掉
+  // → ffmpeg 的 CPU hwdownload+scale 那条路"——用户体感就是"ff 下延迟和跟手明显不如 nvenc"。
   if (H264_ENCODER !== 'nvenc') return false;
   if (!fileExists(NATIVE_ENC_EXE)) return false;
   try { if (!(cfgH264 && cfgH264.nativeEncoder === true)) return false; } catch { return false; }
@@ -3363,7 +3366,7 @@ function h264Start() {
           H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
         }
       } catch { }
-      const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), 'hevc',
+      const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), String(H264_CODEC),
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
       // 2026-11-17（两路）：同一进程再开一路编码（不同分辨率/帧率），帧在同一条 stdout 上打 stream 标签
       const __dualNat = h264NativeDualOn();
@@ -3864,11 +3867,21 @@ function h264Ensure(wantCodec, force) {
 // 铁律：**侧车会话的 codec 必须等于编码器实际产出的 codec**，否则就是 hvc1 里塞 H.264 帧，
 // 表现为黑屏而且不报错。所以这里等 fMP4 的初始化段（moov）出来，以它里面的 sample entry 为准。
 async function offerSessionCodec(desired) {
+  // 2026-11-22（http 黑屏重连的真因之一）：原来等的是"**任意** init"，于是编码器还在 HEVC 时
+  // 会把**旧的 HEVC init** 当成结果，给一个"只要 H.264"的客户端建了 HEVC 会话 ——
+  // 浏览器必拒（codec is not supported by remote）→ 页面重试 → 看起来就是黑屏重连。
+  // 现在只认**目标 codec** 的 init：要 h264 就等 avc1，要 hevc 就等 hvc1/hev1。
+  const _wantH264Init = String(desired) === 'h264';
+  const _initOk = (x) => {
+    if (!x) return false;
+    const c = String(x.codec || '');
+    if (_wantH264Init) return /^avc1/i.test(c) || String(x.kind || '') === 'h264';
+    return /^(hvc1|hev1)/i.test(c) || String(x.kind || '') === 'hevc';
+  };
   const waitInit = async (ms) => {
     const t0 = Date.now();
     for (;;) {
-      const ii = h264.initInfo;
-      if (ii) return ii;
+      if (_initOk(h264.initInfo)) return h264.initInfo;
       if (Date.now() - t0 >= ms) return null;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -3918,7 +3931,9 @@ async function offerSessionCodec(desired) {
   h264.offerPending = (h264.offerPending | 0) + 1;
   let ii = null;
   try {
-    try { h264Ensure(desired, noOtherViewer); } catch { }
+    // __allowH264Switch 已经确认"没有别的观众"，这时必须 force —— 否则 h264Ensure 里那条用
+    // **5 秒轮询的** rtc264Status.sessions 做的守卫会把刚断开的自己也数进去 → 拒绝切换 → 又回到 HEVC。
+    try { h264Ensure(desired, noOtherViewer || __allowH264Switch); } catch { }
     // 切 codec 要 kill+重启 ffmpeg，耗时长一些；同 codec 只要等第一段 moov。
     ii = await waitInit(needSwitch ? 5000 : 2500);
   } finally {
@@ -3926,6 +3941,12 @@ async function offerSessionCodec(desired) {
   }
   if (!ii) {
     return { error: (h264.proc || h264.killPending) ? 'codec-init-timeout' : 'encoder-unavailable' };
+  }
+  // 要 H.264 却只拿到 HEVC：宁可回 409 让页面立刻重试，也不要建一个"必被浏览器拒绝"的会话
+  // （拒绝后页面要黑屏等超时才重连，用户看到的就是每十几秒黑一次）。
+  if (_wantH264Init && String(ii.kind || '') === 'hevc') {
+    console.log('rtc264: [codec-mismatch] 要 h264 但编码器还是 hevc → 回 409 让页面重试（不建必失败的会话）');
+    return { error: 'codec-mismatch', status: 409, reason: 'want-h264-got-hevc' };
   }
   if (ii.kind === 'hevc') {
     if (!ii.sprop) return { error: 'hevc-sprop-missing' };
