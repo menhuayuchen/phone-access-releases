@@ -713,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.50';
+  const PA_PAGE_VER = '2026-11-21.52';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -6493,6 +6493,39 @@ cmdtext.addEventListener('keydown', (e) => {
 window.__paGameMouse = window.__paGameMouse || { on: false, last: { x: 0, y: 0 }, sens: 1.6, stat: { n: 0, dx: 0, dy: 0 } };
 try { if (localStorage.getItem('paGameMouse') === '1') window.__paGameMouse.on = true; } catch (e) { }
 function paGameOn() { try { return !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e) { return false; } }
+// 2026-11-21：游戏鼠标的"低延迟档"切换（页面侧，只改本机请求）
+function paGameQuality(on) {
+  try {
+    var K = 'paGameQualitySaved';
+    if (on) {
+      // 先记下当前档位（用于关闭时恢复）
+      fetch('/h264-quality?k=' + encodeURIComponent(KEY)).then(function (r) { return r.json(); }).then(function (j) {
+        try {
+          if (j && j.width && !localStorage.getItem(K)) {
+            localStorage.setItem(K, JSON.stringify({ w: j.width, fps: j.fps, kbps: j.kbps }));
+          }
+        } catch (e) { }
+        // 低延迟档：1920 宽 + 90fps + 25M 上限（运动画面帧更小）
+        var body = { width: 1920, fps: 90, kbps: 25000, auto: false, persist: false, client: (typeof paClientId === 'function' ? paClientId() : '') };
+        return fetch('/h264-quality?k=' + encodeURIComponent(KEY), {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+        });
+      }).catch(function () { });
+    } else {
+      var raw = localStorage.getItem(K);
+      if (!raw) return;
+      var s = null;
+      try { s = JSON.parse(raw); } catch (e) { s = null; }
+      localStorage.removeItem(K);
+      if (!s || !s.w) return;
+      var body2 = { width: s.w, fps: s.fps || 90, kbps: s.kbps || 0, auto: false, persist: false, client: (typeof paClientId === 'function' ? paClientId() : '') };
+      fetch('/h264-quality?k=' + encodeURIComponent(KEY), {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body2)
+      }).catch(function () { });
+    }
+  } catch (e) { }
+}
+window.__paGameQuality = paGameQuality;   // 挂 window：抽屉那段在另一个 script 块，直接调会 ReferenceError（静默）
 function paGameSens() { try { return Math.max(0.2, Math.min(5, Number(window.__paGameMouse.sens) || 1.6)); } catch (e) { return 1.6; } }
 
 // ---- 输入：坐标换算 --------------------------------------------------------
@@ -12946,10 +12979,15 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
             if (!(window.__paExp && window.__paExp.real)) {
               setNote('游戏鼠标需要「电脑真实光标」：设置 → 外观 → 光标显示 里选「电脑真实光标」', 5200);
             } else {
-              setNote('游戏鼠标已开：拖动=转视角（电脑真实光标）· 点=左键 · 长按=右键 · 两指=滚轮', 3200);
+              // 2026-11-21（用户要求：剧烈运动时别卡）：开游戏鼠标时自动切到"低延迟档"。
+              // 分辨率降一档 → 每帧像素少约 35% → 剧烈运动时帧不容易顶满 96KB 发送队列 → 延迟明显低。
+              // 关掉游戏鼠标会自动恢复原来的档位（记在 localStorage）。只影响本机请求，不动别人的会话。
+              try { (window.__paGameQuality || paGameQuality)(true); } catch (e3) { }
+              setNote('游戏鼠标已开：拖动=转视角（电脑真实光标）· 已自动切到低延迟档 1920×1200@90（关掉会恢复）', 4200);
             }
           } else {
-            setNote('游戏鼠标已关闭（恢复触摸语义）', 2200);
+            try { (window.__paGameQuality || paGameQuality)(false); } catch (e4) { }
+            setNote('游戏鼠标已关闭（恢复触摸语义与原来的画质档位）', 2600);
           }
         } catch (er2) { }
       });
@@ -12970,7 +13008,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.50';
+export const PAGE_VER = '2026-11-21.52';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
