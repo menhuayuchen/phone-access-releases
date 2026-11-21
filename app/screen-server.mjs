@@ -1343,8 +1343,45 @@ let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数�
 // 2026-11-19：**gap 要按流分开计**。以前只有一个全局计数，第二路的设备一卡，
 // 主路的 ABR 会跟着降码率 —— 这正是"第二路影响主路"的耦合点。
 let h264WsGap1 = 0;           // 主路（stream=1）的 gap 次数
+// 2026-11-21（用户实测「切网恢复后 0.5 秒正常、接着 2 秒走调」）：
+// 观众全部走光时 ABR 会被 reset；重连后从 70%（比如 21Mbps）重新起步 → 刚恢复的链路立刻被打崩，
+// 服务端成批丢音频块（实测一次 250 块 ≈ 2.5 秒）→ 客户端不停 reset/裁样 → 听感就是「走调」。
+// 所以记住 5 分钟内收敛到的码率，重连直接沿用（不再重新撞一次）。
+let abrKeepKbps = 0, abrKeepAt = 0;
 let h264WsGap2 = 0;           // 第二路（stream=2）的 gap 次数
 let h264WsKeyReqAt = 0;       // 上次向编码器请求 IDR 的时刻（限频用）
+
+// 2026-11-21（用户实测「画面恢复后声音走调 2 秒」）：**音频是链路的哨兵** —— 视频能把
+// 96KB 发送队列堆满，音频只要 1.5Mbps 都过不去就说明链路真的满了。原来要等 ABR 的 5 秒窗口
+// 才反应，这 5 秒里服务端会成批丢音频块（实测一次 250 块 ≈ 2.5 秒）→ 客户端不停 reset = 走调。
+// 这里加一条**独立的 1 秒紧急通道**：一个窗口内音频块被丢 ≥5 个 → 立刻压 30%（限流 2 秒一次）。
+let abrSosAt = 0, abrAudioSeen = 0;
+try {
+  setInterval(function () {
+    try {
+      if (!h264.proc || !h264.proc.__native) { abrAudioSeen = audioDropChunks; return; }
+      if (!h264AnyViewer()) { abrAudioSeen = audioDropChunks; return; }
+      const dA = Math.max(0, audioDropChunks - abrAudioSeen);
+      abrAudioSeen = audioDropChunks;
+      if (dA < 5) return;
+      const nowS = Date.now();
+      if (nowS - abrSosAt < 2000) return;
+      abrSosAt = nowS;
+      const ceilS = Math.max(3000, Number(H264_KBPS) || 0);
+      const floorS = Math.max(2000, Math.min(4000, Math.round(ceilS * 0.1)));
+      const curS = Math.max(floorS, Number(ABR.kbps) || ceilS);
+      const nextS = Math.max(floorS, Math.round(curS * 0.7));
+      if (nextS >= curS) return;
+      ABR.kbps = nextS; ABR.soft = nextS; ABR.softAt = nowS;
+      if (h264.proc.__mf) {
+        /* mf-dual 不认热改，只记录 */
+      } else {
+        try { h264.proc.stdin.write(JSON.stringify({ kbps: nextS, fps: H264_FPS }) + "\n"); } catch (e) { }
+      }
+      try { console.log("h264: [abr] 音频成批被丢（1 秒内 " + dA + " 块）→ 紧急压到 " + nextS + "kbps"); } catch (e) { }
+    } catch (e) { }
+  }, 1000);
+} catch (e) { }
 
 function h264WsNeedKey(ws) {
   try {
@@ -1489,6 +1526,15 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       // 既不会做"会话结束的带宽判定"，也不会 h264AbrReset()（状态一直留着，下次连上还接着算）。
       if (!h264AnyViewer()) {
         try { bwCapSessionEnd(ABR); } catch { }
+        // 2026-11-21：走之前记住"刚才稳定在多少"，重连时从这里起步（见下面 init 分支）
+        // 2026-11-21：用**最近 10 个样本的中位数**而不是当前值 —— 峰值（30M）会把刚恢复的链路立刻打崩，
+        // 中位数反映的是"这段时间实际稳定在多少"。
+        try {
+          const _s = Array.isArray(ABR.samples) ? ABR.samples.slice(-10).filter(function (x) { return Number(x) > 0; }) : [];
+          let _keep = Number(ABR.kbps) || 0;
+          if (_s.length >= 3) { _s.sort(function (a, b) { return a - b; }); _keep = _s[Math.floor(_s.length / 2)]; }
+          if (_keep > 0) { abrKeepKbps = _keep; abrKeepAt = Date.now(); }
+        } catch { }
         h264AbrReset();
         return;
       }
@@ -1531,7 +1577,11 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
         // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
         // 用户会先撞一次卡顿才看到降档。先给 70%，稳了 15 秒后就自己爬上去。
-        apply(ceiling * 0.7, '缓启动（起步 70%，稳定后升满）');
+        // 2026-11-21：断线重连**沿用上次收敛码率**（5 分钟内有效），不要又从 70% 重新撞墙 ——
+        // 每次重连都按 21Mbps 起步的话，刚恢复的链路会被立刻打崩，音频首当其冲（成批丢块）。
+        const keepFresh = abrKeepKbps > 0 && (Date.now() - abrKeepAt) < 300000;
+        const startKbps = keepFresh ? Math.min(ceiling, Math.max(floor, abrKeepKbps)) : ceiling * 0.7;
+        apply(startKbps, keepFresh ? ('断线重连：沿用上次收敛码率 ' + Math.round(startKbps) + 'kbps（5 分钟内有效）') : '缓启动（起步 70%，稳定后升满）');
         return;
       }
       if (now - ABR.at < 5000) return;
