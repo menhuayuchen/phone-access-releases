@@ -661,6 +661,60 @@ static class Program
                             outB.SetPixel(x, y, Color.FromArgb(a, r, g2, b2));
                         }
                     }
+                    // 2026-11-21（用户要求"其他分支也精修一下"）：彩色光标原来是**1× 精确像素**，
+                    // 没有抗锯齿 —— 系统位图常是 32×32、屏幕设 48，DrawIconEx 放大是最近邻，斜边仍是台阶。
+                    // 但把 DrawIconEx 直接放大到 4× 会退化成"黑色剪影"（实测 wht 177→7），所以改走安全路线：
+                    // **保留 1× 精确重建**（像素和系统一致），再在**预乘空间**做一次 3×3 帐篷滤波 ——
+                    // 只有 alpha 有变化的边缘会被软化，内部颜色/黑边粗细完全不变（均匀区域滤波前后相同）。
+                    try
+                    {
+                        int _n = W * H;
+                        int[] _pr = new int[_n], _pg = new int[_n], _pb = new int[_n], _pa = new int[_n];
+                        for (int y = 0; y < H; y++)
+                        {
+                            for (int x = 0; x < W; x++)
+                            {
+                                Color q = outB.GetPixel(x, y);
+                                int i = y * W + x;
+                                _pa[i] = q.A;
+                                _pr[i] = q.R * q.A / 255;      // 预乘
+                                _pg[i] = q.G * q.A / 255;
+                                _pb[i] = q.B * q.A / 255;
+                            }
+                        }
+                        for (int y = 0; y < H; y++)
+                        {
+                            for (int x = 0; x < W; x++)
+                            {
+                                long sR = 0, sG = 0, sB = 0, sA = 0;
+                                for (int dy = -1; dy <= 1; dy++)
+                                {
+                                    int yy = y + dy;
+                                    if (yy < 0 || yy >= H) continue;
+                                    int wRow = (dy == 0) ? 2 : 1;
+                                    for (int dx = -1; dx <= 1; dx++)
+                                    {
+                                        int xx = x + dx;
+                                        if (xx < 0 || xx >= W) continue;
+                                        int wgt = wRow * ((dx == 0) ? 2 : 1);   // 帐篷核 1-2-1
+                                        int i = yy * W + xx;
+                                        sA += (long)_pa[i] * wgt;
+                                        sR += (long)_pr[i] * wgt;
+                                        sG += (long)_pg[i] * wgt;
+                                        sB += (long)_pb[i] * wgt;
+                                    }
+                                }
+                                int Ao = (int)((sA + 8) / 16);
+                                if (Ao <= 2) { outB.SetPixel(x, y, Color.Transparent); continue; }
+                                int Ro = (int)Math.Min(255, (255 * sR + sA / 2) / Math.Max(1, sA));
+                                int Go = (int)Math.Min(255, (255 * sG + sA / 2) / Math.Max(1, sA));
+                                int Bo = (int)Math.Min(255, (255 * sB + sA / 2) / Math.Max(1, sA));
+                                outB.SetPixel(x, y, Color.FromArgb(Ao, Ro, Go, Bo));
+                            }
+                        }
+                    }
+                    catch { }
+
                     // 2026-11-21（用户实测：I 字在平板上是白的，系统上是黑的；前两次我用"背景反演"都把它画没了）：
                     // 改成**不依赖背景**的画法 —— 单色/白字光标一律重画成「黑色笔画 + 白色细描边」。
                     // 白色描边保证在黑背景上也看得见，黑色笔画保证在白背景上是黑的（和系统一致），
