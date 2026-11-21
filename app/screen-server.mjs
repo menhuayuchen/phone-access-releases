@@ -10330,6 +10330,38 @@ async function handler(req, res) {
           }
         } catch { }
       } catch { }
+      // 2026-11-21（规则 B · 用户定的职责分工）：**分辨率只按设备压力变，不按网络/偏好变**。
+      // 自动请求想把宽度降下去（= 降分辨率）时，必须有"这台设备真的解不动"的证据：
+      //   · 本次请求带 devFail（页面亲眼看到 0 帧/解码报错）；
+      //   · 或 90 秒内它的档位记忆因为失败降过档（DEVPROF[cid].lastStepAt / fails > 0）。
+      // 没有证据 → 只接受 fps/kbps，宽度保持当前值（网络抖动靠码率降，不动分辨率）。
+      try {
+        if (m.auto === true && _dpcid && Number(m.width) > 0 && Number(m.width) < Number(H264_W)) {
+          let _devFailNow = (typeof m.devFail === 'string' && m.devFail) ? true : (Number(m.devFail) === 1);
+          let _devEvidence = _devFailNow;
+          if (!_devEvidence) {
+            try {
+              const _p = DEVPROF[String(_dpcid).slice(0, 40)];
+              const _stepAt = _p ? Number(_p.lastStepAt || 0) : 0;
+              const _fails = _p ? Number(_p.fails || 0) : 0;
+              if (_stepAt > 0 && (Date.now() - _stepAt) < 90000) _devEvidence = true;
+              else if (_fails > 0 && _p && Number(_p.at || 0) > 0 && (Date.now() - Number(_p.at)) < 90000) _devEvidence = true;
+            } catch { }
+          }
+          if (!_devEvidence) {
+            if (!h264.__noDevDropLogAt || Date.now() - h264.__noDevDropLogAt > 30000) {
+              h264.__noDevDropLogAt = Date.now();
+              try { console.log('h264: [规则B] 忽略降分辨率请求（无设备压力证据）：' + String(_dpcid).slice(0, 12) + ' 想降到 ' + Number(m.width) + '，保持 ' + H264_W); } catch { }
+            }
+            // 宽度不动 = **不传这个字段**（服务端就保持当前宽度）。
+            // 不能写 H264_W：重启后它可能是配置默认值（实测把 1920 的流推到 2560，平板白扛一档）。
+            try { delete m.width; } catch (e2) { m.width = 0; }
+            if (Number(m.fps) > 0 && Number(m.fps) > Number(H264_FPS)) m.fps = Number(H264_FPS);
+          } else {
+            try { console.log('h264: [规则B] 允许降分辨率（有设备压力证据）：' + String(_dpcid).slice(0, 12) + ' → ' + Number(m.width) + (Number(m.devFail) === 1 ? '（devFail）' : '（档位记忆降过档）')); } catch { }
+          }
+        }
+      } catch { }
       // 2026-11-19（记住原始请求）：下面的夹取会改写 m.fps/m.width，之后就再也拿不到"客户端到底要多少"了。
       // 重连死循环那次就是因为丢了原值，只能一路往下压（90 → 60，而且回不来）。
       const _reqW = Number(m.width) || 0;
