@@ -1769,6 +1769,155 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- 生命周期 / 按键 ----------------
+    /**
+     * 2026-11-21（用户实测：外接键盘在 App 里完全没反应）：**硬件键盘转发**。
+     * 真因：Activity 原来只处理返回键/音量键，其余键交给 super —— WebView 也不会把它们转给 JS，
+     * 于是页面根本收不到 keydown（手指和鼠标都正常，只有键盘死）。这里在 Activity 层拦截，
+     * 映射成 DOM 的 code/key 后注入页面 KeyboardEvent，页面现有的转发逻辑（vkFromCode/keyup/
+     * 长按重复/失焦补 up）原样接管，所以电脑端就是一颗真键盘。
+     * 不碰返回键与音量键（那两个有既有语义）。
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent ev) {
+        try {
+            if (web == null) return super.dispatchKeyEvent(ev);
+            int kc = ev.getKeyCode();
+            if (kc == KeyEvent.KEYCODE_BACK || kc == KeyEvent.KEYCODE_HOME || kc == KeyEvent.KEYCODE_MENU
+                || kc == KeyEvent.KEYCODE_VOLUME_UP || kc == KeyEvent.KEYCODE_VOLUME_DOWN
+                || kc == KeyEvent.KEYCODE_VOLUME_MUTE) {
+                return super.dispatchKeyEvent(ev);   // 既有语义：返回键/音量键走 onKeyDown
+            }
+            String code = domCode(kc);
+            if (code == null) return super.dispatchKeyEvent(ev);   // 认不出的键交回系统
+            String key = domKey(kc, ev);
+            int action = ev.getAction();
+            if (action == KeyEvent.ACTION_DOWN) {
+                if (ev.getRepeatCount() == 0 || !isModifierKey(kc)) injectKey(code, key, ev.getMetaState(), true);
+                return true;
+            }
+            if (action == KeyEvent.ACTION_UP) {
+                injectKey(code, key, ev.getMetaState(), false);
+                return true;
+            }
+        } catch (Throwable ignored) { }
+        return super.dispatchKeyEvent(ev);
+    }
+
+    private static boolean isModifierKey(int kc) {
+        return kc == KeyEvent.KEYCODE_SHIFT_LEFT || kc == KeyEvent.KEYCODE_SHIFT_RIGHT
+            || kc == KeyEvent.KEYCODE_CTRL_LEFT || kc == KeyEvent.KEYCODE_CTRL_RIGHT
+            || kc == KeyEvent.KEYCODE_ALT_LEFT || kc == KeyEvent.KEYCODE_ALT_RIGHT;
+    }
+
+    /** Android keyCode → DOM event.code（页面用它换 Windows 虚拟键码，必须准） */
+    private static String domCode(int kc) {
+        if (kc >= KeyEvent.KEYCODE_A && kc <= KeyEvent.KEYCODE_Z) {
+            return "Key" + (char) ('A' + (kc - KeyEvent.KEYCODE_A));
+        }
+        if (kc >= KeyEvent.KEYCODE_0 && kc <= KeyEvent.KEYCODE_9) {
+            return "Digit" + (kc - KeyEvent.KEYCODE_0);
+        }
+        if (kc >= KeyEvent.KEYCODE_F1 && kc <= KeyEvent.KEYCODE_F12) {
+            return "F" + (1 + (kc - KeyEvent.KEYCODE_F1));
+        }
+        switch (kc) {
+            case KeyEvent.KEYCODE_SPACE: return "Space";
+            case KeyEvent.KEYCODE_ENTER: return "Enter";
+            case KeyEvent.KEYCODE_TAB: return "Tab";
+            case KeyEvent.KEYCODE_ESCAPE: return "Escape";
+            case KeyEvent.KEYCODE_DEL: return "Backspace";
+            case KeyEvent.KEYCODE_FORWARD_DEL: return "Delete";
+            case KeyEvent.KEYCODE_DPAD_UP: return "ArrowUp";
+            case KeyEvent.KEYCODE_DPAD_DOWN: return "ArrowDown";
+            case KeyEvent.KEYCODE_DPAD_LEFT: return "ArrowLeft";
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return "ArrowRight";
+            case KeyEvent.KEYCODE_MOVE_HOME: return "Home";
+            case KeyEvent.KEYCODE_MOVE_END: return "End";
+            case KeyEvent.KEYCODE_PAGE_UP: return "PageUp";
+            case KeyEvent.KEYCODE_PAGE_DOWN: return "PageDown";
+            case KeyEvent.KEYCODE_SHIFT_LEFT: return "ShiftLeft";
+            case KeyEvent.KEYCODE_SHIFT_RIGHT: return "ShiftRight";
+            case KeyEvent.KEYCODE_CTRL_LEFT: return "ControlLeft";
+            case KeyEvent.KEYCODE_CTRL_RIGHT: return "ControlRight";
+            case KeyEvent.KEYCODE_ALT_LEFT: return "AltLeft";
+            case KeyEvent.KEYCODE_ALT_RIGHT: return "AltRight";
+            case KeyEvent.KEYCODE_MINUS: return "Minus";
+            case KeyEvent.KEYCODE_EQUALS: return "Equal";
+            case KeyEvent.KEYCODE_LEFT_BRACKET: return "BracketLeft";
+            case KeyEvent.KEYCODE_RIGHT_BRACKET: return "BracketRight";
+            case KeyEvent.KEYCODE_BACKSLASH: return "Backslash";
+            case KeyEvent.KEYCODE_SEMICOLON: return "Semicolon";
+            case KeyEvent.KEYCODE_APOSTROPHE: return "Quote";
+            case KeyEvent.KEYCODE_GRAVE: return "Backquote";
+            case KeyEvent.KEYCODE_COMMA: return "Comma";
+            case KeyEvent.KEYCODE_PERIOD: return "Period";
+            case KeyEvent.KEYCODE_SLASH: return "Slash";
+            case KeyEvent.KEYCODE_INSERT: return "Insert";
+            case KeyEvent.KEYCODE_CAPS_LOCK: return "CapsLock";
+            default: return null;
+        }
+    }
+
+    /** 给 page 的 e.key（页面在认不出 code 时用它兜底，也用于本机输入框打字） */
+    private static String domKey(int kc, KeyEvent ev) {
+        String code = domCode(kc);
+        if (code == null) return "Unidentified";
+        if (code.startsWith("Key")) return code.substring(3).toLowerCase();
+        if (code.startsWith("Digit")) return code.substring(5);
+        if (code.startsWith("F") && code.length() <= 3) return code;
+        if ("Space".equals(code)) return " ";
+        if ("Minus".equals(code)) return "-";
+        if ("Equal".equals(code)) return "=";
+        if ("BracketLeft".equals(code)) return "[";
+        if ("BracketRight".equals(code)) return "]";
+        if ("Backslash".equals(code)) return "\\";
+        if ("Semicolon".equals(code)) return ";";
+        if ("Quote".equals(code)) return "'";
+        if ("Backquote".equals(code)) return "`";
+        if ("Comma".equals(code)) return ",";
+        if ("Period".equals(code)) return ".";
+        if ("Slash".equals(code)) return "/";
+        if ("ArrowUp".equals(code)) return "ArrowUp";
+        if ("ArrowDown".equals(code)) return "ArrowDown";
+        if ("ArrowLeft".equals(code)) return "ArrowLeft";
+        if ("ArrowRight".equals(code)) return "ArrowRight";
+        if (code.startsWith("Shift")) return "Shift";
+        if (code.startsWith("Control")) return "Control";
+        if (code.startsWith("Alt")) return "Alt";
+        return code;
+    }
+
+    /** 把一次按键注入页面（页面会转发到电脑）。焦点在页面自己的输入框里时，顺手把字符打进去。 */
+    private void injectKey(String code, String key, int metaState, final boolean down) {
+        try {
+            int m = 0;
+            if ((metaState & KeyEvent.META_SHIFT_ON) != 0) m |= 1;
+            if ((metaState & KeyEvent.META_ALT_ON) != 0) m |= 2;
+            if ((metaState & KeyEvent.META_CTRL_ON) != 0) m |= 4096;
+            if ((metaState & KeyEvent.META_META_ON) != 0) m |= 65536;
+            String c = jsStr(code), k = jsStr(key);
+            String js = "(function(c,k,m,d){try{"
+                + "var a=document.activeElement,ed=false;"
+                + "try{ed=!!a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.isContentEditable===true);}catch(e0){}"
+                + "var o={bubbles:true,cancelable:true,code:c,key:k,shiftKey:!!(m&1),ctrlKey:!!(m&4096),altKey:!!(m&2),metaKey:!!(m&65536)};"
+                + "var e=new KeyboardEvent(d?'keydown':'keyup',o);document.dispatchEvent(e);"
+                + "if(d&&ed&&k&&k.length===1){try{document.execCommand('insertText',false,k);}catch(e2){}}"
+                + "}catch(e){}})(" + c + "," + k + "," + m + "," + (down ? "1" : "0") + ")";
+            web.evaluateJavascript(js, null);
+        } catch (Throwable ignored) { }
+    }
+
+    private static String jsStr(String s) {
+        if (s == null) return "''";
+        StringBuilder b = new StringBuilder("'");
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '\\' || ch == '\'') b.append('\\').append(ch);
+            else b.append(ch);
+        }
+        return b.append("'").toString();
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
