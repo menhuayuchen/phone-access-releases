@@ -1214,17 +1214,74 @@ class NvEncSpike
         }
         // adapters 为空 = 枚举失败 / 没有适配器 → 上层按"不知道"处理（宁可按老路试一次），
         // 绝不能因为探测失败就永久禁用 nvenc。
+        // 2026-11-21 夜【ffmpeg 兜底路的 HDR】：探针顺便回答「桌面是不是 HDR」，
+        // 服务端据此决定 ffmpeg 那条路要不要先过 mf-dual.exe --pre（色调映射）。
+        bool probeHdr = false; string probeCs = "?";
+        try { ProbeColorSpace(out probeHdr, out probeCs); } catch { }
         string json = "{\"probe\":1"
             + ",\"fakeNoNvidia\":" + (forceNonNvidia ? "true" : "false")
             + ",\"nvidia\":" + (nvidiaPresent ? "true" : "false")
             + ",\"nvidiaOwnsDesktop\":" + (nvidiaOwnsDesktop ? "true" : "false")
             + ",\"desktop\":" + desktopJson
+            + ",\"desktopHdr\":" + (probeHdr ? "true" : "false")
+            + ",\"desktopColorSpace\":\"" + JsonStr(probeCs) + "\""
             + ",\"adapters\":[" + sb + "]}";
         Console.Out.WriteLine(json);
         Console.Out.Flush();
         return 0;
     }
 
+    // 探针用：读桌面输出的色彩空间，回答「是不是 HDR」（与 mf-dual 的 IsHdrCs 同一判据）。
+    // 自包含地重新枚举一遍适配器 —— 只跑在 --probe 模式，开销可以忽略，
+    // 而且不碰原探针逻辑（那条逻辑关系到后端分流，不许为了个字段去改它）。
+    static void ProbeColorSpace(out bool hdr, out string csName)
+    {
+        hdr = false; csName = "?";
+        SharpDX.DXGI.Factory1 f = null;
+        try
+        {
+            f = new SharpDX.DXGI.Factory1();
+            int n = f.GetAdapterCount1();
+            for (int i = 0; i < n; i++)
+            {
+                SharpDX.DXGI.Adapter1 a = null; SharpDX.DXGI.Output o = null; SharpDX.DXGI.Output1 o1 = null;
+                try
+                {
+                    a = f.GetAdapter1(i);
+                    if (a.GetOutputCount() <= 0) continue;
+                    o = a.GetOutput(0);
+                    o1 = o.QueryInterface<SharpDX.DXGI.Output1>();
+                    string nm; bool h;
+                    ReadCsOf(o1, out h, out nm);
+                    hdr = h; csName = nm;
+                    return;
+                }
+                catch { }
+                finally
+                {
+                    if (o1 != null) { try { o1.Dispose(); } catch { } }
+                    if (o != null) { try { o.Dispose(); } catch { } }
+                    if (a != null) { try { a.Dispose(); } catch { } }
+                }
+            }
+        }
+        finally { if (f != null) { try { f.Dispose(); } catch { } } }
+    }
+
+    static void ReadCsOf(SharpDX.DXGI.Output1 o1, out bool hdr, out string csName)
+    {
+        hdr = false; csName = "?";
+        try
+        {
+            using (var o6 = o1.QueryInterface<SharpDX.DXGI.Output6>())
+            {
+                var cd = o6.Description1.ColorSpace;
+                csName = cd.ToString();
+                hdr = IsHdrCs(cd);
+            }
+        }
+        catch { }
+    }
     static string JsonStr(string s)
     {
         if (s == null) return "";

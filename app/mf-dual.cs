@@ -1909,8 +1909,86 @@ float4 ps_main(VToP i) : SV_Target
     }
 
     // ================================================================ Main
+    // ============================================================================
+    // 2026-11-21 夜【ffmpeg 兜底路的 HDR】--pre <W> <H> <fps>
+    //   ffmpeg 自己抓 ddagrab 时没有 tonemap 滤镜（生产是 7.16MB 精简版，实测无 tonemap/zscale），
+    //   8bit ddagrab 在 HDR 桌面上会削高光。所以把「抓帧 + 软肩/sRGB 色调映射 + 缩放到 NV12」
+    //   放在本进程做，NV12 原始帧直接写 stdout，ffmpeg 用 `-f rawvideo -pix_fmt nv12` 吃。
+    // 体积：0 个新文件（就本 exe 多一个分支）；数据量：1.5B/px，比项目里已有的
+    //   screen-capture.exe → BGRA rawvideo 先例（4B/px）还小 2.7 倍。
+    // 只在这一条兜底路上跑；失败由服务端退回 ddagrab 8bit（fail-open）。
+    private static int PreMode(int w, int h, int fps)
+    {
+        outW = w; outH = h; targetFps = fps;
+        // stdout 只许放 NV12 二进制；所有日志一律走 stderr（与 ws 模式同一规则）
+        try { Console.SetOut(Console.Error); } catch { }
+        try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
+        try { timeBeginPeriod(1); } catch { }
+        L("=== mf-dual --pre：DXGI -> tonemap(HDR) -> VideoProcessor(NV12) -> stdout ===");
+        L("目标 " + outW + "x" + outH + "@" + targetFps + "  NV12 raw（无帧头，ffmpeg -f rawvideo 吃）");
+
+        if (!InitDxgi()) { L("!! DXGI/DuplicateOutput 初始化失败"); return 3; }
+        if (!InitVideoProc()) { L("!! VideoProcessor 初始化失败"); return 4; }
+        L("[pre] ready  src=" + srcW + "x" + srcH + " -> " + outW + "x" + outH
+          + "  srcHdr=" + srcHdr + "  NVENC 不参与（本模式只用 D3D11）");
+
+        int size = outW * outH * 3 / 2;
+        IntPtr buf = Marshal.AllocHGlobal(size);
+        byte[] arr = new byte[size];
+        var so = Console.OpenStandardOutput();
+        var sw = Stopwatch.StartNew();
+        long nextDue = 0, frames = 0, grabFail = 0, pipeErr = 0;
+        try
+        {
+            while (true)
+            {
+                long now = sw.ElapsedMilliseconds;
+                if (nextDue > now)
+                {
+                    long wait = nextDue - now;
+                    System.Threading.Thread.Sleep((int)Math.Min(5, wait));
+                    continue;
+                }
+                nextDue += Math.Max(1, 1000 / Math.Max(1, targetFps));
+
+                string err;
+                // 抓到新帧才做 VP；桌面没变化时 nv12Tex 里仍是上次的内容，直接复用（与 ws 模式一致）
+                if (!GrabAndBlit(0, out err)) { if (err != null && grabFail++ < 3) L("[pre] grab: " + err); }
+                // 单槽立即回读（这条兜底路上不追极限，先要正确）
+                StageCopy(0);
+                int rp, copied;
+                DownloadFrom(0, buf, out rp, out copied);
+                if (copied <= 0) { L("[pre] 回读 0 字节，跳过本帧"); continue; }
+                Marshal.Copy(buf, arr, 0, copied);
+                so.Write(arr, 0, copied);
+                so.Flush();
+                frames++;
+                if ((frames % 600) == 0)
+                {
+                    L("[pre] " + frames + " 帧 / " + (sw.ElapsedMilliseconds / 1000.0).ToString("F1") + "s = "
+                      + (frames * 1000.0 / Math.Max(1, sw.ElapsedMilliseconds)).ToString("F1") + "fps"
+                      + "  srcHdr=" + srcHdr);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // 管道断了（ffmpeg 退出/被杀）就是正常收工，不当失败
+            if (pipeErr++ == 0) L("[pre] stdout 结束：" + ex.GetType().Name + "（对端关了管道就退出）");
+            return 0;
+        }
+        finally { if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf); }
+    }
+
     private static int Main(string[] args)
     {
+        // 2026-11-21 夜：ffmpeg 兜底路的 HDR 预处理器（见 PreMode 注释）。必须放在 usage 检查之前。
+        if (args.Length >= 3 && args[0] == "--pre")
+        {
+            int pw = int.Parse(args[1]), ph = int.Parse(args[2]);
+            int pf = (args.Length >= 4) ? int.Parse(args[3]) : 60;
+            return PreMode(pw, ph, pf);
+        }
         if (args.Length < 7 || (args[0] != "test" && args[0] != "x"))
         {
             Console.WriteLine("usage:");

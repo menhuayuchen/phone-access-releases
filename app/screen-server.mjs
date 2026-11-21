@@ -2453,6 +2453,7 @@ function mfAutoOk() {
 // wsHevc / backend 判定已经是准的，页面不会因为"探测还没跑"掉到 RTC。
 try { setTimeout(function () { try { h264NvencProbe(true); } catch { } }, 2000); } catch { }
 function h264NativeWanted() {
+  if (fileExists(join(HERE, 'h264-force-ffmpeg.json'))) return false;   // 测试钩子（2026-11-21 夜）
   if (!H264_ENABLED) return false;
   // 2026-11-17（体检）：连续起不来就冷却 2 分钟，避免和 ffmpeg 抢同一块桌面复制反复抖动
   try { if (h264.nativeDownUntil && Date.now() < h264.nativeDownUntil) return false; } catch { }
@@ -2487,6 +2488,29 @@ function h264NativeWanted() {
 // 本机实测（2026-11-20）：2368×1480@90 = 88.8fps / 0.34 核；2560×1600@60 = 59.3fps / 0.20 核；GOP 由 exe 内部设 2 秒。
 // ============================================================================
 const MF_ENC_EXE = join(HERE, 'bin', 'mf-dual.exe');
+
+// 2026-11-21 夜【ffmpeg 兜底路的 HDR】
+// 问题：ffmpeg 这条路的帧是它自己用 ddagrab 抓的，而生产那只 7.16MB 精简版 ffmpeg **没有**
+//   tonemap/zscale 滤镜（实测 Unknown filter），8bit ddagrab 在 HDR 桌面上会削高光。
+// 做法：HDR 桌面 + 非双路时，先起 `mf-dual.exe --pre W H fps`（D3D11 抓 FP16 + 软肩/sRGB +
+//   缩到 NV12，全在 GPU），把 NV12 原始帧写 stdout，ffmpeg 用 `-f rawvideo -pix_fmt nv12` 吃。
+// 体积：0 个新文件（mf-dual.exe 多一个分支，约 +2KB）；数据量 1.5B/px，比本文件里已有的
+//   screen-capture.exe → BGRA rawvideo（4B/px）先例还小 2.7×。
+// 只在这条兜底路上生效；SDR 桌面 / 双路 / 预处理起不来 → 一律维持原来的 ddagrab（fail-open）。
+let h264PreOff = false;        // 一旦这套预处理出过问题，本进程内不再用（绝不反复抖）
+function h264PreWanted() {
+  if (h264PreOff) return false;
+  if (process.env.PA_HDR_PRE === '0') return false;          // 逃生阀：出问题可一键关掉
+  try { if (!fileExists(MF_ENC_EXE)) return false; } catch { return false; }
+  try {
+    // allowRun=true：它**只返回缓存**并异步刷新（fire-and-forget，绝不阻塞事件循环 —— §9 铁律）。
+    // 第一次起流可能还没缓存到 → 这一路先用 8bit，下次起流就带 pre 了。
+    const info = h264NvencProbe(true);
+    if (!info) return false;
+    if (info.desktopHdr !== true) return false;  // 只有 HDR 桌面才需要；SDR 保持 ddagrab 零拷贝
+  } catch { return false; }
+  return true;
+}
 // exe 存在性缓存 5 秒：/h264-status 每秒被页面拉一次，不想每次都 statSync
 let mfExeCache = { at: 0, ok: false };
 function mfExeOk() {
@@ -2502,6 +2526,7 @@ function mfCfgOn() { try { return H264_MF_CFG === true; } catch { return false; 
 // 这个后端"这次能不能用"（不含 nvenc 优先级，优先级由 h264Start 的顺序体现）。
 // 返回 false 时把**具体原因**写进 h264.mfWhy，/h264-status 的 mfWhy 直接读它。
 function h264MfWanted() {
+  if (fileExists(join(HERE, 'h264-force-ffmpeg.json'))) return false;   // 测试钩子（2026-11-21 夜）
   try {
     if (!H264_ENABLED) { h264.mfWhy = 'H.264 通道未启用'; return false; }
     h264.mfAutoReason = '';
@@ -3438,6 +3463,16 @@ function h264Start() {
     '-fflags', 'nobuffer', '-flags', 'low_delay', '-probesize', '32', '-analyzeduration', '0',
     '-f', 'lavfi', '-i', `ddagrab=framerate=${H264_FPS}:draw_mouse=0:output_idx=${H264_MON}`,
   ];
+  // 2026-11-21 夜【ffmpeg 兜底路的 HDR】：HDR 桌面 + 非双路 → 输入改成 mf-dual --pre 的 NV12 原始流。
+  // 双路模式共用一个 ddagrab 给两路编码，没法掺预处理器 → 双路时保持原样（HDR 下 8bit）。
+  const preOn = !dual && h264PreWanted();
+  let preProc = null;
+  if (preOn) {
+    args.length = 0;      // 丢掉 ddagrab 那串，换 rawvideo
+    args.push('-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-fflags', 'nobuffer', '-flags', 'low_delay', '-probesize', '32', '-analyzeduration', '0',
+      '-f', 'rawvideo', '-pix_fmt', 'nv12', '-s', H264_W + 'x' + H264_H, '-r', String(H264_FPS), '-i', 'pipe:0');
+  }
   if (dual) {
     // 一次 ddagrab、两个输出：每路各自 hwdownload → scale → NVENC，第二路写命名管道回 Node。
     // 注意：这里**不能保留零拷贝**（H264_NATIVE 那条路）—— 实测这只 ffmpeg（8.1.3 裁剪版）
@@ -3449,6 +3484,10 @@ function h264Start() {
     const p2 = S2.profile || { w: 1280, fps: 30, kbps: 8000 };
     args.push('-filter:v', h264FilterChain(p2.w), '-pix_fmt', 'nv12', '-r', String(p2.fps), ...s2EncArgs(p2.fps, p2.kbps));
     args.push(...H264_MP4_TAIL, 'file:' + S2_FMP4_PIPE);
+  } else if (preOn) {
+    // 帧已经是 NV12、尺寸就是流分辨率 → 不需要滤镜链，也**不能**写 d3d11（输入是内存 rawvideo）
+    args.push('-pix_fmt', 'nv12', '-r', String(H264_FPS));
+    args.push(...h264EncArgs());
   } else {
     args.push(...(H264_NATIVE ? [] : ['-filter_complex', h264Filter(), '-map', '[v]']));
     // 2026-11-17（真机/本机实测）：零拷贝路径下必须显式写 **d3d11**（ddagrab 出的就是 d3d11 帧）。
@@ -3473,7 +3512,55 @@ function h264Start() {
     // 2026-11-13：spawn 在 Windows 上是同步的（libuv CreateProcess），冷启动/杀软扫描时
     // 可能把事件循环卡住几百毫秒到 1 秒多；这里专门计时，方便和 [lag] 对照。
     const _spawnT0 = Date.now();
-    proc = spawn(FFMPEG_EXE, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    if (preOn) {
+      // 先起预处理器，再把它的 stdout 接到 ffmpeg 的 stdin（与 GDI 兜底那条路同一个套路）
+      if (h264.preProc && !h264.preProc.killed) { try { h264.preProc.kill(); } catch { } }   // 上一只先收掉
+      preProc = spawn(MF_ENC_EXE, ['--pre', String(H264_W), String(H264_H), String(H264_FPS)],
+        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let preErr = '';
+      h264.preProc = preProc;
+      preProc.stderr.on('data', (d) => {
+        const s = String(d).trim();
+        if (!s) return;
+        preErr = s.split('\n').slice(-1)[0];
+        if (/^\[(pre|hdr)\]|^=== mf-dual --pre/.test(s)) console.log('h264: [pre] ' + s);
+      });
+      preProc.on('exit', (code) => {
+        if (h264.proc !== proc) return;                     // 已经在重启/已换：不管
+        const frames = Number(h264.frames) || 0;
+        console.log('h264: [pre] 预处理器退出 code=' + code + '，帧计数=' + frames
+          + (frames > 0 ? '（起过作用，退回 ddagrab 8bit）' : '（一帧没出，失败）') + ' ' + preErr);
+        h264PreOff = true;                                  // fail-open：本进程内不再试
+        try { proc.kill(); } catch { }                      // 让看门狗按原有节奏重启（这次不带 pre）
+      });
+      proc = spawn(FFMPEG_EXE, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      // ⚠ 本文件的编码器热更新会往 `h264.proc.stdin` 写 JSON 命令；预处理器模式下
+      //   那根 stdin 是**视频管道**，掺进文本就整段花屏。这里统一拦掉字符串写入，
+      //   只放行预处理器写的 Buffer 帧（pipe() 走的是同一个 write）。
+      const __realWrite = proc.stdin.write.bind(proc.stdin);
+      proc.stdin.write = function (chunk, a, b) {
+        if (typeof chunk === 'string' || (chunk && chunk.__h264cmd)) {
+          console.log('h264: [pre] 丢弃热更新命令（预处理器模式下 ffmpeg stdin 是视频管道）');
+          const cb = (typeof a === 'function') ? a : (typeof b === 'function' ? b : null);
+          if (cb) { try { cb(); } catch { } }
+          return true;
+        }
+        return __realWrite(chunk, a, b);
+      };
+      preProc.stdout.pipe(proc.stdin);
+      // ⚠ 泄漏坑（2026-11-21 夜实测踩到）：ffmpeg 死了但本进程还捏着它的 stdin 写端，
+      //   预处理器的 write 永远不会失败 → 它会**永久阻塞**在一根满管道上，白占 D3D 资源
+      //   （实测留下两个 mf-dual 僵尸，父进程都是 node）。所以 ffmpeg 一退就主动收尾。
+      proc.on('exit', () => {
+        try { proc.stdin.destroy(); } catch { }
+        if (preProc && !preProc.killed) { try { preProc.kill(); } catch { } }
+      });
+      preProc.stdout.on('error', () => { });
+      proc.stdin.on('error', () => { });
+      console.log('h264: [pre] HDR 桌面 → mf-dual --pre ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' 喂 ffmpeg');
+    } else {
+      proc = spawn(FFMPEG_EXE, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    }
     const _spawnMs = Date.now() - _spawnT0;
     if (_spawnMs > 100) console.log('[h264-spawn] spawn 阻塞 ' + _spawnMs + 'ms（事件循环会被一起卡住）');
   } catch (e) {
