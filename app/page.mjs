@@ -643,7 +643,7 @@ body.ha-right #paHandle {
   <div class="zpTitle">三指及以上缩放</div>
   <button class="zpOpt" data-m="system">系统缩放<small>Ctrl+滚轮，电脑里的软件自己放大</small></button>
   <button class="zpOpt" data-m="view">画面缩放<small>只放大手机画面，光标跟手心</small></button>
-  <div class="zpNote">画面放大后，左侧会出现「恢复原大小」；回到原始大小自动消失。</div>
+  <div class="zpNote">放大后用右侧的 ＋ / － 调大小、⟳ 还原；点 × 会收起那排按钮并同时切到「系统缩放」。<br>三指没反应时先看这一条：很多系统会占用三指手势（三指截屏 / 分屏），被占用时纯 App 抢不回来 —— 改用右侧按钮或本面板。</div>
 </div>
 <!-- tabindex="-1"：画面区作为「焦点回收站」，点完特殊键按钮把焦点收回到这里，
      否则焦点留在按钮上，物理键盘按空格/回车会再次触发那个按钮 -->
@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.72';
+  const PA_PAGE_VER = '2026-11-21.73';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -904,7 +904,16 @@ function updateZoomCtl() {
       b.addEventListener('click', function (e) {
         e.stopPropagation();
         // × ：关掉浮条并自动切回系统缩放（同时会复位画面）
-        if (it[1] === -1) { setZoomMode('system'); return; }
+        if (it[1] === -1) {
+          setZoomMode('system');
+          // 2026-11-21（用户反馈"三指突然不管用了"）：这一步原来是**完全静默**的 ——
+          // 用户以为只是"把浮条关掉"，实际上同时切成了「系统缩放」：
+          //   · 三指不再放大手机画面，改成给电脑发 Ctrl+滚轮（画面一动不动，看起来像坏了）；
+          //   · 浮条自己也消失，想改回来不知道去哪点。
+          // 这里补一个 2 秒的小提示，把后果和回来的路都说清楚（纯文字，不改任何行为）。
+          try { setNote('已收起缩放按钮，并切到「系统缩放」（三指＝Ctrl+滚轮给电脑）；点「缩放」可切回画面缩放', 2000); } catch (e2) { }
+          return;
+        }
         if (it[1] === 0) { resetView(); return; }
         const r = stage.getBoundingClientRect();
         zoomViewAt(r.left + r.width / 2, r.top + r.height / 2, it[1]);
@@ -13280,7 +13289,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.72';
+export const PAGE_VER = '2026-11-21.73';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

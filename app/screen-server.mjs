@@ -3789,8 +3789,14 @@ async function offerSessionCodec(desired) {
         console.log('[rtc264-offer] 客户端要 h264，且没有其他观众 → 允许切 ffmpeg H.264（原生让位，之后自动回 HEVC）');
       } else {
         console.log('[rtc264-offer] native-hevc-only：客户端要 h264，但还有 ' + __others2 + ' 个其他观众 → 让页面走兜底');
-        try { res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, reason: 'native-hevc-only' })); } catch { }
-        return;
+        // 2026-11-21 修（真机日志抓到 TypeError）：这里原来写的是
+        //   res.writeHead(409, …); res.end(…); return;
+        // 但 **res 不在本函数作用域里**（本函数只返回结果，由调用方写响应），
+        // 于是 writeHead 抛 ReferenceError 被裸 catch 吞掉，接着 `return;` 不带值 →
+        // 调用方 pick.error 抛 TypeError → 页面拿到 500 而不是本该的 409，
+        // 日志还多一条 "offer 处理异常 TypeError: Cannot read properties of undefined"。
+        // 正解：把状态码和 reason 一起交给调用方去写。
+        return { error: 'native-hevc-only', status: 409, reason: 'native-hevc-only' };
       }
     }
   } catch { }
@@ -9415,8 +9421,13 @@ async function handler(req, res) {
             if (pick.error) {
               console.log('rtc264: 拒绝建会话（' + pick.error + '，请求 codec=' + wantCodec + '）');
               try {
-                res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-                res.end(JSON.stringify({ ok: false, error: pick.error, codec: wantCodec }));
+                // 2026-11-21：offerSessionCodec 可以指定状态码（native-hevc-only 用 409 表达
+                // "这台机器主路只出 HEVC，你去走兜底"，而不是笼统的 503）。没指定就沿用 503。
+                const st = Number(pick.status) || 503;
+                const payload = { ok: false, error: pick.error, codec: wantCodec };
+                if (pick.reason) payload.reason = pick.reason;
+                res.writeHead(st, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+                res.end(JSON.stringify(payload));
               } catch { }
               return;
             }
