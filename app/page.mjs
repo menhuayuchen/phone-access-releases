@@ -713,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.49';
+  const PA_PAGE_VER = '2026-11-21.50';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7246,6 +7246,8 @@ overlay.addEventListener('pointermove', (e) => {
       try { stopLongRing(false); } catch (e4) { }
     }
     if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+      _g.moved = true;                       // 2026-11-21：抬起时据此判断"是转视角，不是点击"
+      try { stopLongRing(false); } catch (e0) { }
       const k = paGameSens();
       const mdx = Math.round(dx * k), mdy = Math.round(dy * k);
       try { _g.stat.n++; _g.stat.dx += mdx; _g.stat.dy += mdy; } catch (e5) { }
@@ -7381,6 +7383,25 @@ overlay.addEventListener('pointerup', (e) => {
   if (longTimer) { clearTimeout(longTimer); longTimer = null; try { stopLongRing(false); } catch (e) { } }
   if (!ptr || ptr.up) return;
   ptr.up = true;
+  // 2026-11-21（用户要求"跟真的在用真鼠标玩游戏一样"）：
+  //   游戏模式下抬手只做一件事 —— 该抬的键抬起来。**不发绝对 move**（会把光标钉到手指位置，
+  //   游戏里等于视角被拽一下），**不放 click**（转完视角不能顺手开一枪/点一下）。
+  if (paGameOn()) {
+    const _g = window.__paGameMouse;
+    const _gi = layoutPoint(e.clientX, e.clientY);
+    if (dragBtn === 1) {
+      queue({ t: 'up', b: 1 });                       // 长按 = 右键：只抬起来
+    } else if (!_g.moved) {                            // 纯点击（手指没拖动）才发左键
+      const _nowT = Date.now();
+      const _dbl = _nowT - lastTapAt < 320;
+      lastTapAt = _dbl ? 0 : _nowT;
+      queue({ t: 'click', b: 0, n: _dbl ? 2 : 1 });
+      try { ripple(_gi.x, _gi.y); buzz(12); } catch (e1) { }
+    }
+    _g.moved = false;
+    ptr = null; dragBtn = -1; moved = false;
+    return;
+  }
   const q = layoutPoint(e.clientX, e.clientY);
   const p = toScreen(q.x, q.y);
   if (!moved) {
@@ -12918,10 +12939,18 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
           localStorage.setItem('paGameMouse', window.__paGameMouse.on ? '1' : '0');
         } catch (er) { }
         paintGm();
+        // 2026-11-21（用户要求）：开启时用 toast 提示，**不写 HUD**（太碍眼）。
+        // 游戏鼠标的操作对象是"电脑真实光标"，所以没选它就先告诉用户去哪儿开。
         try {
-          setStat(window.__paGameMouse.on
-            ? '游戏鼠标：拖动=转视角（真光标），点=左键，长按=右键，两指=滚轮'
-            : '游戏鼠标已关闭（恢复触摸语义）');
+          if (window.__paGameMouse.on) {
+            if (!(window.__paExp && window.__paExp.real)) {
+              setNote('游戏鼠标需要「电脑真实光标」：设置 → 外观 → 光标显示 里选「电脑真实光标」', 5200);
+            } else {
+              setNote('游戏鼠标已开：拖动=转视角（电脑真实光标）· 点=左键 · 长按=右键 · 两指=滚轮', 3200);
+            }
+          } else {
+            setNote('游戏鼠标已关闭（恢复触摸语义）', 2200);
+          }
         } catch (er2) { }
       });
     }
@@ -12941,7 +12970,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.49';
+export const PAGE_VER = '2026-11-21.50';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

@@ -5007,9 +5007,30 @@ function h264ReplanMain(why) {
     let owner = String(PRIMARY_OWNER.client || '');
     const ownerOk = !!owner && primaryOwnerExpected() && act.includes(owner);
     if (!ownerOk) {
+      // 2026-11-21（用户批准 C3/C4）：主人不再"谁先连谁当"，改成
+      //   ① 正在操作的那台优先（60 秒内有输入）；
+      //   ② 否则**能力更高**（cap/前一次请求的宽度最大）的那台优先；
+      //   ③ 都差不多才按连接顺序。
+      // 理由：能力更低的那台当主人，会把共享主路压到它的大小，另一台永远看得糊。
       const _actC = String(h264.activeCid || '');
       const _actFresh = !!_actC && act.includes(_actC) && (now - Number(h264.activeAt || 0) < 60000);
-      const pick = _actFresh ? _actC : act[0];
+      let _bestC = act[0], _bestW = -1;
+      for (const _c of act) {
+        let _w = 0;
+        try {
+          const _p = DEVPROF[String(_c).slice(0, 40)];
+          if (_p && _p.cap) _w = Number(_p.cap.w) || 0;
+          if (_p && _p.lastCap && Number(_p.lastCap.w) > _w) _w = Number(_p.lastCap.w) || 0;
+        } catch { }
+        if (_w > _bestW) { _bestW = _w; _bestC = _c; }
+      }
+      let pick = _bestC;
+      if (_actFresh) {
+        // 正在用的那台优先 —— 但前提是它别比最强者差太多（差太多就用能力更高的，免得画面被压低）
+        let _actW = 0;
+        try { const _pa = DEVPROF[String(_actC).slice(0, 40)]; if (_pa && _pa.cap) _actW = Number(_pa.cap.w) || 0; } catch { }
+        if (_actW >= _bestW * 0.7) pick = _actC;
+      }
       claimPrimary(pick);
       owner = pick;
       try { console.log('h264: [replan] 主路主人 -> ' + String(pick).slice(0, 12) + '（' + why + '）'); } catch { }
@@ -5491,10 +5512,16 @@ function attachInputWs(server, key) {
         // 2026-11-17（活跃设备优先）：谁在这台设备上操作，谁就该拿到主流的高档位。
         try { if (ws.__cid) { h264.activeCid = ws.__cid; h264.activeAt = Date.now(); } } catch { }
     // 2026-11-21：正在操作的设备优先当主人 —— 用户在那台上点/划，主路就该按它的档位跑
+    // 2026-11-21（用户批准 C7）：加 10 秒冷却 —— 游戏里持续转视角会不断触发接管，
+    // 两台设备同时玩时会互相抢主人（每次抢都要重设档位 → 画面抖）。10 秒内只接管一次。
     try {
       if (ws.__cid && ws.__stream !== 2 && PRIMARY_OWNER.client !== ws.__cid) {
-        claimPrimary(ws.__cid);
-        setTimeout(() => { try { h264ReplanMain('touch-takeover'); } catch { } }, 600);
+        const _nowT = Date.now();
+        if (!h264.__claimCoolAt || _nowT - h264.__claimCoolAt > 10000) {
+          h264.__claimCoolAt = _nowT;
+          claimPrimary(ws.__cid);
+          setTimeout(() => { try { h264ReplanMain('touch-takeover'); } catch { } }, 600);
+        }
       }
     } catch { }
         for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); }
