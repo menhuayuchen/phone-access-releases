@@ -1135,12 +1135,34 @@ function h264SendInit(ws) {
   const __want = (ws && ws.__stream === 2) ? 2 : 1;
   const ii = (h264.dualInit && h264.dualInit[__want]) || h264.initInfo;
   if (!ii || !ws) return;
+  // 2026-11-21（「点重试 HEVC 一点反应都没有」）：页面要的是 HEVC 却只能给 avc1 时，
+  // 必须把"想要什么/为什么没给"一起发下去，否则页面只能静默接受 avc1，用户看到的就是没反应。
+  let __wantCodec = '';
+  try { __wantCodec = String(ws.__wantCodec || ''); } catch { __wantCodec = ''; }
+  const __kind = String(ii.kind || 'h264');
+  let __why = '';
+  if (__wantCodec === 'hevc' && __kind === 'hevc') {
+    // 切换成功：清掉失败冷却与原因
+    h264.codecSwitchFailAt = 0; h264.codecSwitchWhy = ''; h264.codecSwitchTried = false;
+  } else if (__wantCodec === 'hevc' && __kind !== 'hevc') {
+    __why = String(h264.codecSwitchWhy || (H264_CODEC_CFG !== 'hevc' ? 'config-h264' : (!HEVC_AVAIL ? 'no-hevc' : 'encoder-h264')));
+    // 真的试过切换、但编码器起来还是 H.264 → 记 10 分钟冷却，别每次重连都重启一遍编码器（避免重连风暴）
+    if (!h264.codecSwitchWhy && h264.codecSwitchTried) {
+      __why = 'encoder-h264';
+      h264.codecSwitchWhy = 'encoder-h264';
+      h264.codecSwitchFailAt = Date.now();
+      h264.codecSwitchTried = false;
+      try { console.log('h264: 切 HEVC 后编码器仍是 H.264 → 10 分钟内不再自动切（页面会显示原因）'); } catch { }
+    }
+  }
   try {
     const desc = ii.hvcC || ii.avcC;
     ws.send(JSON.stringify({
       type: 'h264-init',
       codec: ii.codec,
-      kind: ii.kind || 'h264',
+      kind: __kind,
+      want: __wantCodec,
+      why: __why,
       description: desc ? desc.toString('base64') : '',
       timescale: ii.timescale,
       width: ii.width,
@@ -5482,8 +5504,43 @@ function attachH264Ws(server, key) {
     setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
     // 第二路来了新观众 / 换了设备 → 重新算一次第二路档位（防抖，见 h264DualReplan）
     if (ws.__stream === 2) setTimeout(() => { try { h264DualReplan('stream2-join'); } catch { } }, 800);
-    h264Start();
-    h264SendInit(ws);
+    // 2026-11-21（「点重试 HEVC 一点反应都没有」的真根因）：
+    // WS 通道的 codec 完全由**服务端**决定（h264Start 用 H264_WANT_CODEC），页面以前只清本地标记 +
+    // 重连，**从来没把"我要 HEVC"告诉过服务端** → 服务端照样发 avc1，页面静默接受 → 用户看到的就是没反应。
+    // 现在页面把想要的 codec 带在 URL 上（&codec=hevc）：
+    //   · 唯一观众 → 当场切编码器（h264Ensure force），新 init 起来后统一广播给所有客户端；
+    //   · 还有别人在看 / 配置固定 H.264 / 没有 HEVC 编码器 → 记下原因，随 init 的 why 告诉页面。
+    let __wantHevc = false;
+    try { __wantHevc = String(new URL(req && req.url ? req.url : '/', 'http://x').searchParams.get('codec') || '').toLowerCase() === 'hevc'; } catch { __wantHevc = false; }
+    try { ws.__wantCodec = __wantHevc ? 'hevc' : 'h264'; } catch { }
+    let __codecSwitch = false;
+    if (__wantHevc && ws.__stream !== 2 && H264_CODEC !== 'hevc') {
+      let __why2 = '';
+      let __others2 = 0;
+      try {
+        __others2 = Math.max(0, ((h264.clients && h264.clients.size) || 1) - 1)
+          + (rtc264Status.sessions || 0)
+          + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
+      } catch { __others2 = 0; }
+      if (H264_CODEC_CFG !== 'hevc') __why2 = 'config-h264';
+      else if (!HEVC_AVAIL) __why2 = 'no-hevc';
+      else if (h264.codecSwitchFailAt && Date.now() - h264.codecSwitchFailAt < 600000) __why2 = 'encoder-h264';
+      else if (__others2 > 0) __why2 = 'others';
+      if (__why2) {
+        h264.codecSwitchWhy = __why2;
+        try { console.log('h264: WS 观众要 HEVC，但切不了（' + __why2 + '，其他观众 ' + __others2 + '）→ 保持 ' + H264_CODEC); } catch { }
+      } else {
+        h264.codecSwitchWhy = '';
+        h264.codecSwitchTried = true;
+        H264_WANT_CODEC = 'hevc';
+        __codecSwitch = true;
+        try { console.log('h264: WS 观众要 HEVC（唯一观众）→ 切编码器（当前 ' + H264_CODEC + '），新 init 起来后统一广播'); } catch { }
+        try { h264Ensure('hevc', true); } catch { }
+      }
+    }
+    // 切 codec 时**不能**在这里发旧 init（那是 avc1，页面立刻按 H.264 配置，又"看起来没反应"）；
+    // 新 init 会在编码器起来、解析出 moov 后广播给所有已连接客户端（见 h264ParseMoov 那几处）。
+    if (!__codecSwitch) { h264Start(); h264SendInit(ws); }
     // 2026-11-17（N2/N3）：原生编码器 → 新观众连入时**立刻要一个 IDR**，
     // 不用等 0.5 秒的周期关键帧（否则新设备连上要黑半秒）。
     try {
@@ -9983,6 +10040,45 @@ async function handler(req, res) {
       // 2026-11-16（P0-1/P0-3）：分流请求里也带 devCap（页面 stream-pick 发的），
       // 先把它记下来 —— 第二路档位要靠"设备能力上限"来算（s2PlanFor → devProfCeiling）。
       try { devProfNoteCap(String(m.client || ''), m.devCap); } catch { }
+      // 2026-11-21（用户定）：**硬 H.264**（页面根本没有 WebCodecs —— http 入口 / ?nohevc=1）
+      // + 没有别的观众 + 主路 HEVC → 把主路**临时**切成 ffmpeg H.264，别让它掉 5fps 的 MJPEG 兜底。
+      // 为什么放在最前面：这个决定和第二路能不能开无关。原生双路冷却/关闭时后面会直接
+      // `native-single-dual-off` 返回主路 → 客户端拿到解不了的 HEVC → 兜底（实测踩到）。
+      // 为什么不去第二路：原生双路的第二路只喂 WS（h264SendInit 按 ws.__stream）；
+      // RTC 的第二路是另一只侧车、只吃 ffmpeg 双路输出 —— RTC 客户端进第二路 = 黑屏。
+      // 为什么不会重演 11-18 的"主路来回重启"：只认硬证据（无 WebCodecs）+ 60 秒冷却；
+      // h264Ensure 内部会置 __h264Temporary=1，编码器一停就恢复配置默认（HEVC）。
+      try {
+        const __hard = (m.hardH264 === 1 || m.hardH264 === true) && String(m.codec || '').toLowerCase() === 'h264';
+        let __others0 = 0;
+        try {
+          __others0 = (h264.clients ? h264.clients.size : 0) + (rtc264Status.sessions || 0)
+            + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
+        } catch { __others0 = 0; }
+        if (__hard && H264_CODEC === 'hevc' && __others0 === 0) {
+          const __cool0 = Number(h264.tempH264At) || 0;
+          if (Date.now() - __cool0 < 60 * 1000) {
+            console.log('rtc264: [硬 H.264] 60 秒冷却中 → 保持 ' + H264_CODEC + '（这台会回落兜底）client=' + String(m.client || '-'));
+          } else {
+            h264.tempH264At = Date.now();
+            h264Ensure('h264', true);
+            if (H264_WANT_CODEC === 'h264') {
+              console.log('rtc264: [硬 H.264] 没有 WebCodecs 的单设备 → 主路临时切 H.264，编码器重启后生效 client=' + String(m.client || '-'));
+              // 2026-11-21：等新 init 出来再回包。页面拿到回包**紧接着就发 offer**，
+              // 若此时编码器还停在 HEVC，offer 等不到 init → 页面先掉 5fps 兜底（实测首访会先黑 20 秒）。
+              const __t0 = Date.now();
+              while (Date.now() - __t0 < 4000) {
+                if (h264.initInfo && /^avc1/i.test(String(h264.initInfo.codec || ''))) break;
+                await new Promise((r) => setTimeout(r, 100));
+              }
+            } else {
+              console.log('rtc264: [硬 H.264] 想切主路但被别的会话挡住（H264_WANT_CODEC=' + H264_WANT_CODEC + '）');
+            }
+          }
+        } else if (__hard && H264_CODEC === 'hevc') {
+          console.log('rtc264: [硬 H.264] 还有 ' + __others0 + ' 路观众在看 → 不动主路（这台会回落兜底）');
+        }
+      } catch { }
       // 2026-11-19（黑屏根因 · 用户现场）：原生编码器开着、但第二路因为 `rc=8` 冷却/关闭时，
       // **绝不能**把客户端送去第二路 —— 那一路根本没人编码，用户看到的就是纯黑屏。
       // 现场就是这样：主路被推到 2560 → 页面（档位 1920）低于容差线 → 进第二路；
@@ -10069,6 +10165,9 @@ async function handler(req, res) {
           // 而这台设备实测能解 HEVC 118fps）。按它切 = 主路在 HEVC/H.264 之间反复重启，
           // 每次重启都有几秒无帧（用户看到黑屏/花屏）。
           // 现在：主路编码**只由配置决定**（screen.h264.codec），真解不动的设备由客户端自己回落。
+          // 硬 H.264（没有 WebCodecs）的处理已经挪到 handler 最前面了 —— 它必须早于
+          // "第二路能不能开"的判断，否则 http 设备会先拿到 HEVC 再掉兜底。
+          // 这里剩下的只是"自称 h264 但不是硬证据"（WebCodecs 误报）→ 不切，由客户端自己回落。
           try {
             if (wantH264 && H264_CODEC === 'hevc') {
               console.log('rtc264: [单设备] 客户端自称只解 h264，但主路保持 HEVC（切编码会打断所有人）—— 若真解不动，客户端会自己回落');

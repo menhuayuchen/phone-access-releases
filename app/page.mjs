@@ -3048,6 +3048,8 @@ async function startRtc264() {
           // 2026-11-12：告诉服务端这台设备能用什么 codec。H.264-only 设备会被分到第二路，
           // 主路继续 HEVC，避免为了它把正在看 HEVC 的其他人切回 H.264。
           codec: wantCodecNow,
+          // 2026-11-21：没有 WebCodecs（http 入口）就是"硬 H.264"——服务端据此在单设备时把主路临时切 H.264
+          hardH264: hevcHardH264(),
           // 2026-11-16（P0-1）：这台终端能解的宽 × 帧率（服务端据此算每设备上限/第二路档位）
           width: (function () { try { var _p = (typeof __devCapPick === 'function') ? __devCapPick(0, 0, 0) : null; return _p ? _p.w : 0; } catch (e) { return 0; } })(),
           devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null
@@ -3753,6 +3755,23 @@ function hevcCapReady() {
 function hevcCapText() {
   return 'rtp=' + (__hevcCap.rtp | 0) + ' wc=' + (__hevcCap.wc | 0) + ' hw=' + (__hevcCap.hw | 0) + ' done=' + (__hevcCap.done | 0);
 }
+// 2026-11-21：电脑端"为什么没切成 HEVC"的人话。以前拿到 avc1 init 只能静默接受，
+// 用户看到的就是"点了重试一点反应都没有"，所以服务端现在把原因随 init 一起发过来。
+function hevcSrvWhyText(code) {
+  var c = String(code || '');
+  if (c === 'others') return '还有别的设备在看，重启编码器会打断它们';
+  if (c === 'config-h264') return '电脑端配置固定在 H.264（screen.h264.codec）';
+  if (c === 'no-hevc') return '这台电脑没有可用的 HEVC 编码器';
+  if (c === 'encoder-h264') return '编码器重启后仍然是 H.264';
+  return c ? ('原因 ' + c) : '电脑端仍在用 H.264';
+}
+// 2026-11-21（用户定）：**硬 H.264** —— 这个页面上下文根本没有 WebCodecs（http 入口 / 老浏览器），
+// 或用户显式 ?nohevc=1。这不是"探测说不行"（那可能是误报），而是通道层面拿不到 HEVC（RTC 也不认 H.265）。
+// 服务端据此在"单设备"时把主路临时切成 H.264，别让它掉进 5fps 的 MJPEG 兜底。
+function hevcHardH264() {
+  try { if (window.__paNoHevc) return 1; } catch (e) { }
+  try { return (typeof VideoDecoder === 'undefined') ? 1 : 0; } catch (e) { return 1; }
+}
 // 2026-11-14：设置 →「画质与流量」里的 HEVC 状态 + 「重试 HEVC」按钮。
 // 只做两件事：读状态、清掉内存里的回落限制后重连。**不自动重试、不动编码参数**。
 window.__hevcState = function () {
@@ -3775,8 +3794,15 @@ window.__hevcState = function () {
 };
 window.__paHevcRetry = function () {
   try {
-    if (!hevcCapReady()) return { ok: false, why: "这台设备不支持 HEVC（" + hevcCapText() + "）" };
+    if (!hevcCapReady()) {
+      // 2026-11-21：http（非安全上下文）下 window.VideoDecoder 根本不存在，探测永远 done=0。
+      // 这时说"这台设备不支持 HEVC"是把"地址不对"怪到手机上 —— 客户就是这么被误导的。
+      if (!window.isSecureContext) return { ok: false, why: "当前是 http 地址：浏览器不给 WebCodecs，换 https 地址再试" };
+      return { ok: false, why: "这台设备不支持 HEVC（" + hevcCapText() + "）" };
+    }
     HEVC_OFF_AT_MEM = 0; HEVC_NEG_FAIL_AT = 0;
+    // 2026-11-21：清掉上一次"电脑端没切"的原因，否则面板会一直显示旧理由
+    try { window.__paHevcSrvWhy = ""; window.__paHevcSrvWhyAt = 0; } catch (e0b) { }
     // 2026-11-17：WS 这条路的回落标记也要清（以前只清 RTC 的，WS 模式下这个按钮等于没生效）
     try { window.__paWsHevcFailed = 0; window.__paWsHevcTriedH264 = 0; } catch (e0) { }
     // 当前走 WS（WebCodecs）就重启 WS；走 RTC 才走 RTC
@@ -3806,7 +3832,13 @@ function hevcRowBind(box) {
         if (s.blocked) {
           msg.textContent = "HEVC 遇到问题后页面自动停用了它" + (s.retryInMs > 0 ? ("（约 " + Math.ceil(s.retryInMs / 1000) + " 秒后会自动再试）") : "") + "；网络恢复后可以点右边按钮立刻重试";
         } else if (!s.ready) {
-          msg.textContent = "本机不支持 HEVC（" + JSON.stringify(s.caps) + "），只能用 H.264";
+          // 2026-11-21：http 入口下 HEVC 永远不可能（WebCodecs 是安全上下文专属），
+          // 但探测结果只是全 0 —— 以前这行写"本机不支持 HEVC"，把地址问题说成设备问题。
+          if (!window.isSecureContext) {
+            msg.textContent = "当前是 http 地址打开：浏览器不给 WebCodecs，HEVC 用不了；换成 https 地址（安装目录 screen-url.txt 那个）就有 HEVC";
+          } else {
+            msg.textContent = "本机不支持 HEVC（" + JSON.stringify(s.caps) + "），只能用 H.264";
+          }
         } else if (s.codec === "hevc") {
           msg.textContent = "正在用 HEVC（更省流量、更清晰）";
         } else if (window.__paPcEnc && window.__paPcEnc.hevc === false) {
@@ -3815,6 +3847,10 @@ function hevcRowBind(box) {
           msg.textContent = "这台电脑没有可用的 HEVC 编码器（只有 NVIDIA 显卡才能编 HEVC），画面固定用 H.264"
             + (window.__paPcEnc.mfHw ? "；已启用 AMD/Intel 的硬件编码（Media Foundation）" : "（当前是 CPU 软件编码）");
           try { btn.disabled = true; btn.style.opacity = '.45'; btn.style.cursor = 'not-allowed'; } catch (e2) { }
+        } else if (window.__paHevcSrvWhy) {
+          // 2026-11-21：电脑端把"为什么没切成 HEVC"随 init 发过来了（还有别人在看 / 配置固定 H.264 /
+          // 编码器重启后仍是 H.264）。以前这里永远写“点右边可切回”，用户点了没反应、也没任何解释。
+          msg.textContent = "电脑端没切到 HEVC：" + hevcSrvWhyText(window.__paHevcSrvWhy) + "；点右边可再试";
         } else {
           msg.textContent = "本机支持 HEVC，当前是 H.264；点右边可切回 HEVC";
         }
@@ -3825,7 +3861,7 @@ function hevcRowBind(box) {
       try { ev.preventDefault(); ev.stopPropagation(); } catch (e) { }
       var r = window.__paHevcRetry() || {};
       if (r.already) { msg.textContent = "当前已经在用 HEVC 了"; return; }
-      if (r.ok) { msg.textContent = "已清掉限制，正在重连 HEVC…（大约 2~6 秒）"; try { setNote("正在重试 HEVC…", 4000); } catch (e) { } setTimeout(paint, 2500); }
+      if (r.ok) { msg.textContent = "已清掉限制，正在重连 HEVC…（大约 2~6 秒）"; try { setNote("正在重试 HEVC…", 4000); } catch (e) { } setTimeout(paint, 2500); setTimeout(paint, 7000); }
       else { msg.textContent = "重试失败：" + (r.why || "未知原因"); }
     });
   } catch (e) { }
@@ -3859,7 +3895,7 @@ async function resolveSessionCodec(st) {
   await waitHevcCap(900);
   if (!hevcCapReady()) {
     markHevcFallback('能力不足 ' + hevcCapText());
-    try { setNote('这台设备不支持 HEVC（' + hevcCapText() + '），继续用 H.264', 6000); } catch (e) { }
+    try { setNote((window.isSecureContext ? ('这台设备不支持 HEVC（' + hevcCapText() + '）') : '当前是 http 地址：浏览器不给 WebCodecs，换 https 地址才有 HEVC') + '，继续用 H.264', 6000); } catch (e) { }
     return 'h264';
   }
   if (hevcFallbackBlocked()) {
@@ -4478,7 +4514,9 @@ async function rtc264Stats() {
     // 原来尾巴上还挂着 autoqTag() 和 _fitTag（[画…]{RTP-TF/MSTP/VD/OC/VF} hw=… 这类调试信息），
     // 手机上根本看不懂，全部去掉；需要排查就看 [wc264-diag] 日志。
     // 2026-11-17：统一口径（手机端换行不丢字段）：HEVC/H.264 直连|中继 · 分辨率 · fps · M · 缓Nms
-    RTC264.hudText = (R.codec === 'hevc' ? 'HEVC' : 'H.264') + ' ' + how + ' · ' + res + ' · ' + fpsTxt
+    // 2026-11-21（HUD 修正）：浏览器（WebRTC）根本不支持 H.265 —— 协商成 HEVC 只会失败回落，
+    // 别写"HEVC 直连"骗人；第二路必须标"流2"，否则用户不知道分辨率为什么突然变小。
+    RTC264.hudText = (R.codec === 'hevc' ? 'H.265 协商中' : 'H.264') + ' ' + how + ((R.stream === 2) ? ' 流2' : '') + ' · ' + res + ' · ' + fpsTxt
       + (mbpsTxt ? ' · ' + mbpsTxt : '')
       + ' · 缓' + ((_wcBufOverride >= 0 ? _wcBufOverride : bufMs)) + 'ms' + (_wcBufOverride >= 0 ? '(WC)' : '');
     // 2026-11-10：把 WebCodecs 接收端的健康度也放进来（桌面排查用，手机上看不到 #stat）：
@@ -4495,7 +4533,10 @@ async function rtc264Stats() {
     } catch (e) { }
     // 2026-11-12（用户要求）：顶部数值 = 画质模式标签 + 真正有用的那几项。
     // 原来的 帧/解/收KB/cfg/断链/丢/ts 都属于排查信息，手机上没人看，已移到 [wc264-diag]。
-    setStat(hqHudTag() + ' · ' + RTC264.hudText);
+    // 2026-11-21（HUD 去重）：以前这里写「[全自动] · <hudText>」，而每秒的 tick 又往 #hud 写一遍
+    // hudText → 同一屏出现两套数值（而且 #stat 是 stats 回调算的、#hud 是 tick 算的，fps 会打架）。
+    // 现在 #stat 只放模式标签，#hud 放数值，两边不再重复。
+    setStat(hqHudTag());
 
     // 2026-11-10：每 30 秒把接收端健康度报给服务端，压成一行写进 screen-server.log。
     // 花屏/冻屏只有手机端能看到真相，而安卓 Chrome 的 console 不好取 —— 出问题时
@@ -4826,6 +4867,11 @@ function paClientId() {
 }
 
 function rtc264Wanted() {
+  // 2026-11-21（http 入口掉 5fps 兜底的真因）：下面那条"原生编码器只喂 WS，所以不许走 RTC"
+  // 只对**能用 WS 的通道**成立。没有 WebCodecs 的通道（http / 老浏览器）根本用不了 WS 通道，
+  // 对它来说 RTC 是唯一的高清路 —— 而服务端在硬 H.264 规则里已经为它把主路切成 H.264 了。
+  // 不加这一条，http 页面会先被判成"该走 WS"，再因为没 WebCodecs 直接掉进 5fps 兜底（实测）。
+  try { if (!(window.VideoDecoder && window.EncodedVideoChunk)) return !!window.RTCPeerConnection; } catch (e) { }
   // 2026-11-17（HEVC 走 WS 试点）：安卓 WebView 的 WebRTC 不认 H.265，而 /ws-h264 这条
   // WebSocket 通道本身就是 WebCodecs + fMP4（服务端 init 已支持 hvcC/hvc1），实测桌面端
   // WS+HEVC 2560x1600 能硬解 122fps。所以 WebView + HEVC 时由 startH264() 打这个标记，
@@ -4987,8 +5033,11 @@ function updateWsHud() {
     // 2026-11-17：标签跟着**实际 codec** 走（以前写死 H.264，WS+HEVC 时误导排障）
     const _codecTag = (String(h264.codec || '').toLowerCase() === 'hevc') ? 'HEVC' : 'H.264';
     // 2026-11-17：统一口径「模式/编码 · 分辨率 · 帧率 · 码率」，手机端换行也不丢字段
+    // 2026-11-21（HUD 修正）：WS 没有"直连/中继"（那是 WebRTC 的 ICE 用词），这里写编码事实：
+    // nvenc 零拷贝 / mf 核显硬编 / 纯 ffmpeg 不写后缀。
+    const _encTag = window.__paNativeEncoder ? ' 零拷贝' : (window.__paWsBackend ? ' 核显硬编' : '');
     const _parts = [];
-    _parts.push(_codecTag + (window.__paNativeEncoder ? ' 零拷贝' : ' 直连') + ((h264.stream === 2) ? ' 流2' : ''));
+    _parts.push(_codecTag + _encTag + ((h264.stream === 2) ? ' 流2' : ''));
     _parts.push(w && h ? (w + '×' + h) : '连接中');
     _parts.push(fps > 0.05 ? (Math.round(fps) + 'fps') : '…');
     if (mbps > 0) _parts.push(mbps.toFixed(1) + 'M');
@@ -5012,7 +5061,10 @@ async function startH264() {
   h264.rtcEnabled = !!(st && st.rtc && st.rtc.enabled);
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
   // 那所有客户端都要走 WS —— 因为原生编码器一条流服务所有人，不能和 ffmpeg/RTC 并存。
-  try { if (st && st.nativeEncoder === true) window.__paNativeEncoder = true; } catch (e) { }
+  // 2026-11-21（HUD 修正）：这个标记要**每次重新赋值**（true/false 都写）。它管两件事：
+  // ① HUD 的"零拷贝"后缀；② _isWv（要不要走 WS）。只置 true 不清零的话，主路从 nvenc
+  // 切成 ffmpeg H.264 之后，HUD 会继续谎报"零拷贝"，下次判 _isWv 也会被带偏。
+  try { window.__paNativeEncoder = !!(st && st.nativeEncoder === true); } catch (e) { }
   // 2026-11-21（混合显卡 / mf 后端）：mf（核显硬编）也**只喂 WS 通道**，但它不是"零拷贝"，
   // 所以单开一个标记，别去污染 __paNativeEncoder（那个还管 HUD 文案）。
   // 页面据此让 HEVC 走 WS —— 否则会走 RTC，而 WebRTC 不认 H.265，只能退 H.264 低分辨率。
@@ -5044,6 +5096,8 @@ async function startH264() {
             return 'h264';
           })(),
           pv: PA_PAGE_VER,
+          // 2026-11-21：同 RTC 那条 —— 没有 WebCodecs / ?nohevc=1 才算"硬 H.264"
+          hardH264: hevcHardH264(),
           devCap: _dc ? { max: { w: _dc.w, h: _dc.h, f: _dc.fps }, hz: (window.screen && screen.height) ? 0 : 0, n: 1 } : null
         })
       }, { cache: 'no-store' })).json().catch(function () { return null; });
@@ -5104,7 +5158,7 @@ async function startH264() {
       try { st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })).json(); } catch (e) { }
     }
   } catch (e) { }
-  if (!st || !st.enabled) { startMjpeg(); return; }
+  if (!st || !st.enabled) { startMjpeg('服务端没开清晰模式'); return; }
   if (st.capable === false && Number(st.retryInMs) > 0) {
     // 2026-11-08：服务端明确说清晰模式暂不可用（虚拟机 / 远程桌面 / 锁屏）：
     // 不要在这里反复重试（否则会 清晰→低频→再清晰 来回跳），直接切回流畅并说明原因。
@@ -5117,13 +5171,13 @@ async function startH264() {
   // http 下没有 window.VideoDecoder（WebCodecs 是安全上下文专属），但 WebRTC 完全可用；
   // 原来先判 WebCodecs，导致 http 直接掉到 5fps 的低频画面。
   if (rtc264Wanted()) { startRtc264(); return; }
-  if (!(window.VideoDecoder && window.EncodedVideoChunk)) { startMjpeg(); return; }   // 没有 WebCodecs 就回落 MJPEG
+  if (!(window.VideoDecoder && window.EncodedVideoChunk)) { startMjpeg(window.isSecureContext ? '浏览器没有 WebCodecs' : 'http 地址没有 WebCodecs'); return; }   // 没有 WebCodecs 就回落 MJPEG
   stopH264();
   stopRtc();
   state.mode = 'h264';
   btnCrisp.classList.add('on');
   btnSmooth.classList.remove('on');
-  setStat('高清 · ' + (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket·页面解码）');
+  setStat('高清 · ' + (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264') + '（WebSocket·页面解码）' + ((h264.stream === 2) ? ' · 流2' : ''));
   applyRect();
   img.classList.remove('show');
   vid.classList.remove('show');
@@ -5272,7 +5326,7 @@ async function startH264() {
         return;
       }
       setNote('高清连续解码失败，已切到低频画面: ' + ((e && e.message) || ''), 8000);
-      startMjpeg();
+      startMjpeg('连续解码失败');
     }
   }); };
   h264.decoder = _mkDecoder();
@@ -5288,8 +5342,13 @@ async function startH264() {
   // 2026-11-17（第二路换档）：再带上 client —— 服务端要按"真正在看第二路的设备"算档位，
   // 不带上就只能按"24 小时内见过的最弱设备"猜，一台弱设备会把别人的第二路永久压低。
   const _cid = (function () { try { return (typeof paClientId === 'function') ? (paClientId() || '') : ''; } catch (e) { return ''; } })();
+  // 2026-11-21（「点重试 HEVC 没反应」的根因）：WS 通道的 codec 是**服务端**决定的，页面以前
+  // 只清本地标记 + 重连，从来没把"我要 HEVC"告诉服务端 → 服务端照样发 avc1，页面静默接受。
+  // 现在把想要的 codec 带在 URL 上，服务端在"唯一观众"时当场切编码器（见 screen-server.mjs 的 /ws-h264）。
+  // 第二路固定是 H.264（nativeDualS2Codec），别替它要 HEVC。
+  const _wantC = (h264.stream === 2) ? 'h264' : (h264.codec === 'hevc' ? 'hevc' : 'h264');
   const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID
-    + '&stream=' + (h264.stream === 2 ? 2 : 1) + (_cid ? ('&client=' + encodeURIComponent(_cid)) : ''));
+    + '&stream=' + (h264.stream === 2 ? 2 : 1) + '&codec=' + _wantC + (_cid ? ('&client=' + encodeURIComponent(_cid)) : ''));
   h264.ws = sock;
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
@@ -5316,10 +5375,24 @@ async function startH264() {
           // 2026-11-17（第二路改 H.264）：按服务端实际下发的编码更新本地 codec ——
           // 走到第二路（avc1）时 HUD/诊断必须显示 H.264，否则排障会被误导。
           try { if (m.codec) h264.codec = /^avc1/i.test(String(m.codec)) ? 'h264' : 'hevc'; } catch (e0) { }
+          // 2026-11-21（重试 HEVC 无反馈）：要了 HEVC 却收到 avc1 时，服务端会把 why 带过来
+          // （others / config-h264 / no-hevc / encoder-h264）。存下来给设置面板显示 + 弹一次提示，
+          // 否则用户只能看到"点了没反应"，我们也没法从截图判断到底是哪一层拦的。
+          try {
+            if (m && m.want === 'hevc' && h264.codec !== 'hevc') {
+              window.__paHevcSrvWhy = String(m.why || '');
+              if (!window.__paHevcSrvWhyAt || Date.now() - window.__paHevcSrvWhyAt > 60000) {
+                window.__paHevcSrvWhyAt = Date.now();
+                setNote('电脑端没切到 HEVC：' + hevcSrvWhyText(m.why), 9000);
+              }
+            } else if (h264.codec === 'hevc') {
+              window.__paHevcSrvWhy = '';
+            }
+          } catch (e4) { }
           // 2026-11-19（第二路 HUD）：WS 初始化到了就按**实际编码**刷新模式徽标。
           // 只动 WS 这条路径（state.mode 必须是 h264），WebRTC / RTC264 / 低频画面各自有标签，不碰。
           try {
-            if (state.mode === 'h264') setStat('高清 · ' + (h264.codec === 'h264' ? 'H.264' : 'HEVC') + '（WebSocket·页面解码）');
+            if (state.mode === 'h264') setStat('高清 · ' + (h264.codec === 'h264' ? 'H.264' : 'HEVC') + '（WebSocket·页面解码）' + ((h264.stream === 2) ? ' · 流2' : ''));
           } catch (e1) { }
           // 2026-11-17（平板实测踩到的真 bug）：VideoDecoder 在 configure()/flush() 之后**必须先喂关键帧**，
           // 否则抛 "A key frame is required after configure() or flush()"，一连串错误又被判成"解不了"。
@@ -5379,7 +5452,7 @@ async function startH264() {
             return;
           }
           setNote('高清解码器初始化失败，已切到低频画面', 6000);
-          startMjpeg();
+          startMjpeg('解码器初始化失败');
         }
       }
       return;
@@ -5602,7 +5675,7 @@ function ws264Diag() {
       .catch(function () { });
   } catch (e) { }
 }
-function startMjpeg() {
+function startMjpeg(why) {
   stopRtc264('switch-to-mjpeg');                       // 降级到低频画面时不要留着 WebRTC264 会话
   try { setNote('已切到低频画面(诊断)', 6000); } catch (e) { }
   try { setNote('已切到低频画面', 4000); } catch (e) { }
@@ -5617,7 +5690,23 @@ function startMjpeg() {
   img.classList.add('show');
   state.lowBw = true;                 // 只有"浏览器不支持高清"的兜底会走到这里，不再是用户按钮
   startLowBw();
-  setStat('低频画面（当前浏览器不支持高清）');
+  // 2026-11-21（HUD 修正）：这句以前一律写"当前浏览器不支持高清"，把地址/服务端/编码问题
+  // 全推给浏览器（http 入口就是这么被误判的）。现在按真实原因写，并存进 __paLowWhy，
+  // 让每秒的 hud 行一直显示（img 加载后 #stat 会被帧率文案覆盖）。
+  var _lw = String(why || '');
+  if (!_lw) {
+    try {
+      // 2026-11-21（HUD 修正·第二版）：这里只写"**这次为什么没起来**"，不写能力事实。
+      // "http 没有 WebCodecs"是能力/地址问题（该由设置面板说），不是这次掉兜底的原因 ——
+      // http 明明可以走 RTC H.264，这次没起来多半是编码器切换竞速，写"http 不支持"又会误导。
+      if (window.__paSrvDown === 1) _lw = '服务端重启中';
+      else if (window.__paHevcSrvWhy === 'others') _lw = '电脑端没切成 H.264（还有别的设备在看）';
+      else if (window.__paHevcSrvWhy) _lw = '电脑端没切成可用编码';
+      else _lw = '高清连接没起来（正在重试，也可刷新）';
+    } catch (e) { _lw = '高清连接没起来'; }
+  }
+  try { window.__paLowWhy = _lw; } catch (e) { }
+  setStat('低频画面 · ' + _lw);
 }
 // 2026-11-17（真机实测踩到）：**服务端重启 6 秒就能把设备打进"低频画面 5fps"，而且回不来。**
 // 原因：落到兜底要靠 pollStats 里的"服务端恢复（wasDown）"才会切回高清，可是 6 秒的重启里
@@ -6000,7 +6089,7 @@ await audioCtx.audioWorklet.addModule('/pcm-worklet.js?v=' + encodeURIComponent(
             setTimeout(() => { if (state.audio && (state.mode === 'mjpeg' || state.mode === 'h264')) startPcmAudio(); }, 1500);
           }
         };
-        setStat('声音已开（清晰模式 · Worklet）');
+        setNote('声音已开（清晰模式 · Worklet）');
         return;   // 成功就不再走 ScriptProcessor
       }
     } catch (e) {
@@ -6134,10 +6223,10 @@ await audioCtx.audioWorklet.addModule('/pcm-worklet.js?v=' + encodeURIComponent(
         setTimeout(() => { if (state.audio && (state.mode === 'mjpeg' || state.mode === 'h264')) startPcmAudio(); }, 1500);
       }
     };
-    setStat('声音已开（清晰模式）');
+    setNote('声音已开（清晰模式）');
   } catch (e) {
     console.log('pcm audio failed', e);
-    setStat('声音开不了：' + (e && e.message ? e.message : e));
+    setNote('声音开不了：' + (e && e.message ? e.message : e));
   }
 }
 
@@ -6404,18 +6493,18 @@ btnSnd.addEventListener('click', () => {
     // 流畅模式：WebRTC 自带音频轨，直接开关 <video> 的声音
     vid.muted = !state.audio;
     if (state.audio) vid.play().catch(() => {});
-    setStat(state.audio ? '声音已开（流畅模式）' : '声音已关');
+    setNote(state.audio ? '声音已开（流畅模式）' : '声音已关');
   } else if (state.mode === 'h264' && RTC264.pc) {
     // 清晰模式（WebRTC264）：声音走 WebRTC 音频轨（比 PCM over WS 延迟低），
     // 关掉 PCM 通道避免两路声音叠在一起。
     stopPcmAudio();
     applyRtc264Audio();
-    setStat(state.audio ? '声音已开（WebRTC）' : '声音已关');
+    setNote(state.audio ? '声音已开（WebRTC）' : '声音已关');
   } else if (state.audio) {
     startPcmAudio();               // 旧 WS 通道：PCM over WebSocket
   } else {
     stopPcmAudio();
-    setStat('声音已关');
+    setNote('声音已关');
   }
   buzz(8);
 });
@@ -8204,14 +8293,16 @@ async function pollStats() {
         const _chh = (h264.useTrack ? (vid.videoHeight || 0) : (h264.canvas ? h264.canvas.height : 0));
         const _cf = (h264.useTrack && h264.dispFps) ? h264.dispFps : (h264.fps || 0);
         hud.textContent = (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264')
-          + (window.__paNativeEncoder ? ' 零拷贝' : '')
+          + (window.__paNativeEncoder ? ' 零拷贝' : (window.__paWsBackend ? ' 核显硬编' : ''))
+          + ((h264.stream === 2) ? ' 流2' : '')
           + ' · ' + (_cw && _chh ? (_cw + '×' + _chh) : '连接中')
           + ' · ' + (_cf > 0.05 ? (Math.round(_cf) + 'fps') : '解码中…');
       }
     } else if (state.lowBw) {
       
       // 兜底的低频画面：显示轮询参数，避免误读成视频帧率
-      hud.textContent = '省流量 · ' + lowBwWidth() + '宽 · ' + Math.round(1000 / LOWBW_MS) + 'fps（操作时提速）· q45';
+      hud.textContent = '省流量 · ' + lowBwWidth() + '宽 · ' + Math.round(1000 / LOWBW_MS) + 'fps（操作时提速）· q45'
+        + (window.__paLowWhy ? (' · ' + window.__paLowWhy) : '');
     } else {
       // 普通 MJPEG：out=服务端真正推给观看者的帧率，in=抓屏产出，drop10=最近 10 秒跳过的帧
       const capMs = cap ? Number(cap[1]) : 0;
