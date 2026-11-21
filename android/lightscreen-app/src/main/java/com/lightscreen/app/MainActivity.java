@@ -13,6 +13,8 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.PointerIcon;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -924,6 +926,81 @@ public class MainActivity extends Activity {
             }
         }).start();
     }
+    // ---------------- 2026-11-21：鼠标接管（去双指针 / 防系统指针移出屏幕） ----------------
+    // 用户实测：外接鼠标时能看到安卓自己的箭头，且它跑到屏幕边缘会打断操作。
+    // 做法：页面「游戏鼠标」开着时，把 WebView 的 pointer icon 换成 1×1 全透明（系统箭头彻底不画），
+    // 并在 Activity 层直接读相对轴（AXIS_RELATIVE_X/Y —— 内核 REL_X/REL_Y，到屏幕边缘也继续有值），
+    // 通过 JS 交给页面现有的 mm 通路。关闭游戏鼠标时一切照旧。
+    private volatile boolean rawMouseOn = false;
+    private PointerIcon transparentPointer = null;
+
+    private PointerIcon getTransparentPointer() {
+        try {
+            if (transparentPointer == null) {
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+                transparentPointer = PointerIcon.create(bmp, 0f, 0f);
+            }
+        } catch (Throwable ignored) { }
+        return transparentPointer;
+    }
+
+    private void applyRawMouse(boolean on) {
+        if (on == rawMouseOn) return;
+        rawMouseOn = on;
+        try {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (web == null) return;
+                        web.setPointerIcon(rawMouseOn ? getTransparentPointer() : null);
+                    } catch (Throwable ignored) { }
+                }
+            });
+        } catch (Throwable ignored) { }
+    }
+
+    private void injectMouseDelta(float dx, float dy) {
+        try {
+            if (web == null) return;
+            String js = "(function(){try{if(window.__paMouseDelta)window.__paMouseDelta(" + dx + "," + dy + ");}catch(e){}})()";
+            web.evaluateJavascript(js, null);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 只在游戏鼠标开着时才吃鼠标事件；关闭时完全交回系统（不影响正常点击/悬停）。 */
+    @Override
+    public boolean onGenericMotionEvent(android.view.MotionEvent ev) {
+        try {
+            int src = ev.getSource();
+            boolean isMouse = (src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+            if (isMouse && rawMouseOn && ev.getAction() == android.view.MotionEvent.ACTION_HOVER_MOVE) {
+                float dx = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_X);
+                float dy = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_Y);
+                if (dx != 0f || dy != 0f) { injectMouseDelta(dx, dy); return true; }
+            }
+        } catch (Throwable ignored) { }
+        return super.onGenericMotionEvent(ev);
+    }
+
+    /** 400ms 轮询页面状态，决定是否接管鼠标（页面切开关后最多 0.4 秒生效）。 */
+    private void startRawMousePoll() {
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (web != null) {
+                        web.evaluateJavascript("(function(){try{return (window.__paGameMouse&&window.__paGameMouse.on)?'1':'0';}catch(e){return '0';}})()", new ValueCallback<String>() {
+                            @Override public void onReceiveValue(String v) {
+                                applyRawMouse(v != null && v.contains("1"));
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) { }
+                h.postDelayed(this, 400);
+            }
+        }, 800);
+    }
+
     private void toast(final String s) {
         runOnUiThread(new Runnable() { @Override public void run() {
             try { android.widget.Toast.makeText(MainActivity.this, s, android.widget.Toast.LENGTH_LONG).show(); } catch (Throwable ignored) { }
@@ -942,6 +1019,7 @@ public class MainActivity extends Activity {
             web.setBackgroundColor(Color.BLACK);
             web.addJavascriptInterface(new AppBridge(), "paAppBridge");
             setupWebView();
+            startRawMousePoll();
             root.addView(web, 0, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         } catch (Throwable ignored) { }

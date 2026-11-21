@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.60';
+  const PA_PAGE_VER = '2026-11-21.61';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -6532,6 +6532,23 @@ function paGameQuality(on) {
 }
 window.__paGameQuality = paGameQuality;   // 挂 window：抽屉那段在另一个 script 块，直接调会 ReferenceError（静默）
 function paGameSens() { try { return Math.max(0.2, Math.min(5, Number(window.__paGameMouse.sens) || 1.6)); } catch (e) { return 1.6; } }
+
+// 2026-11-21（用户实测：外接鼠标时能看到安卓自己的箭头，它跑到屏幕边缘会打断操作）：
+// APK 现在会关掉系统指针的绘制，并把鼠标位移从这里送进来 —— 复用页面自己的 mm 通路，
+// 灵敏度 / 点击 / 长按 / 滚轮语义全部不变。只在「游戏鼠标」开着时生效。
+window.__paMouseDelta = function (dx, dy) {
+  try {
+    if (!paGameOn()) return;
+    if (!isFinite(dx) || !isFinite(dy)) return;
+    if (Math.abs(dx) > 600 || Math.abs(dy) > 600) return;   // 和页面侧同一道闸：异常大增量丢弃
+    var k = paGameSens();
+    var mx = Math.max(-200, Math.min(200, dx * k));
+    var my = Math.max(-200, Math.min(200, dy * k));
+    if (!mx && !my) return;
+    try { window.__paGameMouse.last = performance.now(); } catch (e0) { }
+    queue({ t: 'mm', dx: Math.round(mx), dy: Math.round(my) });
+  } catch (e) { }
+};
 
 // ---- 输入：坐标换算 --------------------------------------------------------
 const media = () => (state.mode === 'h264' && h264.canvas) ? h264.canvas : (isVideoMode() ? vid : img);
@@ -13079,7 +13096,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.60';
+export const PAGE_VER = '2026-11-21.61';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
