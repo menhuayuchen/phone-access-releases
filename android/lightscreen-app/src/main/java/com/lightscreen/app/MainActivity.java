@@ -934,6 +934,7 @@ public class MainActivity extends Activity {
     private volatile boolean rawMouseOn = false;
     private volatile int rawOffStreak = 0;
     private volatile int rawBtnState = 0;
+    private volatile int capBtnState = 0;   // 指针捕获期间的按键位（捕获事件里自带完整掩码）
     private final java.util.ArrayList<Integer> apkHeld = new java.util.ArrayList<>();   // APK 侧推断的已按下键（栈：后按的在后面）   // 上一次的鼠标按键位掩码（用于差分判定按了哪个键）   // 连续多少次明确的"关"（防页面重载瞬间闪回箭头）
     private PointerIcon transparentPointer = null;
 
@@ -951,6 +952,13 @@ public class MainActivity extends Activity {
      * 并且系统在窗口获得焦点/恢复时会把它重置 —— 所以焦点变化时再设一次。 */
     private void applyPointerIconEverywhere() {
         try {
+            // 2026-11-21：指针捕获（Android 原生 pointer capture）—— 捕获后指针不再被屏幕边缘卡住
+            try {
+                if (web != null) {
+                    if (rawMouseOn) { web.requestFocus(); web.requestPointerCapture(); }
+                    else { web.releasePointerCapture(); }
+                }
+            } catch (Throwable e9) { try { android.util.Log.d("LSIN", "pointerCapture fail " + e9); } catch (Throwable ignored) { } }
             PointerIcon ic = rawMouseOn ? getTransparentPointer() : null;
             if (web != null) web.setPointerIcon(ic);
             if (root != null) root.setPointerIcon(ic);
@@ -1083,7 +1091,13 @@ public class MainActivity extends Activity {
             list.add(new android.graphics.Rect(0, 0, edge, h));
             list.add(new android.graphics.Rect(w - edge, 0, w, h));
             web.setSystemGestureExclusionRects(list);
-        } catch (Throwable ignored) { }
+            try {
+                if (getWindow() != null && getWindow().getDecorView() != null) {
+                    getWindow().getDecorView().setSystemGestureExclusionRects(list);   // 双写 DecorView
+                }
+            } catch (Throwable ignored2) { }
+            try { android.util.Log.d("LSIN", "gestureExcl w=" + w + " h=" + h + " edge=" + edge); } catch (Throwable ignored3) { }
+        } catch (Throwable e) { try { android.util.Log.d("LSIN", "gestureExcl fail " + e); } catch (Throwable ignored) { } }
     }
 
     private void toast(final String s) {
@@ -1103,30 +1117,49 @@ public class MainActivity extends Activity {
             web = new WebView(this);
             web.setBackgroundColor(Color.BLACK);
             web.addJavascriptInterface(new AppBridge(), "paAppBridge");
+            // 2026-11-21（用户实测：**安卓指针到屏幕边缘就卡住不再产生移动事件** → 游戏里也跟着停）：
+            // Android 原生 pointer capture 能解决这个 —— 捕获后指针不再受屏幕边界限制，
+            // 持续给出相对位移（AXIS_RELATIVE_X/Y）。这是平台级"指针锁"，不需要 WebView 支持 pointer lock。
+            try {
+                web.setOnCapturedPointerListener(new View.OnCapturedPointerListener() {
+                    @Override public boolean onCapturedPointer(View v, android.view.MotionEvent ev) {
+                        try {
+                            if (!rawMouseOn) return false;
+                            int act = ev.getAction();
+                            if (act == android.view.MotionEvent.ACTION_MOVE
+                                    || act == android.view.MotionEvent.ACTION_HOVER_MOVE) {
+                                float dx = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_X);
+                                float dy = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_Y);
+                                if (dx != 0f || dy != 0f) { injectMouseDelta(dx, dy); return true; }
+                            }
+                            // 2026-11-21（用户实测"捕获之后左右键失灵"）：捕获后 WebView 收不到 pointerdown，
+                            // 按键事件全都进了这个回调 —— 必须在这里自己转发给页面。
+                            int st = ev.getButtonState();
+                            int diff = st ^ capBtnState;
+                            if (diff != 0) {
+                                int pressed = st & diff;
+                                int released = capBtnState & diff;
+                                capBtnState = st;
+                                try { android.util.Log.d("LSIN", "capBtn act=" + act + " st=" + st + " +" + pressed + " -" + released); } catch (Throwable ignored0) { }
+                                if ((pressed & android.view.MotionEvent.BUTTON_PRIMARY) != 0) injectMouseButton(0, true);
+                                if ((pressed & android.view.MotionEvent.BUTTON_SECONDARY) != 0) injectMouseButton(1, true);
+                                if ((pressed & android.view.MotionEvent.BUTTON_TERTIARY) != 0) injectMouseButton(2, true);
+                                if ((released & android.view.MotionEvent.BUTTON_PRIMARY) != 0) injectMouseButton(0, false);
+                                if ((released & android.view.MotionEvent.BUTTON_SECONDARY) != 0) injectMouseButton(1, false);
+                                if ((released & android.view.MotionEvent.BUTTON_TERTIARY) != 0) injectMouseButton(2, false);
+                                return true;
+                            }
+                            if (act == android.view.MotionEvent.ACTION_BUTTON_PRESS
+                                    || act == android.view.MotionEvent.ACTION_BUTTON_RELEASE
+                                    || act == android.view.MotionEvent.ACTION_DOWN
+                                    || act == android.view.MotionEvent.ACTION_UP) return true;
+                        } catch (Throwable ignored) { }
+                        return false;
+                    }
+                });
+            } catch (Throwable ignored) { }
             setupWebView();
             startRawMousePoll();
-            // 2026-11-21（用户实测"安卓鼠标还是会影响操作"）：系统指针即使不画出来，物理上仍会
-            // 跑到屏幕边缘触发"返回"手势 → 打断操作。把四条边排除掉，边缘手势不再抢输入。
-            try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    web.postDelayed(new Runnable() {
-                        @Override public void run() {
-                            try {
-                                if (web == null) return;
-                                int w = web.getWidth(), h = web.getHeight();
-                                if (w <= 0 || h <= 0) return;
-                                int edge = (int) (16 * getResources().getDisplayMetrics().density);
-                                java.util.List<android.graphics.Rect> list = new java.util.ArrayList<>();
-                                list.add(new android.graphics.Rect(0, 0, w, edge));                 // 上
-                                list.add(new android.graphics.Rect(0, h - edge, w, h));            // 下
-                                list.add(new android.graphics.Rect(0, 0, edge, h));                 // 左
-                                list.add(new android.graphics.Rect(w - edge, 0, w, h));             // 右
-                                web.setSystemGestureExclusionRects(list);
-                            } catch (Throwable ignored) { }
-                        }
-                    }, 1500);
-                }
-            } catch (Throwable ignored) { }
             root.addView(web, 0, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         } catch (Throwable ignored) { }

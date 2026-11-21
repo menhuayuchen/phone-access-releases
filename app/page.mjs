@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.68';
+  const PA_PAGE_VER = '2026-11-21.70';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7030,8 +7030,15 @@ window.__paMouseButton = function (b, down) {
     if (bb < 0 || bb > 2) return;
     paDbg('APK btn=' + bb + ' down=' + (down ? 1 : 0));
     if (down) {
-      if (!mouseBtns.has(bb)) { mouseBtns.add(bb); queue({ t: 'down', b: bb }); }
+      if (bb === 1) {
+        // 游戏模式右键 = 开关式按住（和 pointer 通路保持同一语义）
+        if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
+        else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
+      } else if (!mouseBtns.has(bb)) {
+        mouseBtns.add(bb); queue({ t: 'down', b: bb });
+      }
     } else {
+      if (bb === 1) { try { flushQueue(); } catch (e0) { } return; }   // 开关不受物理松开影响
       if (mouseBtns.delete(bb)) queue({ t: 'up', b: bb });
     }
     try { flushQueue(); } catch (e2) { }     // 按键事件立刻走，不攒批次
@@ -7042,6 +7049,17 @@ window.__paMouseButton = function (b, down) {
 function paDbg(s) {
   try { queue({ t: 'dbg', s: String(s).slice(0, 90) }); flushQueue(); } catch (e) { }
 }
+
+// 2026-11-21：pointer lock 诊断（用户报"安卓鼠标依旧影响操作"，要先确认锁到底有没有拿到）
+try {
+  document.addEventListener('pointerlockchange', function () {
+    paDbg('LOCKCHG ' + (document.pointerLockElement ? 'locked' : 'free'));
+  });
+  document.addEventListener('pointerlockerror', function () { paDbg('LOCKERR'); });
+  setInterval(function () {
+    try { if (paGameOn()) paDbg('LOCK=' + (document.pointerLockElement ? 1 : 0)); } catch (e) { }
+  }, 6000);
+} catch (e) { }
 
 function releaseAllMouseBtns(why) {
   try {
@@ -13187,7 +13205,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.68';
+export const PAGE_VER = '2026-11-21.70';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
