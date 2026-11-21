@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.70';
+  const PA_PAGE_VER = '2026-11-21.71';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -816,6 +816,22 @@ try {
 } catch (e) {}
 const view = { scale: 1, tx: 0, ty: 0 };
 let viewPan = null;
+// 2026-11-21：放大态单指平移的 **touch 通道兜底**。
+// 手机端常见 pointerdown 建了 viewPan、但 pointermove 被浏览器吞掉（pointercancel / 系统手势接管），
+// 单指拖动就完全不动。touch 通道一定存在，这里用同一套钳制逻辑接管平移。
+let touchPan = null;
+// 2026-11-21：双指捏合 = 本机画面缩放。判据**故意从严**，保证双指滚动的手感与行为一点不变：
+//   · 质心移动 ≥8px  → 永久判成滚轮（老行为，一字不改）
+//   · 质心不动 + 张开度变化 ≥15% 且已过 70ms → 判成捏合
+// 关掉双指捏合（回到只有三指能缩放）有两条路，都不用进开发者工具：
+//   ① 打开页面时在地址后面加 &no2f=1
+//   ② 控制台 localStorage.setItem('pa.twoFingerZoom','0') 后刷新
+function paTwoFingerZoom() {
+  try {
+    if (/[?&]no2f=1(?:&|$)/.test(location.search || '')) return false;
+    return localStorage.getItem('pa.twoFingerZoom') !== '0';
+  } catch (e) { return true; }
+}
 const activePtr = new Map();
 let scrollAnchor = null;
 let wheelAccP = 0;
@@ -6273,6 +6289,27 @@ function paFitMode() { return 'contain'; }
     paBoxDirty();
     sync();
   }
+  // 2026-11-21（用户实测"进出全屏之后触控就废了，必须刷新"）—— 第一层：
+  // 手机常用系统手势或浏览器自带 UI 退出全屏，这种退出**不走** applyFill(false)，
+  // 于是 paFill、按钮文案、localStorage.paFillMode、横屏锁会永久停在"全屏"，坐标基准也跟着错。
+  // 这里监听真实全屏状态：掉出全屏就复位一次（顺带清掉可能卡住的指针状态）。
+  function onFsChange() {
+    try {
+      if (!document.fullscreenElement && paFill) {
+        paFill = false;
+        try { window.__paFill = false; } catch (e2) { }
+        try { localStorage.setItem(KEY, '0'); } catch (e2) { }
+        try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e2) { }
+        try { resetStuckPointer(); } catch (e2) { }
+        paBoxDirty();
+        sync();
+      }
+    } catch (e2) { }
+  }
+  try {
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+  } catch (e2) { }
   // 恢复上次选择（默认"完整"，与平板现状一致，不改变老用户观感）
   try { applyFill(localStorage.getItem(KEY) === '1', false); } catch (e) { applyFill(false, false); }
   // 2026-11-19：上次选了"铺满"的用户，这次进来**只要点一下画面**就自动进全屏 + 锁横屏。
@@ -7189,6 +7226,19 @@ if (kbundo) {
 let ptr = null, longTimer = null, moved = false, dragBtn = -1, pinch = null, zoomG = null, viewG = null, zoomCtrl = false, lastTapAt = 0;
 // 多指手势期间置 true：抬手时不能把"最后一个手指离开"当成单点（缩放后尤其明显）
 let multiGesture = false;
+// 2026-11-21（用户实测"进出全屏之后触控就废了，必须刷新"）—— 第二层：
+// 全屏切换会吞掉 pointerup，也不一定补发 pointercancel，ptr 就永久停在"按下"状态；
+// 下面 pointerdown 里那句 if (ptr && !ptr.up) return 会把之后**所有**单指触摸全部拦掉。
+// 修法：新一轮主指针落下即视为上一轮已结束，无条件清残留。
+function resetStuckPointer() {
+  try {
+    if (longTimer) { clearTimeout(longTimer); longTimer = null; }
+    try { stopLongRing(false); } catch (e) { }
+    if (ptr && !ptr.up) ptr = null;
+    dragBtn = -1;
+    moved = false;
+  } catch (e) { }
+}
 
 // 2026-11-07：外接鼠标走"电脑鼠标逻辑"。触屏那套（点哪移哪+点击、长按右键、拖动阈值）不参与。
 let mouseBtnDown = -1;
@@ -7321,6 +7371,11 @@ overlay.addEventListener('pointerdown', (e) => {
   if (e.isPrimary) {
     activePtr.clear();
     multiGesture = false;
+    // 2026-11-21（用户实测"进出全屏之后触控就废了，必须刷新"）—— 第三层：
+    // 全屏切换会吞掉 pointerup（也不一定补发 pointercancel），ptr 就永久停在"按下"，
+    // 下面那句 if (ptr && !ptr.up) return 会把之后所有单指触摸全部拦掉。
+    // 新一轮主指针落下 = 上一轮一定已经结束，无条件清残留。
+    resetStuckPointer();
   }
   activePtr.set(e.pointerId, { x: e.clientX, y: e.clientY });
   // 多指（第二根及以后）落下：取消单指状态与画面平移，别让抬手被当成点击
@@ -7396,7 +7451,10 @@ overlay.addEventListener('pointermove', (e) => {
   if (activePtr.has(e.pointerId)) activePtr.set(e.pointerId, { x: e.clientX, y: e.clientY });
   // 2026-11-07 修：原来 >=2 把三指也算成双指滚动，于是滚轮和缩放同时触发（手势打架）。
   // 现在只认「正好两根」，三指及以上统一交给缩放手势。
-  if (activePtr.size === 2) {
+  // 2026-11-21（双指捏合）：两指会话正在判定、或已判成捏合（viewG.mode 不是 'scroll'）时禁止再发滚轮，
+  // 否则「捏合放大」的同时电脑那边还在滚，手势打架。判成 scroll 才交回下面这套**不变的**老逻辑。
+  // 注意：viewG 为 null（系统缩放模式 / 三指 / 用户关掉了双指捏合）时这个条件恒为真 → 行为与之前完全一致。
+  if (activePtr.size === 2 && !(viewG && viewG.mode !== 'scroll')) {
     let sy = 0, n = 0;
     activePtr.forEach(function (v) { sy += v.y; n++; });
     const avgY = sy / n;
@@ -7658,6 +7716,9 @@ overlay.addEventListener('pointercancel', () => {
   if (longTimer) { clearTimeout(longTimer); longTimer = null; try { stopLongRing(false); } catch (e) { } }
   if (ptr && !ptr.up) { queue({ t: 'up', b: dragBtn === 1 ? 1 : 0 }); }
   ptr = null; dragBtn = -1; moved = false;
+  // 2026-11-21：手势被浏览器取消 → 平移会话一起作废。不清的话 viewPan 会一直挂着，
+  // touch 通道的兜底判据（!(viewPan && viewPan.moved)）就永远接管不了。
+  viewPan = null;
 });
 
 // 双指滑动 = 滚轮；三指及以上捏合 = 缩放（Ctrl+滚轮）
@@ -7697,24 +7758,56 @@ function releaseZoomCtrl() {
 }
 
 overlay.addEventListener('touchstart', (e) => {
+  // 2026-11-21：放大态下单指落下 → 记录 touch 平移基线。
+  // 平移是**本机**操作、不受「控制」开关限制，所以这句必须放在下面的控制门禁之前。
+  if (e.touches.length === 1 && zoomMode === 'view' && view.scale > 1.0001) {
+    const t9 = e.touches[0];
+    touchPan = { x: t9.clientX, y: t9.clientY, tx: view.tx, ty: view.ty, moved: false };
+  } else {
+    touchPan = null;
+  }
   // 2026-11-19（"有时生效有时不生效"的真凶之一）：画面缩放是**本机**操作，不该受「控制」开关限制。
   // 原来这里无条件 return，用户只要点过「控制」把遥控关掉，三指就完全没反应。
-  if (!state.control && !(zoomMode === 'view' && e.touches.length >= 3)) return;
+  // 2026-11-21：双指也可能要判捏合 —— 控制关掉时"双指"原本什么都不做，这里只多给一个**候选**会话；
+  // 判成滚动时因为 pinch 没建（见下），所以仍然什么都不发，行为与之前完全一致。
+  const cand2 = (zoomMode === 'view' && e.touches.length === 2 && !viewG && paTwoFingerZoom());
+  if (!state.control && !(zoomMode === 'view' && e.touches.length >= 3) && !cand2) return;
   if (e.touches.length >= 2) multiGesture = true;
   // 2026-11-19：手势进行中又有手指落下/抬起时，浏览器会再发一次 touchstart。
   // 这里必须**保留当前会话**，否则起始锚点被重置（画面跳一下）或掉进 pinch 分支（缩放中断）。
-  if (viewG && e.touches.length >= 2) return;
+  // 2026-11-21：只保留**已判定**的会话（三指缩放进行中又落一根手指）。
+  // 两指的"候选"会话遇到第三根手指要丢掉，否则起始张开度还是按两指算的 → 比例突变会跳。
+  if (viewG && viewG.mode && e.touches.length >= 2) return;
+  if (viewG && !viewG.mode && e.touches.length >= 3) viewG = null;
   if (e.touches.length === 2) {
     const pts = touchPoints(e);
     const c = pointsCenter(pts);
     cancelSinglePointer();
     releaseZoomCtrl();
     zoomG = null;
-    // 只在这里定位一次：之后手指怎么动，光标都不再跟
-    pinch = { ax: c.x, ay: c.y, lastY: c.y, acc: 0 };
-    const p = toScreen(c.x, c.y);
-    queue({ t: 'move', x: p.x, y: p.y });
-    showDot(c.x, c.y);
+    if (state.control) {
+      // 只在这里定位一次：之后手指怎么动，光标都不再跟
+      pinch = { ax: c.x, ay: c.y, lastY: c.y, acc: 0 };
+      const p = toScreen(c.x, c.y);
+      queue({ t: 'move', x: p.x, y: p.y });
+      showDot(c.x, c.y);
+    } else {
+      // 控制关掉时不建 pinch、不发 move —— 否则判成"滚动"就会在控制关闭的情况下发滚轮（那是行为变化）
+      pinch = null;
+    }
+    // 2026-11-21：建立**候选**会话（双指捏合 = 本机画面缩放）。真正的分流在 touchmove：
+    //   · 质心移动 ≥8px                    → 永久判成滚轮（老逻辑，一字不改）
+    //   · 质心不动 + 张开度变化 ≥15%（已过 70ms）→ 判成捏合
+    if (cand2) {
+      const d2 = pointsSpread(pts, c);
+      viewG = {
+        mode: null,
+        startScale: view.scale, startTx: view.tx, startTy: view.ty,
+        startDist: d2, dist: d2, startC: c, curC: c, lastMove: 0, t0: Date.now()
+      };
+    } else {
+      viewG = null;
+    }
     return;
   }
   if (e.touches.length >= 3) {
@@ -7731,6 +7824,7 @@ overlay.addEventListener('touchstart', (e) => {
       // 之后每帧按"起始手心下那个内容点 → 钉到当前手心"来算。旧实现每帧拿当前手心当不动点，
       // 手指在动、画面也在动，两次误差叠加 → 中心会漂。
       viewG = {
+        mode: 'zoom',   // 2026-11-21：三指进来直接就是画面缩放，不参与双指的分流判定
         startScale: view.scale, startTx: view.tx, startTy: view.ty,
         startDist: d, dist: d, startC: c, curC: c, lastMove: 0
       };
@@ -7755,6 +7849,25 @@ overlay.addEventListener('touchstart', (e) => {
 }, { passive: true });
 
 overlay.addEventListener('touchmove', (e) => {
+  // 2026-11-21 兜底：手机端 pointerdown 建了 viewPan、但 pointermove 被浏览器吞掉
+  // （pointercancel / 系统手势接管）时，单指拖动就完全不动。touch 通道一定存在，这里接管平移。
+  // 只在"pointer 通道没真正动起来"（viewPan 没 moved）时接管 —— 否则两条通道会同时写 view.tx。
+  // 钳制口径与 pointermove 里的 viewPan 完全一致（同一个 stage 矩形、同一个 14px 阈值），不引入第二套真值。
+  if (touchPan && e.touches.length === 1 && zoomMode === 'view' && view.scale > 1.0001 && !(viewPan && viewPan.moved)) {
+    const t0 = e.touches[0];
+    const ddx = t0.clientX - touchPan.x, ddy = t0.clientY - touchPan.y;
+    if (!touchPan.moved && (Math.abs(ddx) > 14 || Math.abs(ddy) > 14)) touchPan.moved = true;
+    if (touchPan.moved) {
+      // 关键：让 pointerup 别把"已经在平移"当成一次点击（否则平移完会顺手点一下远端）
+      if (viewPan) viewPan.moved = true;
+      const rr = stage.getBoundingClientRect();
+      view.tx = Math.min(0, Math.max(rr.width * (1 - view.scale), touchPan.tx + ddx));
+      view.ty = Math.min(0, Math.max(rr.height * (1 - view.scale), touchPan.ty + ddy));
+      applyView();
+      return;
+    }
+  }
+
   // 2026-11-19：画面缩放是本机操作 —— 已在进行中的缩放（viewG）不受「控制」开关限制。
   if (!state.control && !viewG) return;
 
@@ -7763,17 +7876,38 @@ overlay.addEventListener('touchmove', (e) => {
     const pts = touchPoints(e);
     const c = pointsCenter(pts);
     const d = pointsSpread(pts, c);
-    const now = Date.now();
-    if (now - viewG.lastMove > 16) {
-      viewG.lastMove = now;
-      viewG.curC = c;
-      viewG.dist = d;
-      viewApplyGesture(viewG);
-      const p = toScreen(c.x, c.y);
-      queue({ t: 'move', x: p.x, y: p.y });
-      showDot(c.x, c.y);
+    // 2026-11-21（双指捏合）：先分流，**一旦判了就不再改判**。
+    //   · 质心移动 ≥8px                        → 'scroll'：落回下面原来的滚轮通路（一字不改）
+    //   · 质心不动 + 张开度变化 ≥15%（已过 70ms） → 'zoom'
+    //   · 其余（刚落指、还没趋势）              → 先不动：既不缩放也不发滚轮
+    // 这样"双指滚动"不可能被误判成缩放：真滚动时质心必然先越过 8px。
+    if (!viewG.mode) {
+      const cm = Math.hypot(c.x - viewG.startC.x, c.y - viewG.startC.y);
+      const ratio = d / Math.max(1, viewG.startDist);
+      if (cm >= 8) {
+        // 判成滚动：这里**不动 pinch.lastY / acc**，让滚轮从手指落下那一刻起完整累计，
+        // 判定前的位移一点不丢（和改造前的累计总量完全一致）。
+        viewG.mode = 'scroll';
+      } else if (viewG.t0 && (Date.now() - viewG.t0) >= 70 && Math.abs(ratio - 1) >= 0.15) {
+        viewG.mode = 'zoom';
+      } else {
+        return;
+      }
     }
-    return;
+    if (viewG.mode === 'zoom') {
+      const now = Date.now();
+      if (now - viewG.lastMove > 16) {
+        viewG.lastMove = now;
+        viewG.curC = c;
+        viewG.dist = d;
+        viewApplyGesture(viewG);
+        const p = toScreen(c.x, c.y);
+        queue({ t: 'move', x: p.x, y: p.y });
+        showDot(c.x, c.y);
+      }
+      return;
+    }
+    // mode === 'scroll'：不 return，落到下面的双指滚轮分支（原逻辑，逐字未改）
   }
 
   // 系统缩放：质心=手心；跟随质心移动并换算成 Ctrl+滚轮格数
@@ -7827,7 +7961,8 @@ overlay.addEventListener('touchend', (e) => {
   if (e.touches.length === 0) {
     if (longTimer) { clearTimeout(longTimer); longTimer = null; try { stopLongRing(false); } catch (e) { } }
     ptr = null; dragBtn = -1; moved = false;
-    viewPan = null;
+    // 2026-11-21：touch 通道的平移基线也要清 —— 否则残留的起点会让下一次单指一落下就"跳"
+    viewPan = null; touchPan = null;
     activePtr.clear();
     // 所有手指都抬起后延迟复位：先让这一轮的 pointerup 处理完，再允许下一次单点
     setTimeout(() => { multiGesture = false; }, 0);
@@ -7839,7 +7974,8 @@ overlay.addEventListener('touchcancel', () => {
   pinch = null;
   zoomG = null;
   viewG = null;
-  viewPan = null;
+  // 2026-11-21：touch 通道的平移基线也一起清 —— 否则残留的起点会让下一次单指一落下就"跳"
+  viewPan = null; touchPan = null;
   ptr = null; dragBtn = -1; moved = false;
   activePtr.clear();              // 关键：别让残留指针把下一次单指拖拽当成多指
   multiGesture = false;
@@ -13205,7 +13341,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.70';
+export const PAGE_VER = '2026-11-21.71';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
