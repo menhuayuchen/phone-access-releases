@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.38';
+  const PA_PAGE_VER = '2026-11-21.40';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1134,8 +1134,15 @@ try {
       if (!w || w.readyState !== 1) return;
       if (!h264.lastFrameAt) return;
       if (Date.now() - h264.lastFrameAt <= 2500) return;
-      if (Date.now() - (h264.wdAt || 0) <= 10000) return;
+      // 2026-11-21（用户实测「切网后画面 7~8 秒才回来」）：原限流 10 秒太粗 ——
+      // 2.5 秒那次重连时网络往往还没恢复，失败后要等到 12.5 秒才再试。
+      // 改成：每次触发就给 2.5 秒宽限、限流 2.5 秒 → 网络一回来最多再等 2.5 秒就重连上。
+      if (Date.now() - (h264.wdAt || 0) <= 2500) return;
       h264.wdAt = Date.now();
+      h264.lastFrameAt = Date.now();      // 给这一轮 2.5 秒宽限，避免同一次卡顿里连环触发
+      // 2026-11-21：换网属于"整条链路换了"，声音也一并**彻底重建**（见 startPcmAudio 的 reuse 判定），
+      // 否则旧音频状态（积压/重采样比/播放位置）可能带进新链路 → 恢复瞬间变调/怪声。
+      try { window.__pcmWorkletReady = 0; } catch (e0) { }
       try { console.log('h264: WS 2.5 秒没新帧（换网 / 僵尸连接？）→ 主动重连'); } catch (e1) { }
       try { restartH264(); } catch (e2) { }
     } catch (e) { }
@@ -5851,7 +5858,14 @@ async function startPcmAudio() {
             try {
               const _m = JSON.parse(ev.data);
               if (_m && _m.type === 'audio-skip') {
-                try { node.port.postMessage({ reset: true }); } catch (e1) { }
+                // 2026-11-21（换网恢复变调/短空档）：服务端丢块通知是**成批**到达的
+                // （每 200ms 一条；卡 2 秒就有 ~10 条）。原来每条都 reset 播放器 →
+                // 一秒内十几次"清空+重攒"，听感就是碎片化 + 严重变调。这里 500ms 内只 reset 一次。
+                const _nowR = Date.now();
+                if (_nowR - (window.__pcmLastResetAt || 0) > 500) {
+                  window.__pcmLastResetAt = _nowR;
+                  try { node.port.postMessage({ reset: true }); } catch (e1) { }
+                }
                 if (window.__pcm) window.__pcm.skips = (Number(window.__pcm.skips) || 0) + 1;
               }
             } catch (e0) { }
@@ -12796,7 +12810,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.38';
+export const PAGE_VER = '2026-11-21.40';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
