@@ -1353,6 +1353,13 @@ const H264_WS_HIGH = (() => {
   try { const v = Number(cfgH264 && cfgH264.wsHighBytes); return (v >= 16384 && v <= 1048576) ? Math.round(v) : 96 * 1024; }
   catch { return 96 * 1024; }
 })();
+// 2026-11-21（实测：App 退到后台/通知栏后面时 WebView 被系统节流 → 不读 socket →
+// 发送队列塞满 → 每一帧都触发 gap → ABR 被压到地板 2000，用户切回来时画面又花又慢，
+// 恢复要 30 秒级。现场数据：abr=2000、gaps1=234、60 丢/秒）。
+// 低水位 = 恢复阈值；暂停中不计 gap、不发帧，让 ABR 保持干净。
+const H264_WS_LOW = Math.max(8192, Math.round(H264_WS_HIGH * 0.2));
+let h264WsPausedCount = 0;    // 判定为"客户端暂停/被节流"的次数
+let h264WsPausedNow = 0;      // 当前处于暂停态的观众数
 let h264WsDropCount = 0;      // 因为客户端跟不上而丢掉的帧数
 let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数（总数，保留给 /h264-status）
 // 2026-11-19：**gap 要按流分开计**。以前只有一个全局计数，第二路的设备一卡，
@@ -1458,10 +1465,38 @@ function h264WsNeedKey(ws) {
   } catch { }
 }
 function h264SendFrame(ws, tsUs, key, data) {
+  // 2026-11-21：**暂停的观众不许拖垮自适应**。
+  // 缓冲退到低水位 → 解除暂停，请求一个 IDR 再放行（避免花屏）。
+  if (ws.__paused) {
+    const bwP = ws.bufferedAmount | 0;
+    if (bwP <= H264_WS_LOW) {
+      ws.__paused = false;
+      h264WsPausedNow = Math.max(0, h264WsPausedNow - 1);
+      ws.__gap = true;
+      ws.__gapAt = Date.now();
+      h264WsNeedKey(ws);
+      try { console.log('h264: 客户端恢复（缓冲 ' + Math.round(bwP / 1024) + 'KB）→ 请求关键帧'); } catch { }
+    } else {
+      return;   // 暂停期间：不发、不计数（关键：不喂 ABR 的 gap 信号）
+    }
+  }
   if (ws.__gap) {
     // 等关键帧期间：delta 帧一律不发（发了就是花屏）
     if (!key) { h264WsDropCount++; ws.__dropN = (ws.__dropN | 0) + 1; return; }
   } else if (ws.bufferedAmount > H264_WS_HIGH) {
+    // 连续塞满超过 1.5 秒 → 不是"网络抖一下"，是客户端根本不在读（退后台/被节流）→ 判暂停
+    if (ws.__gapAt && (Date.now() - ws.__gapAt) > 1500 && !ws.__paused) {
+      ws.__paused = true;
+      h264WsPausedNow++;
+      h264WsPausedCount++;
+      try {
+        console.log('h264: 判定客户端暂停（缓冲 ' + Math.round(ws.bufferedAmount / 1024) + 'KB 持续 '
+          + (Date.now() - ws.__gapAt) + 'ms，client=' + String(ws.__cid || '-').slice(0, 12) + '）'
+          + ' → 停止发送、冻结自适应（不把 ABR 拖到地板）');
+      } catch { }
+      return;
+    }
+    if (!ws.__gapAt) ws.__gapAt = Date.now();
     ws.__gap = true;
     ws.__gapAt = Date.now();
     h264WsGapCount++;
@@ -11233,7 +11268,7 @@ async function handler(req, res) {
       // 2026-11-19（第二路独立自适应）：第二路自己的码率状态（与主路完全隔离）
       abr2: { kbps: ABR2.kbps | 0, target: ABR2.target | 0, calm: ABR2.calm | 0 },
       // 2026-11-19：gap 按流分开，排障时能看出是主路还是第二路在掉队
-      wsGaps1: h264WsGap1, wsGaps2: h264WsGap2,
+      wsGaps1: h264WsGap1, wsGaps2: h264WsGap2, wsPaused: h264WsPausedCount, wsPausedNow: h264WsPausedNow,
       inKey: INPUT_STATS.key, inMm: INPUT_STATS.mm, inMove: INPUT_STATS.move,
       // 2026-11-19：被推迟的第二路换档（主路有观众时不动主路，等他们走）
       dualPending: h264.dualPending ? { w: h264.dualPending.w, h: h264.dualPending.h, fps: h264.dualPending.fps } : null,
