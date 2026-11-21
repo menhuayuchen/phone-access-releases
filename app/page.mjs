@@ -713,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.55';
+  const PA_PAGE_VER = '2026-11-21.57';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7295,6 +7295,11 @@ overlay.addEventListener('pointermove', (e) => {
       clearTimeout(longTimer); longTimer = null;
       try { stopLongRing(false); } catch (e4) { }
     }
+    // 2026-11-21：触摸拖动也夹单次增量（同上，防"飞一下"）
+    if (Math.abs(dx) > 600 || Math.abs(dy) > 600) {
+      try { window.__mmJumpDrop = (window.__mmJumpDrop || 0) + 1; } catch (e9) { }
+      dx = 0; dy = 0;
+    }
     if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
       _g.moved = true;                       // 2026-11-21：抬起时据此判断"是转视角，不是点击"
       try { stopLongRing(false); } catch (e0) { }
@@ -7339,7 +7344,16 @@ overlay.addEventListener('pointermove', (e) => {
       if (_dx || _dy) {
         _g.moved = true;
         const _k = paGameSens();
-        queue({ t: 'mm', dx: Math.round(_dx * _k), dy: Math.round(_dy * _k) });
+        // 2026-11-21（用户实测：移动鼠标时光标偶尔"飞一下"）：浏览器在焦点切换/掉帧/capture 恢复时
+        // 会给一个巨大的 movementX/Y（几百像素），乘上灵敏度就变成"光标突然飞出去"。
+        // 这里把单次增量夹在 ±60，超出的丢弃（真·快速甩动也是连续小增量累加，不会被误伤）。
+        if (Math.abs(_dx) > 600 || Math.abs(_dy) > 600) {
+          try { window.__mmJumpDrop = (window.__mmJumpDrop || 0) + 1; } catch (e) { }
+        } else {
+          const _mx = Math.max(-200, Math.min(200, _dx * _k));
+          const _my = Math.max(-200, Math.min(200, _dy * _k));
+          queue({ t: 'mm', dx: Math.round(_mx), dy: Math.round(_my) });
+        }
       }
       if (window.__paExp && window.__paExp.real) { try { document.body.classList.add('mouse-real'); } catch (e) { } }
       const _dd = document.getElementById('dot');
@@ -13053,7 +13067,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.55';
+export const PAGE_VER = '2026-11-21.57';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

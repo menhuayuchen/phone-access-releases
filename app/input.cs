@@ -615,23 +615,57 @@ static class Program
     [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr hdc, int x, int y, IntPtr hIcon, int cx, int cy, int istep, IntPtr hbrFlickerFree, int diFlags);
     static IntPtr pngCursor = IntPtr.Zero;
     static string pngB64 = "";
+    // 2026-11-21（用户实测"真光标黑边不准、I 字在平板上变成白色"）：
+    // 原来的做法是 DrawIconEx 往透明位图上画 —— 单色光标（I 字/十字）走 AND/XOR 掩码，
+    // 落在透明底上会被画成白色、边框也丢。单看掩码位图同样不可靠（系统共享光标句柄的位图可能是空的，
+    // 实测 IDC_IBEAM 读出来全透明）。**正解：双底色反解 alpha** ——
+    //   同一个光标分别画在黑底和白底上，两图相减就得到 (255-alpha)，再按预乘公式反解出真彩。
+    // 单色/彩色光标通吃，也不依赖 alpha 通道是否存在，画出来就是 Windows 上看到的像素。
     static string CursorPng(IntPtr hCursor, int w, int h)
     {
         try
         {
-            using (var b = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            int W = Math.Max(1, Math.Min(256, w));
+            int H = Math.Max(1, Math.Min(256, h));
+            using (var onBlack = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+            using (var onWhite = new Bitmap(W, H, PixelFormat.Format32bppArgb))
             {
-                using (var g = Graphics.FromImage(b))
+                using (var gb = Graphics.FromImage(onBlack))
                 {
-                    g.Clear(Color.Transparent);
-                    IntPtr hdc = g.GetHdc();
-                    try { DrawIconEx(hdc, 0, 0, hCursor, w, h, 0, IntPtr.Zero, 3); }
-                    finally { g.ReleaseHdc(hdc); }
+                    gb.Clear(Color.Black);
+                    IntPtr hd = gb.GetHdc();
+                    try { DrawIconEx(hd, 0, 0, hCursor, W, H, 0, IntPtr.Zero, 3); }
+                    finally { gb.ReleaseHdc(hd); }
                 }
-                using (var ms = new MemoryStream())
+                using (var gw = Graphics.FromImage(onWhite))
                 {
-                    b.Save(ms, ImageFormat.Png);
-                    return Convert.ToBase64String(ms.ToArray());
+                    gw.Clear(Color.White);
+                    IntPtr hd = gw.GetHdc();
+                    try { DrawIconEx(hd, 0, 0, hCursor, W, H, 0, IntPtr.Zero, 3); }
+                    finally { gw.ReleaseHdc(hd); }
+                }
+                using (var outB = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+                {
+                    for (int y = 0; y < H; y++)
+                    {
+                        for (int x = 0; x < W; x++)
+                        {
+                            Color db = onBlack.GetPixel(x, y);
+                            Color dw = onWhite.GetPixel(x, y);
+                            int dd = Math.Max(Math.Abs(dw.R - db.R), Math.Max(Math.Abs(dw.G - db.G), Math.Abs(dw.B - db.B)));
+                            int a = 255 - dd;
+                            if (a <= 4) { outB.SetPixel(x, y, Color.Transparent); continue; }
+                            int r = Math.Min(255, db.R * 255 / a);
+                            int g2 = Math.Min(255, db.G * 255 / a);
+                            int b2 = Math.Min(255, db.B * 255 / a);
+                            outB.SetPixel(x, y, Color.FromArgb(a, r, g2, b2));
+                        }
+                    }
+                    using (var ms = new MemoryStream())
+                    {
+                        outB.Save(ms, ImageFormat.Png);
+                        return Convert.ToBase64String(ms.ToArray());
+                    }
                 }
             }
         }
