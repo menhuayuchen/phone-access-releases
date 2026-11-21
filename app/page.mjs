@@ -713,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.52';
+  const PA_PAGE_VER = '2026-11-21.53';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7163,7 +7163,12 @@ overlay.addEventListener('pointerdown', (e) => {
     if (e.button === 2) return;
     const qm0 = layoutPoint(e.clientX, e.clientY);
     const pm0 = toScreen(qm0.x, qm0.y);
-    queue({ t: 'move', x: pm0.x, y: pm0.y });
+    // 2026-11-21：游戏模式下鼠标按下不发绝对定位（会把光标钉到指针位置），只发按键
+    if (paGameOn()) {
+      try { window.__paGameMouse.mLast = { x: qm0.x, y: qm0.y }; window.__paGameMouse.moved = false; } catch (e) { }
+    } else {
+      queue({ t: 'move', x: pm0.x, y: pm0.y });
+    }
     if (window.__paExp && window.__paExp.real) {
       try { document.body.classList.add('ext-mouse'); } catch (e) { }
       try { if (window.__paCurLocal) window.__paCurLocal(pm0.x, pm0.y); } catch (e) { }
@@ -7309,6 +7314,26 @@ overlay.addEventListener('pointermove', (e) => {
   // 手机外接鼠标：不需要按下也能移动（悬停），画一个箭头光标，隐藏触屏黄点
   if (isMousePtr(e) && state.control) {   // 外接鼠标：直接控制电脑鼠标，并按开关自动切真光标
     mouseModeOn();
+    // 2026-11-21（用户实测：手指能转视角、**外接鼠标不能**）：鼠标这条路径原来一直发**绝对坐标** move，
+    // 而游戏（指针锁定/raw input）只认相对位移 → 鼠标怎么动都不转视角。这里跟触摸对齐走 mm。
+    if (paGameOn()) {
+      const _g = window.__paGameMouse;
+      let _dx = Number(e.movementX) || 0, _dy = Number(e.movementY) || 0;
+      if (!_dx && !_dy) {                       // 有的 WebView 不给 movementX → 用位置差兜底
+        const _qm = layoutPoint(e.clientX, e.clientY);
+        if (_g.mLast) { _dx = _qm.x - _g.mLast.x; _dy = _qm.y - _g.mLast.y; }
+        _g.mLast = { x: _qm.x, y: _qm.y };
+      }
+      if (_dx || _dy) {
+        _g.moved = true;
+        const _k = paGameSens();
+        queue({ t: 'mm', dx: Math.round(_dx * _k), dy: Math.round(_dy * _k) });
+      }
+      if (window.__paExp && window.__paExp.real) { try { document.body.classList.add('mouse-real'); } catch (e) { } }
+      const _dd = document.getElementById('dot');
+      if (_dd) _dd.style.display = 'none';
+      return;
+    }
     const qm = layoutPoint(e.clientX, e.clientY);
     const pm = toScreen(qm.x, qm.y);
     // 不再 20ms 节流：鼠标要跟手（queue 内部已有 8ms 批量）
@@ -7383,7 +7408,15 @@ overlay.addEventListener('pointermove', (e) => {
 overlay.addEventListener('pointerup', (e) => {
   try { window.__tapDbg.up++; } catch (e0) { }
   if (isMousePtr(e)) {
-    if (mouseBtnDown >= 0) { const mb = mouseBtnDown; mouseBtnDown = -1; queue({ t: 'up', b: mb }); }
+    if (mouseBtnDown >= 0) {
+      const mb = mouseBtnDown; mouseBtnDown = -1;
+      // 2026-11-21：游戏模式下"拖动过"就不发 click（否则转完视角会顺手来一枪）
+      let _skip = false;
+      try { if (paGameOn() && window.__paGameMouse.moved) _skip = true; } catch (e0) { }
+      if (!_skip) queue({ t: 'up', b: mb });
+      else queue({ t: 'up', b: mb });     // 抬起事件必须发（按键状态要归位）
+      try { if (window.__paGameMouse) window.__paGameMouse.moved = false; } catch (e1) { }
+    }
     return;
   }
   activePtr.delete(e.pointerId); scrollAnchor = null;
@@ -13008,7 +13041,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.52';
+export const PAGE_VER = '2026-11-21.53';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
