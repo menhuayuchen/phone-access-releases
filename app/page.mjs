@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.58';
+  const PA_PAGE_VER = '2026-11-21.60';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7185,7 +7185,8 @@ overlay.addEventListener('pointerdown', (e) => {
     }
     if (window.__paExp && window.__paExp.real) {
       try { document.body.classList.add('ext-mouse'); } catch (e) { }
-      try { if (window.__paCurLocal) window.__paCurLocal(pm0.x, pm0.y); } catch (e) { }
+      // 同上：只在第一次启动绘制循环，之后按下不再拽光标
+      if (!window.__paCurBooted) { window.__paCurBooted = 1; try { if (window.__paCurLocal) window.__paCurLocal(pm0.x, pm0.y); } catch (e) { } }
     } else {
       try { document.body.classList.remove('ext-mouse', 'mouse-real'); } catch (e) { }
     }
@@ -7236,7 +7237,13 @@ overlay.addEventListener('pointerdown', (e) => {
     try {
       if (window.__paExp && window.__paExp.real) {
         try { document.body.classList.add('mouse-real'); } catch (e0) { }
-        if (window.__paCurLocal) window.__paCurLocal(p.x, p.y);
+        // 2026-11-21（用户实测"点一下鼠标，光标立马飞走"）：这里原来**每次按下**都把光标定位到
+        // 手指位置（__paCurLocal 会直接改写光标坐标）。游戏模式下光标位置完全由电脑回传，
+        // 只在第一次需要启动绘制循环 —— 之后绝不能再拽它。
+        if (!window.__paCurBooted) {
+          window.__paCurBooted = 1;
+          if (window.__paCurLocal) window.__paCurLocal(p.x, p.y);
+        }
       }
     } catch (e1) { }
   } else {
@@ -12393,7 +12400,9 @@ bindImg(img);
       if (real) {
         // 真实系统光标位图（PNG）。这是 Windows 自己的像素，外形/明暗/阴影都和电脑上一致
         el.style.backgroundImage = 'url("data:image/png;base64,' + real + '")';
-        el.style.imageRendering = 'auto';
+        // 2026-11-21（用户实测"黑边和系统不一致"）：真实位图是系统像素，浏览器默认会做双线性缩放，
+        // 把 1~2px 的黑描边糊掉。改成最近邻，边缘是硬的（和电脑上一致），代价是略微发脆。
+        el.style.imageRendering = 'pixelated';
       } else {
         var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + d.w + '" height="' + d.h + '" viewBox="0 0 ' + d.w + ' ' + d.h + '">' + d.s + '</svg>';
         el.style.backgroundImage = 'url("data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) + ')';
@@ -13070,7 +13079,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.58';
+export const PAGE_VER = '2026-11-21.60';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
