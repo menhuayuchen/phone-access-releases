@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.63';
+  const PA_PAGE_VER = '2026-11-21.64';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7021,6 +7021,22 @@ function flushQueue() {
 
 // 兜底：页面失焦 / 切后台 / 被关掉时，把所有还按着的键补发 up。
 // 少了这一步，用户按着 Ctrl 切走（或被通知打断），电脑上就永远卡着 Ctrl。
+// 2026-11-21：APK 把"第 2 个及以后按下的鼠标键"（Android 的 ACTION_BUTTON_PRESS）从这里送进来，
+// 因为它不会变成 pointerdown。和页面自身的 pointer 通路共用同一套状态与兜底逻辑。
+window.__paMouseButton = function (b, down) {
+  try {
+    if (!paGameOn()) return;                 // 只在游戏鼠标模式下接管（其余情况仍走系统 pointer）
+    var bb = Number(b) | 0;
+    if (bb < 0 || bb > 2) return;
+    if (down) {
+      if (!mouseBtns.has(bb)) { mouseBtns.add(bb); queue({ t: 'down', b: bb }); }
+    } else {
+      if (mouseBtns.delete(bb)) queue({ t: 'up', b: bb });
+    }
+    try { flushQueue(); } catch (e2) { }     // 按键事件立刻走，不攒批次
+  } catch (e) { }
+};
+
 function releaseAllMouseBtns(why) {
   try {
     if (!mouseBtns.size) return;
@@ -13124,7 +13140,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.63';
+export const PAGE_VER = '2026-11-21.64';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

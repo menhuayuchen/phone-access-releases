@@ -974,6 +974,16 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) { }
     }
 
+    /** 把"第 2 个及以后按下的鼠标键"告诉页面（页面复用它的 down/up 通路，含去重与兜底补抬）。 */
+    private void injectMouseButton(int b, boolean down) {
+        try {
+            if (web == null) return;
+            String js = "(function(){try{if(window.__paMouseButton)window.__paMouseButton(" + b + ","
+                + (down ? "true" : "false") + ");}catch(e){}})()";
+            web.evaluateJavascript(js, null);
+        } catch (Throwable ignored) { }
+    }
+
     /** 只在游戏鼠标开着时才吃鼠标事件；关闭时完全交回系统（不影响正常点击/悬停）。 */
     @Override
     public boolean onGenericMotionEvent(android.view.MotionEvent ev) {
@@ -984,6 +994,20 @@ public class MainActivity extends Activity {
                 float dx = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_X);
                 float dy = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_Y);
                 if (dx != 0f || dy != 0f) { injectMouseDelta(dx, dy); return true; }
+            }
+            // 2026-11-21（用户实测"按住右键再点左键没反应"）：Android 对鼠标的**第 2 个及以后的键**
+            // 发的是 ACTION_BUTTON_PRESS/RELEASE（第一个键才是 ACTION_DOWN），而 WebView 不把它转成
+            // pointerdown → 页面完全收不到。这里自己收下来，直接告诉页面哪个键按下/抬起了。
+            if (isMouse && rawMouseOn && (ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_PRESS
+                    || ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_RELEASE)) {
+                int btn = ev.getActionButton();
+                int b = (btn == android.view.MotionEvent.BUTTON_SECONDARY) ? 1
+                      : (btn == android.view.MotionEvent.BUTTON_TERTIARY) ? 2
+                      : (btn == android.view.MotionEvent.BUTTON_PRIMARY) ? 0 : -1;
+                if (b >= 0) {
+                    injectMouseButton(b, ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_PRESS);
+                    return true;
+                }
             }
         } catch (Throwable ignored) { }
         return super.onGenericMotionEvent(ev);
@@ -1032,6 +1056,28 @@ public class MainActivity extends Activity {
             web.addJavascriptInterface(new AppBridge(), "paAppBridge");
             setupWebView();
             startRawMousePoll();
+            // 2026-11-21（用户实测"安卓鼠标还是会影响操作"）：系统指针即使不画出来，物理上仍会
+            // 跑到屏幕边缘触发"返回"手势 → 打断操作。把四条边排除掉，边缘手势不再抢输入。
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    web.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                if (web == null) return;
+                                int w = web.getWidth(), h = web.getHeight();
+                                if (w <= 0 || h <= 0) return;
+                                int edge = (int) (16 * getResources().getDisplayMetrics().density);
+                                java.util.List<android.graphics.Rect> list = new java.util.ArrayList<>();
+                                list.add(new android.graphics.Rect(0, 0, w, edge));                 // 上
+                                list.add(new android.graphics.Rect(0, h - edge, w, h));            // 下
+                                list.add(new android.graphics.Rect(0, 0, edge, h));                 // 左
+                                list.add(new android.graphics.Rect(w - edge, 0, w, h));             // 右
+                                web.setSystemGestureExclusionRects(list);
+                            } catch (Throwable ignored) { }
+                        }
+                    }, 1500);
+                }
+            } catch (Throwable ignored) { }
             root.addView(web, 0, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         } catch (Throwable ignored) { }
