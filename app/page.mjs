@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.41';
+  const PA_PAGE_VER = '2026-11-21.42';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5757,6 +5757,7 @@ let audioCtx = null, audioNode = null, audioWs = null;
 //  · pcmSkipUntil —— 断流恢复时浏览器会把卡住期间的 PCM 一次性补发（TCP 积压，最多几百毫秒），
 //    那是陈旧声音，直接播就是「怪声」；到达间隔 >300ms 就丢弃落后的那一段。
 let pcmWsGen = 0, pcmLastMsgAt = 0, pcmSkipUntil = 0;
+let pcmSkipMsLeft = 0;   // 2026-11-21：断流恢复时要丢弃的陈旧音频累计时长（ms）
 // 环形缓冲（交错立体声 Float32）
 // 2026-11-17（音质修复）：目标水位 110ms、软上限 260ms、硬上限 400ms；cap 仍 3 秒。
 const PCM_RING = {
@@ -5829,7 +5830,7 @@ async function startPcmAudio() {
   } catch (e) { }
   audioWs = null;
   const wsGen = ++pcmWsGen;
-  pcmSkipUntil = 0; pcmLastMsgAt = 0;
+  pcmSkipUntil = 0; pcmLastMsgAt = 0; pcmSkipMsLeft = 0;
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!reuse) audioCtx = new AC({ sampleRate: 48000, latencyHint: 'interactive' });
@@ -5892,12 +5893,15 @@ async function startPcmAudio() {
           // 直接播那段陈旧音频 = 变调/回声（用户听到的「非常奇怪」）。这里丢弃落后的那一段。
           const _nowA = Date.now();
           if (pcmLastMsgAt && (_nowA - pcmLastMsgAt) > 300) {
-            pcmSkipUntil = _nowA + Math.min(_nowA - pcmLastMsgAt, 500);
+            // 2026-11-21（实测纠正）：卡了多久就要丢多久 —— 补发是一大串**连续块**，
+            // 按时钟丢（原来 500ms）根本丢不完 → 剩下的被播放器快进播 = 走调。
+            // 改成按"累计丢弃时长"计数（上限 1.5 秒）。
+            pcmSkipMsLeft = Math.min(_nowA - pcmLastMsgAt, 1500);
             try { node.port.postMessage({ reset: true }); } catch (eR) { }
             if (window.__pcm) window.__pcm.staleSkips = (Number(window.__pcm.staleSkips) || 0) + 1;
           }
           pcmLastMsgAt = _nowA;
-          if (_nowA < pcmSkipUntil) return;
+          if (pcmSkipMsLeft > 0) { pcmSkipMsLeft = Math.max(0, pcmSkipMsLeft - 10); return; }
           if (window.__pcm) window.__pcm.chunks++;
           // 2026-11-21（手机端"变调/发闷"）：**AudioContext 的采样率不一定是 48000**（安卓常见 44100）。
           // 服务端 PCM 固定 48k；不重采样就送进 worklet，等于 91.9% 速度播放（音调降 8%），
@@ -12827,7 +12831,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.41';
+export const PAGE_VER = '2026-11-21.42';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

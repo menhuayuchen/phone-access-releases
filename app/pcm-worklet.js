@@ -88,7 +88,14 @@ class PcmPlayer extends AudioWorkletProcessor {
     }
     let dup = false;
     const over = this.avail - this.target;
-    if (over > 48000 * 2 * 0.10) {
+    // 2026-11-21（用户实测「画面恢复后整整 2 秒走调」）：TCP 恢复瞬间会把卡住期间积压的陈旧音频
+    // **一次性补发**（内核发送缓冲能堆 0.5~2 秒，远大于服务端 64KB 的应用层阈值）。
+    // 原来每拍只丢 40ms → 那 1~2 秒都得"快进着播"（听感就是走调）。
+    // 现在：超目标 200ms 就**一次性跳到目标水位**，只留一个交叉淡化的断口。
+    if (over > 48000 * 2 * 0.20) {
+      const _ex = (this.avail - this.target + 1) & ~1;
+      if (_ex > 0) { this.rd = (this.rd + _ex) % cap; this.avail -= _ex; this.hd++; this.xfade = this.RAMP; }
+    } else if (over > 48000 * 2 * 0.10) {
       const d2 = Math.min(over, 48000 * 2 * 0.04) & ~1;
       this.rd = (this.rd + d2) % cap;
       this.avail -= d2;
