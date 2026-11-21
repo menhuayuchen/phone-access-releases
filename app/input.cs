@@ -687,23 +687,29 @@ static class Program
                         for (int y = 0; y < H; y++)
                             for (int x = 0; x < W; x++)
                                 if (op[x, y]) outB.SetPixel(x, y, Color.FromArgb(outB.GetPixel(x, y).A, 0, 0, 0));
-                        // ② 透明处描一圈白（8 邻域，1px）
+                        // ② 透明处描一圈白 —— **按邻域覆盖率做抗锯齿**：
+                        // 上一版是"8 邻域非黑即白"的硬描边，遇到弯曲笔画（I 字两端、手形、缩放箭头）
+                        // 会在斜角/台阶处长出"倒刺"。这里正交邻居算 1.0、对角只算 0.35，
+                        // 覆盖率 0~1 映射成 alpha，斜角处自然变淡 → 曲线边缘是软的，没有锯齿疙瘩。
                         for (int y = 0; y < H; y++)
                         {
                             for (int x = 0; x < W; x++)
                             {
                                 if (op[x, y]) continue;
-                                bool near = false;
-                                for (int dy = -1; dy <= 1 && !near; dy++)
-                                {
-                                    for (int dx = -1; dx <= 1; dx++)
-                                    {
-                                        int nx = x + dx, ny = y + dy;
-                                        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
-                                        if (op[nx, ny]) { near = true; break; }
-                                    }
-                                }
-                                if (near) outB.SetPixel(x, y, Color.FromArgb(210, 255, 255, 255));
+                                double cov = 0;
+                                if (x > 0 && op[x - 1, y]) cov += 1.0;
+                                if (x < W - 1 && op[x + 1, y]) cov += 1.0;
+                                if (y > 0 && op[x, y - 1]) cov += 1.0;
+                                if (y < H - 1 && op[x, y + 1]) cov += 1.0;
+                                if (x > 0 && y > 0 && op[x - 1, y - 1]) cov += 0.35;
+                                if (x < W - 1 && y > 0 && op[x + 1, y - 1]) cov += 0.35;
+                                if (x > 0 && y < H - 1 && op[x - 1, y + 1]) cov += 0.35;
+                                if (x < W - 1 && y < H - 1 && op[x + 1, y + 1]) cov += 0.35;
+                                if (cov <= 0.01) continue;
+                                if (cov > 1.0) cov = 1.0;
+                                int ohA = (int)Math.Round(200 * cov);
+                                if (ohA < 8) continue;
+                                outB.SetPixel(x, y, Color.FromArgb(ohA, 255, 255, 255));
                             }
                         }
                     }
