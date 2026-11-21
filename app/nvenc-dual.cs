@@ -22,6 +22,26 @@
 //   {"kbps":N,"fps":M}             → 流 1
 //   {"kbps":N,"fps":M,"s2":true}   → 流 2
 //   {"key":1}                      → 所有流立刻出 IDR   {"key":2} → 只流 2
+//
+// 2026-11-21【HDR 桌面（方案 A：正确色调映射成 SDR）】—— 为什么这么改 / 怎么回退
+//   症状：Windows 开 HDR 后被控端桌面是 HDR10（实测输出 ColorSpace = RgbFullG2084NoneP2020、10bit、
+//         峰值 1411 nits）。老的 IDXGIOutput1.DuplicateOutput 只能交付 **8bit BGRA8**：高光被裁成死白、
+//         中间调被抬灰 —— 实测改前整屏 **70.5% 的像素三通道全 ≥250**（一张几乎全白的画面）。
+//   做法：色彩空间是 HDR 时改用 Output5.DuplicateOutput1(请求 R16G16B16A16_FLOAT)。DXGI 交付的是
+//         **scRGB 线性（BT.709 基色，1.0 = 80 nits）**，所以数学只有一步：线性 →(软肩压高光)→ sRGB 编码。
+//         全屏三角（SV_VertexID，无顶点缓冲）+ ps_4_0 画到**常驻 BGRA8 纹理**，再进原有
+//         VideoProcessor → NV12 → NVENC（这条链路一字未改，所以码率/帧率/延迟特性不变）。
+//         shader 用 %SystemRoot%\System32\d3dcompiler_47.dll 的 D3DCompile **运行时编译**
+//         （bin 里没有 SharpDX.D3DCompiler，也没有 fxc.exe；VideoProcessor 那条路实测 E_INVALIDARG 已否决）。
+//   回退（三道）：
+//         ① 非 HDR（ColorSpace = RgbFullG22NoneP709 等）**完全走老路**，一行行为都没变；
+//         ② HDR 路径任何一步失败（DuplicateOutput1 / shader 编译 / 纹理 / 转换）→ 立刻回退老
+//            DuplicateOutput，只打一行 [hdr] 日志；hdrBroken 置位后本进程不再尝试 → 主路绝不因 HDR 挂；
+//         ③ 彻底关掉：环境变量 **PA_HDR_OFF=1**（回到改前的纯 8bit 行为）。
+//   测试钩子：**PA_HDR_FORCE=1** → 即使桌面是 SDR 也走 FP16 路径（此时 DXGI 给的是线性化 scRGB，
+//         经转换后应与原来 BGRA8 画面**几乎一致**；用来验证 shader 数学没把颜色搞偏，SDR 老机器也能自测）。
+//   重读时机：每次（重）建 duplication 都重读色彩空间（HDR 可运行时开关）；主循环另外每 2 秒复查一次，
+//         变了立刻重建 duplication —— DXGI 不保证 HDR 切换一定给我们 ACCESS_LOST。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -184,6 +204,32 @@ class NvEncSpike
 
     static SharpDX.Direct3D11.Device dev;
     static SharpDX.DXGI.OutputDuplication dup;
+    // ---------- 2026-11-21 HDR（方案 A）----------
+    // srcHdr = 当前这个 duplication 交付的是 FP16 scRGB（HDR 桌面）→ 每帧先过 TonemapToSdr 再进 VideoProcessor。
+    static bool srcHdr;
+    static readonly bool hdrOff = Environment.GetEnvironmentVariable("PA_HDR_OFF") == "1";     // 彻底关（回退开关）
+    static readonly bool hdrForce = Environment.GetEnvironmentVariable("PA_HDR_FORCE") == "1"; // SDR 桌面也走 FP16（自测钩子）
+    static bool hdrBroken;                    // 管线/复制建不起来 → 本进程永久回退老 8bit 路
+    static bool dupRebuildPending;            // 转换失败 → 下一圈开头重建 duplication（退 SDR）
+    static bool csLogged;                     // 色彩空间只在"第一次/变化时"打一行，避免 2 秒一次刷屏
+    static SharpDX.DXGI.ColorSpaceType curCs = SharpDX.DXGI.ColorSpaceType.RgbFullG22NoneP709;
+    static int csCheckAt;                     // 上次复查色彩空间的 TickCount
+    static SharpDX.Direct3D11.Texture2D tmTex;      // 常驻 BGRA8 目标（尺寸跟抓帧走，变了就重建）
+    static SharpDX.Direct3D11.RenderTargetView tmRtv;
+    static SharpDX.Direct3D11.ClassLinkage tmLink;
+    static SharpDX.Direct3D11.VertexShader tmVS;
+    static SharpDX.Direct3D11.PixelShader tmPS;
+    static SharpDX.Direct3D11.SamplerState tmSamp;
+    static SharpDX.Direct3D11.RasterizerState tmRast;
+    static SharpDX.Direct3D11.Buffer tmCB;
+    static int tmW, tmH;                      // tmTex 的尺寸
+    static int tmFrames, tmFails;             // 转换计数（日志/排障用）
+    const float TM_KNEE = 0.75f;              // 软肩起点（**归一化后**的线性，1.0 = SDR 白点）；> knee 压进 (knee,1)
+    // 2026-11-21【关键·真机踩出来的】scRGB 里 1.0 = 80 nits，但 Windows 把 SDR 内容按「SDR 白点」放大后再合成：
+    // 本机 HDR 开时 SDR 白点 = 240 nits ⇒ SDR 白在缓冲区里是 **3.0** 而不是 1.0。
+    // 不先除以这个倍数，SDR 内容会被整体提亮 3 倍 → 整屏发灰发白（真机实测：不归一化时仍是 70% 死白、
+    // 文字发灰；归一化后与关 HDR 的 SDR 画面几乎一致）。取值见 ReadSdrWhiteScale()。
+    static float tmScale = 1.0f;              // = SDR 白点 / 80nits（HDR 关时是 1.0）
     static SharpDX.Direct3D11.VideoDevice vdev;
     static SharpDX.Direct3D11.VideoContext vctx;
     static int srcW, srcH;
@@ -1287,9 +1333,8 @@ class NvEncSpike
             using (var o = a.GetOutput(0))
             using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
             {
-                var nd = o1.DuplicateOutput(dv);
-                if (dup != null) { try { dup.Dispose(); } catch { } }
-                dup = nd;
+                // 2026-11-21 HDR：统一入口 —— HDR 时拿 FP16（并建 tonemap），否则/失败回老 8bit 路
+                if (!CreateDup(dv, o1)) return false;
                 var desc = o.Description;
                 srcW = Math.Abs(desc.DesktopBounds.Right - desc.DesktopBounds.Left);
                 srcH = Math.Abs(desc.DesktopBounds.Bottom - desc.DesktopBounds.Top);
@@ -1318,7 +1363,8 @@ class NvEncSpike
                 using (var o = a.GetOutput(0))
                 using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
                 {
-                    dup = o1.DuplicateOutput(dev);
+                    // 2026-11-21 HDR：每次（重）建都**重读色彩空间**（HDR 可在运行时开关）
+                    if (!CreateDup(dev, o1)) throw new Exception("CreateDup 失败（HDR 与老 8bit 都建不起来）");
                     // MSDN：重建后第一帧不是真实桌面内容，必须丢掉，否则会编出黑帧/花帧
                     try
                     {
@@ -1344,6 +1390,407 @@ class NvEncSpike
         }
         return false;
     }
+
+    // =====================================================================
+    //  2026-11-21 HDR（方案 A）：FP16 scRGB → 软肩压高光 → sRGB → BGRA8（全在 GPU 上）
+    //  为什么需要：HDR 桌面用老的 DuplicateOutput 只能拿 8bit BGRA8，高光被裁成死白（实测 70.5%）。
+    //  为什么只一步数学：DuplicateOutput1 请求 FP16 时 DXGI 交付的就是 scRGB 线性（BT.709 基色，
+    //  1.0 = 80 nits），所以没有 BT.2020→BT.709 矩阵，只有「线性 → 软肩 → sRGB gamma」。
+    // =====================================================================
+    static int csFails;
+
+    // 这几种色彩空间才是"必须做色调映射的 HDR"。其余（含普通 SDR、BT.2020/G22 这类宽色域 SDR）
+    // 一律走老路 —— 宁可宽色域略有偏差，也不赌一个没验证过的矩阵（非 HDR 行为必须与改前完全一致）。
+    static bool IsHdrCs(SharpDX.DXGI.ColorSpaceType cs)
+    {
+        return cs == SharpDX.DXGI.ColorSpaceType.RgbFullG10NoneP709        // scRGB 线性（Win 开 HDR 的常态）
+            || cs == SharpDX.DXGI.ColorSpaceType.RgbFullG2084NoneP2020     // HDR10（PQ + BT.2020）
+            || cs == SharpDX.DXGI.ColorSpaceType.RgbStudioG2084NoneP2020;
+    }
+
+    // 读输出的色彩空间（Output6.Description1）。读不到就按 SDR 处理 —— 保守方向永远是"走老路"。
+    static SharpDX.DXGI.ColorSpaceType ReadColorSpace(SharpDX.DXGI.Output1 o1)
+    {
+        try
+        {
+            using (var o6 = o1.QueryInterface<SharpDX.DXGI.Output6>())
+            {
+                var d1 = o6.Description1;
+                if (IsHdrCs(d1.ColorSpace) && !csLogged)
+                {
+                    Console.Error.WriteLine("[hdr] 输出详情：bits=" + d1.BitsPerColor
+                        + " minLum=" + d1.MinLuminance.ToString("F1") + " maxLum=" + d1.MaxLuminance.ToString("F1")
+                        + " maxFullFrame=" + d1.MaxFullFrameLuminance.ToString("F1"));
+                }
+                return d1.ColorSpace;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (csFails++ < 3) Console.Error.WriteLine("[hdr] Output6.Description1 读不到（按 SDR 处理）: " + ex.Message);
+            return SharpDX.DXGI.ColorSpaceType.RgbFullG22NoneP709;
+        }
+    }
+
+    // 统一的 duplication 创建入口（TryDuplicateOn / RebuildDup 都走这里）：
+    //   HDR → DuplicateOutput1(FP16) + tonemap 管线；否则/失败 → 老的 DuplicateOutput（8bit BGRA8）。
+    static bool CreateDup(SharpDX.Direct3D11.Device dv, SharpDX.DXGI.Output1 o1)
+    {
+        var cs = ReadColorSpace(o1);
+        bool changed = (cs != curCs) || !csLogged;
+        curCs = cs;
+        bool wantHdr = !hdrOff && !hdrBroken && (IsHdrCs(cs) || hdrForce);
+        if (changed || hdrForce)
+        {
+            Console.Error.WriteLine("[hdr] 桌面色彩空间 = " + cs + (IsHdrCs(cs) ? "（HDR）" : "（SDR）")
+                + " → " + (wantHdr ? "FP16 scRGB + GPU 软肩/sRGB + sRGB 编码" : "老 8bit BGRA8 老路")
+                + (hdrForce && !IsHdrCs(cs) ? " [PA_HDR_FORCE=1]" : ""));
+        }
+        csLogged = true;
+        if (wantHdr && TryDupHdr(dv, o1)) return true;
+
+        var nd = o1.DuplicateOutput(dv);
+        if (dup != null) { try { dup.Dispose(); } catch { } }
+        dup = nd;
+        srcHdr = false;
+        return true;
+    }
+
+    // HDR 那条：DuplicateOutput1 要 FP16，并且把 tonemap 管线一并建好（建不起来就不换，直接回退）。
+    static bool TryDupHdr(SharpDX.Direct3D11.Device dv, SharpDX.DXGI.Output1 o1)
+    {
+        SharpDX.DXGI.OutputDuplication nd = null;
+        try
+        {
+            var fmts = new[] { SharpDX.DXGI.Format.R16G16B16A16_Float };
+            using (var o5 = o1.QueryInterface<SharpDX.DXGI.Output5>())
+                nd = o5.DuplicateOutput1(dv, 0, fmts.Length, fmts);
+            // SDR 白点必须在建 shader 前读好：它要写进常量缓冲的 SdrWhite（shader 靠它归一化）。
+            // 取值失败返回 1.0（= 老行为，略亮但不炸），日志会写清楚。
+            tmScale = ReadSdrWhiteScale();
+            if (!TonemapInit(dv))
+            {
+                try { nd.Dispose(); } catch { }
+                return false;                          // TonemapInit 里已置 hdrBroken 并打日志
+            }
+            if (dup != null) { try { dup.Dispose(); } catch { } }
+            dup = nd;
+            srcHdr = true;
+            Console.Error.WriteLine("[hdr] HDR 路径已启用：DuplicateOutput1(FP16 scRGB) → GPU 软肩+sRGB → BGRA8 → VideoProcessor");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (nd != null) { try { nd.Dispose(); } catch { } }
+            hdrBroken = true;   // 本进程不再试：宁可整机继续用老的 8bit，也绝不让主路反复炸
+            Console.Error.WriteLine("[hdr] DuplicateOutput1(FP16) 失败 → 回退老 8bit 路径（本进程不再尝试）: " + ex.Message);
+            return false;
+        }
+    }
+
+    // 2026-11-21：SDR 白点（scRGB 倍数）。Windows 把 SDR 内容按「SDR 内容亮度」放大后再合成到 HDR 桌面，
+    // 所以 FP16 缓冲区里 SDR 白 = (SDR白点nits / 80)。例：本机 240 nits → 3.0。
+    // 取不到就返回 1.0（= 老行为，宁可略亮也不炸），并打一行日志。
+    [StructLayout(LayoutKind.Sequential)] struct SdLuid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct SdRational { public uint Num; public uint Den; }
+    [StructLayout(LayoutKind.Sequential)] struct SdPathSource { public SdLuid adapterId; public uint id; public uint modeInfoIdx; public uint statusFlags; }
+    [StructLayout(LayoutKind.Sequential)] struct SdPathTarget
+    {
+        public SdLuid adapterId; public uint id; public uint modeInfoIdx;
+        public uint outputTechnology; public uint rotation; public uint scaling;
+        public SdRational refreshRate; public uint scanLineOrdering; public int targetAvailable; public uint statusFlags;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct SdPathInfo { public SdPathSource source; public SdPathTarget target; public uint flags; }
+    [StructLayout(LayoutKind.Sequential)] struct SdModeInfo { public uint a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p; }
+    [StructLayout(LayoutKind.Sequential)] struct SdHeader { public uint type; public uint size; public SdLuid adapterId; public uint id; }
+    [StructLayout(LayoutKind.Sequential)] struct SdSdrWhite { public SdHeader header; public uint SDRWhiteLevel; }
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPath, out uint numMode);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint numPath, [Out] SdPathInfo[] paths,
+        ref uint numMode, [Out] SdModeInfo[] modes, IntPtr currentTopologyId);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SdSdrWhite info);
+
+    static float ReadSdrWhiteScale()
+    {
+        try
+        {
+            uint np, nm;
+            if (GetDisplayConfigBufferSizes(2 /*QDC_ONLY_ACTIVE_PATHS*/, out np, out nm) != 0 || np == 0) return 1.0f;
+            var paths = new SdPathInfo[np];
+            var modes = new SdModeInfo[nm];
+            if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return 1.0f;
+            for (uint i = 0; i < np; i++)
+            {
+                var info = new SdSdrWhite();
+                info.header.type = 11;      // DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+                info.header.size = (uint)Marshal.SizeOf(typeof(SdSdrWhite));
+                info.header.adapterId = paths[i].target.adapterId;
+                info.header.id = paths[i].target.id;
+                if (DisplayConfigGetDeviceInfo(ref info) != 0) continue;
+                if (info.SDRWhiteLevel == 0) continue;
+                float scale = info.SDRWhiteLevel / 1000.0f;      // 单位 = 1/1000 × 80nits → 直接就是 scRGB 倍数
+                Console.Error.WriteLine("[hdr] SDR 白点 = " + (info.SDRWhiteLevel * 0.08f).ToString("F0")
+                    + " nits → scRGB 归一化倍数 " + scale.ToString("F2"));
+                return scale;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("[hdr] 读 SDR 白点失败（按 1.0 处理）: " + ex.Message);
+        }
+        return 1.0f;
+    }
+
+    // 把 knee / SDR 白点倍数写进常量缓冲（每次重建 duplication 都刷新 —— HDR 白点也会随系统设置变）
+    static void TonemapSetParams()
+    {
+        if (tmCB == null) return;
+        var k = new SharpDX.Vector4(TM_KNEE, tmScale <= 0 ? 1.0f : tmScale, 0f, 0f);
+        dev.ImmediateContext.UpdateSubresource(ref k, tmCB);
+    }
+
+    // 建 shader / 采样器 / 光栅化状态 / 常量缓冲（一次；纹理按尺寸另建）
+    static bool TonemapInit(SharpDX.Direct3D11.Device dv)
+    {
+        try
+        {
+            if (tmLink == null) tmLink = new SharpDX.Direct3D11.ClassLinkage(dv);
+            if (tmVS == null)
+            {
+                byte[] vsb = CompileShader(TM_HLSL, "vs_main", "vs_4_0");
+                byte[] psb = CompileShader(TM_HLSL, "ps_main", "ps_4_0");
+                tmVS = new SharpDX.Direct3D11.VertexShader(dv, vsb, tmLink);
+                tmPS = new SharpDX.Direct3D11.PixelShader(dv, psb, tmLink);
+                Console.Error.WriteLine("[hdr] shader 运行时编译成功：vs=" + vsb.Length + "B ps=" + psb.Length + "B");
+            }
+            if (tmSamp == null)
+            {
+                var sd = SharpDX.Direct3D11.SamplerStateDescription.Default();
+                sd.Filter = SharpDX.Direct3D11.Filter.MinMagMipPoint;     // 1:1 点采样：像素值精确，不糊
+                sd.AddressU = SharpDX.Direct3D11.TextureAddressMode.Clamp;
+                sd.AddressV = SharpDX.Direct3D11.TextureAddressMode.Clamp;
+                sd.AddressW = SharpDX.Direct3D11.TextureAddressMode.Clamp;
+                tmSamp = new SharpDX.Direct3D11.SamplerState(dv, sd);
+            }
+            if (tmRast == null)
+            {
+                var rd = SharpDX.Direct3D11.RasterizerStateDescription.Default();
+                rd.FillMode = SharpDX.Direct3D11.FillMode.Solid;
+                rd.CullMode = SharpDX.Direct3D11.CullMode.None;           // 全屏三角别被背面剔除吃掉
+                tmRast = new SharpDX.Direct3D11.RasterizerState(dv, rd);
+            }
+            if (tmCB == null)
+            {
+                var bd = new SharpDX.Direct3D11.BufferDescription(16,
+                    SharpDX.Direct3D11.ResourceUsage.Default, SharpDX.Direct3D11.BindFlags.ConstantBuffer,
+                    SharpDX.Direct3D11.CpuAccessFlags.None, SharpDX.Direct3D11.ResourceOptionFlags.None, 0);
+                tmCB = new SharpDX.Direct3D11.Buffer(dv, bd);
+            }
+            // 每次重建 duplication 都刷新参数：SDR 白点会随系统设置变，Knee/SdrWhite 只在一个地方写
+            TonemapSetParams();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            hdrBroken = true;
+            Console.Error.WriteLine("[hdr] 建 HDR 转换管线失败 → 回退老 8bit 路径: " + ex.Message);
+            return false;
+        }
+    }
+
+    // 常驻 BGRA8 目标纹理（尺寸 = 抓帧尺寸）；分辨率变了就重建
+    static bool TonemapEnsureTarget(SharpDX.Direct3D11.Device dv, int w, int h)
+    {
+        if (tmTex != null && tmW == w && tmH == h) return true;
+        try
+        {
+            if (tmRtv != null) { try { tmRtv.Dispose(); } catch { } tmRtv = null; }
+            if (tmTex != null) { try { tmTex.Dispose(); } catch { } tmTex = null; }
+            var desc = new SharpDX.Direct3D11.Texture2DDescription();
+            desc.Width = w; desc.Height = h;
+            desc.MipLevels = 1; desc.ArraySize = 1;
+            desc.Format = SharpDX.DXGI.Format.B8G8R8A8_UNorm;
+            desc.SampleDescription = new SharpDX.DXGI.SampleDescription(1, 0);
+            desc.Usage = SharpDX.Direct3D11.ResourceUsage.Default;
+            // ShaderResource：转换结果要当 VP/读的来源；RenderTarget：shader 往这里画
+            desc.BindFlags = SharpDX.Direct3D11.BindFlags.ShaderResource | SharpDX.Direct3D11.BindFlags.RenderTarget;
+            desc.CpuAccessFlags = SharpDX.Direct3D11.CpuAccessFlags.None;
+            desc.OptionFlags = SharpDX.Direct3D11.ResourceOptionFlags.None;
+            tmTex = new SharpDX.Direct3D11.Texture2D(dv, desc);
+            tmRtv = new SharpDX.Direct3D11.RenderTargetView(dv, tmTex);
+            tmW = w; tmH = h;
+            Console.Error.WriteLine("[hdr] 常驻 BGRA8 目标纹理 " + w + "x" + h + "（FP16 → BGRA8 的唯一落点）");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            hdrBroken = true;
+            Console.Error.WriteLine("[hdr] 建 BGRA8 目标纹理失败 → 回退老 8bit 路径: " + ex.Message);
+            return false;
+        }
+    }
+
+    // 一帧：SRV(FP16 抓帧) → 全屏三角 → RTV(BGRA8)。失败返回 null（调用方会退 SDR，绝不把 FP16 喂给 VP）。
+    static SharpDX.Direct3D11.Texture2D TonemapToSdr(SharpDX.Direct3D11.Texture2D src)
+    {
+        SharpDX.Direct3D11.ShaderResourceView srv = null;
+        try
+        {
+            int w = src.Description.Width, h = src.Description.Height;
+            if (!TonemapEnsureTarget(dev, w, h)) return null;
+            // 抓帧纹理每帧都是**新资源** → SRV 必须每帧重建（这里不缓存，缓存反而会拿到失效资源）
+            srv = new SharpDX.Direct3D11.ShaderResourceView(dev, src);
+            var ctx = dev.ImmediateContext;
+            ctx.Rasterizer.SetViewport(0f, 0f, (float)w, (float)h, 0f, 1f);
+            ctx.Rasterizer.State = tmRast;
+            ctx.InputAssembler.PrimitiveTopology = SharpDX.Direct3D.PrimitiveTopology.TriangleList;
+            ctx.VertexShader.Set(tmVS);
+            ctx.VertexShader.SetConstantBuffer(0, tmCB);
+            ctx.PixelShader.Set(tmPS);
+            ctx.PixelShader.SetConstantBuffer(0, tmCB);
+            ctx.PixelShader.SetSampler(0, tmSamp);
+            ctx.PixelShader.SetShaderResource(0, srv);
+            ctx.OutputMerger.SetRenderTargets(tmRtv);
+            ctx.Draw(3, 0);
+            // 立刻解绑：这一帧的抓帧纹理随后就要 ReleaseFrame，不能让管线还挂着它
+            ctx.PixelShader.SetShaderResource(0, null);
+            ctx.OutputMerger.SetRenderTargets((SharpDX.Direct3D11.RenderTargetView)null);
+            tmFrames++;
+            return tmTex;
+        }
+        catch (Exception ex)
+        {
+            if (tmFails++ < 3) Console.Error.WriteLine("[hdr] 色调映射失败（本帧跳过）: " + ex.Message);
+            return null;
+        }
+        finally { if (srv != null) { try { srv.Dispose(); } catch { } } }
+    }
+
+    // 每 2 秒复查一次色彩空间：HDR 开关是运行时的，DXGI 不保证一定给 ACCESS_LOST。
+    static void HdrCheckColorSpace()
+    {
+        if (dev == null || dup == null) return;
+        int now = Environment.TickCount;
+        if (now - csCheckAt < 2000) return;
+        csCheckAt = now;
+        try
+        {
+            using (var d = dev.QueryInterface<SharpDX.DXGI.Device>())
+            using (var a = d.Adapter)
+            using (var o = a.GetOutput(0))
+            using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
+            {
+                var cs = ReadColorSpace(o1);
+                if (cs == curCs) return;
+                Console.Error.WriteLine("[hdr] 桌面色彩空间变了 " + curCs + " → " + cs + "，重建 duplication");
+                if (!RebuildDup()) Console.Error.WriteLine("[hdr] 重建 duplication 失败（下一圈再试）");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (csFails++ < 3) Console.Error.WriteLine("[hdr] 复查色彩空间失败: " + ex.Message);
+        }
+    }
+
+    // ---------------- 运行时编译 HLSL（bin 里没有 SharpDX.D3DCompiler，只能用 d3dcompiler_47） ----------------
+    [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall, CharSet = CharSet.Ansi)]
+    static extern int D3DCompile(byte[] srcData, IntPtr srcDataSize, string sourceName, IntPtr defines, IntPtr include,
+        string entryPoint, string target, uint flags1, uint flags2, out IntPtr code, out IntPtr errMsgs);
+    // ID3DBlob vtable：0 QueryInterface / 1 AddRef / 2 Release / 3 GetBufferPointer / 4 GetBufferSize
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr FnBlobPtr(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnBlobRelease(IntPtr self);
+
+    static byte[] CompileShader(string src, string entry, string target)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(src);
+        IntPtr code = IntPtr.Zero, err = IntPtr.Zero;
+        // flags1 = 0x8000 (D3DCOMPILE_OPTIMIZATION_LEVEL3)，flags2 = 0
+        int hr = D3DCompile(utf8, new IntPtr(utf8.Length), "nvenc-hdr", IntPtr.Zero, IntPtr.Zero,
+            entry, target, 0x8000u, 0u, out code, out err);
+        string errText = null;
+        if (err != IntPtr.Zero)
+        {
+            try { byte[] eb = BlobBytes(err); if (eb.Length > 0) errText = Encoding.UTF8.GetString(eb).Trim(); } catch { }
+            BlobRelease(err);
+        }
+        if (hr != 0 || code == IntPtr.Zero)
+        {
+            if (code != IntPtr.Zero) BlobRelease(code);
+            throw new Exception("D3DCompile(" + entry + "/" + target + ") hr=0x" + hr.ToString("x8")
+                + (string.IsNullOrEmpty(errText) ? "" : " " + errText));
+        }
+        byte[] bc = BlobBytes(code);
+        BlobRelease(code);
+        return bc;
+    }
+
+    static byte[] BlobBytes(IntPtr blob)
+    {
+        IntPtr vt = Marshal.ReadIntPtr(blob);
+        var getPtr = (FnBlobPtr)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, 3 * IntPtr.Size), typeof(FnBlobPtr));
+        var getSize = (FnBlobPtr)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, 4 * IntPtr.Size), typeof(FnBlobPtr));
+        IntPtr p = getPtr(blob);
+        int len = getSize(blob).ToInt32();
+        var b = new byte[len];
+        Marshal.Copy(p, b, 0, len);
+        return b;
+    }
+
+    static void BlobRelease(IntPtr blob)
+    {
+        try
+        {
+            IntPtr vt = Marshal.ReadIntPtr(blob);
+            var rel = (FnBlobRelease)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, 2 * IntPtr.Size), typeof(FnBlobRelease));
+            rel(blob);
+        }
+        catch { }
+    }
+
+    // 软肩：x<=knee 原样；x>knee 压进 (knee,1) 且**永不裁白**。
+    // 注意 exp 的参数必须 clamp 到 ≥0，否则 x<knee 时 exp(+大) = inf，inf*0 会变 NaN（整屏黑/花的经典坑）。
+    const string TM_HLSL = @"
+Texture2D<float4> Src : register(t0);
+SamplerState Smp : register(s0);
+cbuffer Params : register(b0) { float Knee; float SdrWhite; float2 Pad; };
+
+struct VToP { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+
+VToP vs_main(uint id : SV_VertexID)
+{
+    VToP o;
+    float2 uv = float2((id << 1) & 2, id & 2);          // 全屏三角 (0,0)(2,0)(0,2)
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+float3 softShoulder(float3 x)
+{
+    float3 d = max(x - Knee, 0.0) / (1.0 - Knee);
+    float3 v = Knee + (1.0 - Knee) * (1.0 - exp(-d));
+    float3 t = x > Knee ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
+    return lerp(x, v, t);
+}
+
+float3 linearToSrgb(float3 c)
+{
+    c = saturate(c);
+    float3 lo = 12.92 * c;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    float3 t = c <= 0.0031308 ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
+    return lerp(lo, hi, t);
+}
+
+float4 ps_main(VToP i) : SV_Target
+{
+    // 归一化：scRGB 里 1.0 = 80 nits，而 SDR 内容在 HDR 桌面上是被 SDR 白点放大的
+    // （本机 240 nits ⇒ SDR 白 = 3.0）。先除以 SdrWhite 让 1.0 = SDR 白点，
+    // 软肩的 Knee 才是「相对 SDR 白」的比例；不除则整屏提亮 3 倍、文字发灰。
+    float white = SdrWhite > 0.0 ? SdrWhite : 1.0;
+    float3 lin = max(Src.SampleLevel(Smp, i.uv, 0).rgb, 0.0) / white;
+    return float4(linearToSrgb(softShoulder(lin)), 1.0);
+}
+";
 
     static bool InitShared()
     {
@@ -1505,6 +1952,18 @@ class NvEncSpike
                 if (bi != int.MaxValue) baseInterval = bi;
             }
 
+            // 0) 2026-11-21 HDR 的两件"圈首"维护：
+            //   ① 上一帧转换失败过 → 立刻回退 SDR（hdrBroken 置位后 CreateDup 只走老路）；
+            //   ② 每 2 秒复查色彩空间：用户在系统里开/关 HDR 时，DXGI 不保证给我们 ACCESS_LOST。
+            if (dupRebuildPending)
+            {
+                dupRebuildPending = false;
+                hdrBroken = true;
+                Console.Error.WriteLine("[hdr] 转换失败 → 回退老 8bit 路径（重建 duplication）");
+                if (RebuildDup()) lastGoodFrameAt = Environment.TickCount;
+            }
+            HdrCheckColorSpace();
+
             // 1) 采集（一次）
             SharpDX.DXGI.Resource res = null;
             SharpDX.Direct3D11.Texture2D tex = null;
@@ -1553,9 +2012,22 @@ class NvEncSpike
                 // 2) 缩放（每路一次）
                 if (got)
                 {
-                    foreach (var e in encs) e.Scale(tex);
-                    try { dev.ImmediateContext.Flush(); } catch { }   // 让 GPU 把 VP 结果写完，NVENC 才拿得到
-                    haveScaled = true;
+                    // 2026-11-21 HDR：HDR 时先把 FP16 scRGB 转成常驻 BGRA8，再进原有 VideoProcessor 链路。
+                    // ⚠ 转换结果**不能**赋回 tex：tex 在 finally 里会被 Dispose，FP16 抓帧资源会泄漏；
+                    //    而且 VideoProcessor 实测不接受 FP16 输入（CreateVideoProcessorInputView 直接 E_INVALIDARG），
+                    //    所以转换失败时这一帧宁可不出（got=false），也绝不能把 FP16 递给 Scale。
+                    var srcTex = tex;
+                    if (srcHdr)
+                    {
+                        srcTex = TonemapToSdr(tex);
+                        if (srcTex == null) { got = false; dupRebuildPending = true; }
+                    }
+                    if (got)
+                    {
+                        foreach (var e in encs) e.Scale(srcTex);
+                        try { dev.ImmediateContext.Flush(); } catch { }   // 让 GPU 把 VP 结果写完，NVENC 才拿得到
+                        haveScaled = true;
+                    }
                 }
 
                 // 3) 编码（CFR：没新帧就把上一帧纹理再编一次）

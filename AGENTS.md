@@ -1,6 +1,6 @@
 # 轻屏（LightScreen）· Agent 开工必读 —— **本文是动这个项目前第一份要读的文件**
 
-> **最后校验：2026-11-21**（方法：`node release-tools\check-agents.mjs`；本次新增 混合显卡后端分流（nvenc --probe → mf）/ 跨适配器共享纹理不可行的实测结论 / 音频"变怪"根因更正 / 3 条坑 + 2 个探针台架；2026-11-21 §9 瘦身：6 条最长的坑迁入 docs，省 9.5KB；同日定「版本号跟着发版走」并回落 1.0.28→1.0.27）
+> **最后校验：2026-11-21**（方法：`node release-tools\check-agents.mjs`；本次新增 混合显卡后端分流（nvenc --probe → mf）/ 跨适配器共享纹理不可行的实测结论 / 音频"变怪"根因更正 / 3 条坑 + 2 个探针台架；2026-11-21 §9 瘦身：6 条最长的坑迁入 docs，省 9.5KB；同日定「版本号跟着发版走」并回落 1.0.28→1.0.27；**夜**：管道名注入（WMI 不继承 env）+ 闸门判据两条坑，HDR 归一化补完）
 > **下次必查**：§2 里任何参数被改 / 发版前 / 距上次校验 >14 天或 >50 commit。
 > 校验红了 = 本文与代码已经不一致，**先更新文档再继续干活**。
 
@@ -241,6 +241,8 @@ cd D:\download\办共\phone-access-product
 | **画面缩放后触屏偏移：自检拿错了元素**（2026-11-21 用户实测"放大之后触屏有问题"） | 画面缩放是 CSS transform 加在 `img/vid/canvas` 上（`applyView()`，`transform-origin:0 0`）；但 `toScreen()` 里"缩放状态自检"却用 `stage.getBoundingClientRect()/stage.offsetWidth` 量缩放比 —— **stage 从不变形**，realScale 恒为 1 → 只要放大就判"状态失效"，把 `view.scale` 重置成 1（**却没清 DOM 的 transform**）→ 坐标按未放大算、画面却是放大的 = **点哪都偏（离中心越远越偏）**。<br>三条修法：① 自检量 **media 元素**（`el.getBoundingClientRect().width / el.offsetWidth`）；② 状态归位时必须 `applyView()` 把 transform 一起清；③ 缩放锚点/坐标反算统一用 `contentBox()` 左上角（contain 黑边 / cover 裁切才正确）。位置：`page.mjs` 的 `toScreen` / `toPage` / `viewApplyGesture`。<br>**验证**：`toPage(toScreen(p)) === p` —— 放大 2× 时画面中心与 1/4 点误差 **0px**，且 `toScreen` 后 `view.scale` 仍为 2。 |
 | **用合成 `devFail` 验证规则会写进真实设备档位记忆**（2026-11-21 实测） | 我为了验证规则 B，用主人 id 发了一个带 `devFail:"decode-error"` 的请求 → `devProfNoteFail` 把 `device-profiles.json` 里那台设备的 `step` 从 0 抬到 1（档位记忆永久降一档，页面随后只敢要 60fps）。<br>**规则：任何验证"失败/降档"路径的测试，必须换一个一次性 client id**（如 `test-ruleB`），跑完删掉；如果已经污染了，复位 `step/fails/lastStepAt/lastStepDownAt` 并重启让内存重读盘（先备份 `device-profiles.json.bak-*`）。 |
 | **实时服务里不许同步跑子进程**（2026-11-21 再次踩到：`[lag] 事件循环卡了 2043ms`） | 混合显卡分流第一版用 `execFileSync(nvenc.exe --probe)`，起编码器那一刻事件循环被卡 **2043ms**，音频管道/视频 feed 一起停（和 2026-11-11 `/sources` 那次同一个坑，见记忆 cafe7253）。<br>规则：`screen-server.mjs` 里任何"起编码器 / 查状态 / 探测设备"都用**异步** `execFile` + 缓存；判慢半拍靠**失败退出码**兜底（nvenc exit=4 → 立刻改走 mf）。改完断言：日志 `[lag]` 0 条。 |
+| **`Start-Detached` 走 WMI `Win32_Process.Create` → 不继承 `$env:`**（2026-11-21 夜，代价＝音频/JPEG/输入同时静默失效，且只在"文件命名不一致"的机器上才犯） | 子进程拿到的是 WMI 提供者的环境：`$env:X=v` 后用 WMI 起 `cmd /c echo %X%` 输出字面量 `%X%`，用 `Start-Process` 起才是 `v`。所以"用环境变量把管道名传给 screen-server"**永远不生效**。正解：`cmd.exe /c set NAME=值&& "node.exe" ...`（**不能再套外层引号**）。格式还不对称：`audio.exe` 收**裸名字**、`SCREEN_PIPE` 收**完整 `\\.\pipe\` 路径**。详见 `docs/管道名与部署闸门-2026-11-21.md` |
+| **闸门/检查器的判据不许扫正文（会被自己写的注释命中）**（2026-11-21 夜，代价＝差点把音频/MJPEG/输入一起搞坏） | `deploy.ps1` 的"目标是否脱敏命名"原来用 `-match 'pa-audio\|pa-screen-frames'` 扫整个 `start-screen.ps1`，结果命中的是**注释里那句"漏改 screen-server.mjs 那处 → pa-audio"** → 把一台 `dsh-*` 的机器误判成脱敏版，把 `$audioPipe`/`$capturePipe`/`input` 参数全改名成 `pa-*`；而**正在跑**的 audio/capture/input 还是 `dsh-*` → 三样一起静默失效。规则：**只看赋值/默认值字面量**（如 `\$audioPipe\s*=\s*'(\w+)-audio'`、`\|\|\s*'…-audio'`），不看注释与叙述。 |
 
 ---
 
@@ -402,6 +404,7 @@ cd D:\download\办共\phone-access-product
 | 2026-11-21 | **真混合模式端到端**（Legion Zone 切智能/混合 → 桌面落 AMD 610M）+ 平板真机（adb/Chrome 155）+ 跨适配器探针复测 | ①`--probe`/`/h264-status` 正确判成 `encoder=mf`；真异构对（AMD↔NVIDIA）跨适配器 Open 仍 `E_INVALIDARG` → 原计划彻底否决 ②平板真机解出 HEVC：HUD `1728×1080 · 91fps · 17.0M`，诊断 `hevc=1/1/0/1 ws=1 lat≈11/24ms`；`check-gop` 89.9fps / GOP 1.99s / max 2.01s ③**新发现并修**：页面只认 nvenc 才走 WS → 混合显卡走 RTC（WebRTC 不认 H.265）→ 只能 H.264 35fps；加 `wsHevc` + `__paWsBackend`（页面 .35）后 HEVC 才真正用上 ④**新发现并修**：同步探针使 `[lag]` 2043ms → 改异步后 0 条 ⑤`cpu-probe` 假红（无 nvenc 进程时 PowerShell exit 1）→ 逐名取进程 + 按后端分阈值 ⑥smoke `--gop --cpu` 13/14 全绿、CPU 0.219（mf 0.217） |
 | 2026-11-21 | **定版本号纪律**（用户原话：「要按照发版的来定版本号。你定个规矩。以后不要这么快更新版本号。」）+ 全仓核对版本从哪来 | ①查出现场：`40a3496a` 把仓库顶到 `1.0.28`，但它**从未发版**（站点最高、生产、Release 全是 `1.0.27`）→ **回落到 `1.0.27`**，改动清单迁进 `docs/待发布改动-2026-11-21.md`（自 v1.0.27 起 **86 条**提交，按主题分好组，发版时据此写 `_version说明`）。②规矩写进 §1 + §0-第2条 + §12.5。③**新发现**：版本号其实有**两处** —— `app/product.config.json` 的 `version` 与 `build-release.ps1 -Version`（默认值还停在 `'1.0.16'`，**必须显式传**），已写进 §7 影响面。④`check-agents.mjs` 加断言"仓库版本 == 站点已发布版本"，**反向验证过**（顶到 1.0.29 → ⚠ 提示"提前顶号"；回落 → ✔），断言数 20 → **21** |
 | 2026-11-21 | **文档瘦身**：按 §12.A 约定把 §9 最长的 6 条「机制/实测数据」原文迁到 `docs/手册详情-历史坑明细-2026-11-21.md`，正文只留「标题 + 代价 + 关键标识 + 指针」；用 `release-tools\remember.cjs` 验证迁走的内容仍可按关键词检索（命中分 14），`check-agents.mjs` 20/20 仍全过 | 起因：本文件已达注入上限并被**静默截断**（65652 字节 > 有效上限 65202，§13 尾部一直在丢）。瘦身后 **65652 → 56106（省 9546），余量约 9.1KB**。**规则：以后新增条目要先确认余量；单条超过 ~600 字节就该拆到 docs。** 剩余可再瘦的候选：真光标倒钩、画面缩放的触屏偏移自检、install.cmd -196608、控制台文字重叠 |
+| 2026-11-21 夜 | 交接文档第 5 节顺序：审未提交改动 → 编译 nvenc → HDR 对照 → 音频 | ①`tmScale` 那批原是**死代码**（shader 没读 `SdrWhite`，两个函数从未被调用）→ 补完归一化（59904B）②HDR 实测：`SDR 白点 240nits → 3.00`、60fps、静止 0.05 核；同一时刻平均亮度 **0.650（色调映射）vs 0.661（8bit）** → 不再洗白 ③音频+JPEG 静默失效真根因见 §9（WMI 不继承 `$env:`）→ `audioChunks` 恢复、`source=pipe`，smoke 12/14 全绿 0 红。细节：`docs/管道名与部署闸门-2026-11-21.md` |
 
 ---
 

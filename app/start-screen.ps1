@@ -125,16 +125,29 @@ if ($portConflict) {
 }
 
 # system sound: WASAPI loopback -> \\.\pipe\dsh-audio (WebRTC audio track)
+# 2026-11-21 夜【音频完全没声音·真根因】—— 两层，缺一不可：
+#  ① 原来的环境变量导出写在 `if ($running -eq 0)` 里，只有"这一轮要拉起 audio.exe"时才导出；
+#     audio.exe 常被看门狗先拉起（或上次没退出）→ $running≠0 → 一行都不导出。
+#  ② **更致命**：Start-Detached 用的是 WMI `Win32_Process.Create`，它**不继承 PowerShell 的 $env:**
+#     （子进程拿到的是 WMI 提供者的环境）。实测：`$env:X=v` 之后用 WMI 起
+#     `cmd /c echo %X%`，输出的是字面量 `%X%`；同样的命令用 Start-Process 起才拿得到 v。
+#     → 所以 `$env:SCREEN_AUDIO_PIPE = ...` 对 screen-server **一点用都没有**（实测日志照样打印
+#       pa-audio），必须在命令行里用 `set` 显式注入。这条也解释了 2026-11-21 白天那次"修好了"
+#       为什么时好时坏：名字对不对全看服务端文件自己的默认值，跟这里导出什么无关。
+# 规矩：管道名在本文件定义一次，audio/capture 用**位置参数**传、screen-server 用 `set` 传，
+# 三处同源。capture 的帧管道同样从来没传对过（生产端连 pa-screen-frames、抓屏端听
+# dsh-screen-frames），症状是 MJPEG/JPEG 那一路静默失效、/frame.jpg 退回读旧文件。
+$audioPipe = 'dsh-audio'
+$capturePipe = 'dsh-screen-frames'
+# ⚠ 两个消费端收的**格式不一样**（踩过）：audio.exe 收**裸名字**（audio.mjs 自己拼 \\.\pipe\ 前缀），
+# screen-server.mjs 的 SCREEN_PIPE 收**完整路径**（它的默认值就是 '\\\\.\\pipe\\pa-screen-frames'）。
+# 给成裸名字，node 会当 Unix socket 路径 → 静默连不上（source 一直是 file）。
+$capturePipePath = '\\.\pipe\' + $capturePipe
 $audioExe = Join-Path $here 'audio.exe'
 if (Test-Path $audioExe) {
   $running = @(Get-Process audio -ErrorAction SilentlyContinue).Count
   if ($running -eq 0) {
-      # 2026-11-21 修【音频完全没声音】：管道名只在这里定义一次，并通过环境变量传给 screen-server.mjs。
-  # 背景：发布版 scrub 只改了本文件的 dsh-audio→pa-audio，漏改 screen-server.mjs 里那处 →
-  # 服务端永远连 \\.\pipe\dsh-audio（ENOENT），一条音频都传不出去。现在两端都读这一个来源。
-  $audioPipe = 'dsh-audio'
-  $env:SCREEN_AUDIO_PIPE = $audioPipe
-  Start-Detached "cmd.exe /c `"`"$audioExe`" $audioPipe `"$(Join-Path $here 'audio.log')`" > nul 2>&1`"" | Out-Null
+    Start-Detached "cmd.exe /c `"`"$audioExe`" $audioPipe `"$(Join-Path $here 'audio.log')`" > nul 2>&1`"" | Out-Null
     Write-Host '[i] starting audio loopback capture'
   }
 }
@@ -214,10 +227,11 @@ if ($cap.Count -eq 0) {
     if (Test-Path $bak) { Copy-Item $bak $capExe -Force; Write-Host '[!] capture.exe restored from backup' }
     else { throw "capture.exe missing - compile capture.cs with csc" }
   }
-$capCmd = "`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" 70 `"$viewersFile`" dsh-screen-frames `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`""
+$capCmd = "`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" 70 `"$viewersFile`" $capturePipe `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`""
   # 改动（P0-3）：抓屏宽度参数 2560 → $geo.Width。上面那行 $capCmd 是历史遗留死代码（定义了但没用），
   # 为免以后有人 grep 到 2560 又抄错，一并换成同一个变量，不删（删代码属于重构，不在本次范围）。
-  Start-Detached "cmd.exe /c `"`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" 70 `"$viewersFile`" dsh-screen-frames `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`" > nul 2>&1`"" | Out-Null
+  # 2026-11-21 夜：管道名同理，两处都改成 $capturePipe（定义在文件上半部分、并与 SCREEN_PIPE 同源导出）。
+  Start-Detached "cmd.exe /c `"`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" 70 `"$viewersFile`" $capturePipe `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`" > nul 2>&1`"" | Out-Null
   Start-Sleep -Seconds 3
 } else {
   Write-Host "[i] capture already running (pid $($cap[0].Id))"
@@ -238,7 +252,10 @@ if ($missing.Count -gt 0 -or $extra.Count -gt 0) {
   # 第 6 个参数是可选新增项：老调用方式（只传 5 个）仍然按 2560×1600 工作，行为不变。
   $arg = "`"$here\screen-server.mjs`" `"$($hosts -join ',')`" $screenPort `"$frameFile`" `"$keyFile`" `"$(Join-Path $here 'viewers.count')`" `"$($geo.Width)x$($geo.Height)`""
 
-  Start-Detached "cmd.exe /c `"`"$node`" $arg > `"$(Join-Path $here 'screen-server.log')`" 2>&1`"" | Out-Null
+  # 【2026-11-21 夜】管道名必须用 `set` 注入：Start-Detached 走 WMI Create，不继承 $env:（见文件上半部分）。
+  # 两端读同一组名字（screen-server.mjs 读 SCREEN_AUDIO_PIPE / SCREEN_PIPE，读不到才退回自己的默认值）。
+  # 注意引号：整条命令行**不能**再套一层外围引号（套了 cmd 就不是把第一个参数当命令，实测起不来/没输出）。
+  Start-Detached "cmd.exe /c set SCREEN_AUDIO_PIPE=$audioPipe&& set SCREEN_PIPE=$capturePipePath&& `"$node`" $arg > `"$(Join-Path $here 'screen-server.log')`" 2>&1" | Out-Null
   # 2026-11-05：2 秒 → 0.8 秒。node 绑定端口通常 200–400ms；守护下一轮会复核，
   # 这段等待只是为了让后面的网址/二维码打印时服务已经起来，不用蹲满 2 秒。
   Start-Sleep -Milliseconds 800

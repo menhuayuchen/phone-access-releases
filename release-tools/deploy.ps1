@@ -108,21 +108,36 @@ if ($failed.Count -gt 0) {
 # 这样开发版源码也能安全热更新到发布版目录，永远不需要手工同步名字。
 # 判断依据不能用 product.config.json 的 profile —— 实测这台机器就是"配置 selfuse + 文件 release"
 # （旧配置跨版本保留、文件被 1.0.27 覆盖），按 profile 判断会漏掉，正好造成事故。
-# 改成看**目标目录里文件实际的命名**：启动脚本/服务端用了 pa-* 就说明这套文件是脱敏过的。
+# 2026-11-21 夜【这个判据自己出过事故，已改成"只看赋值，不看正文/注释"】：
+#   原来用 `$sst -match 'pa-audio|pa-screen-frames'` 扫整个文件 —— 结果被**自己写的注释**命中
+#   （注释里就写着"漏改 screen-server.mjs 那处 → pa-audio"），把一台 dsh-* 的机器误判成脱敏版，
+#   于是把 start-screen.ps1 的 `$audioPipe/$capturePipe/input 参数` 全改名成 pa-*，
+#   而**正在跑的** audio.exe/capture.exe/input.exe 还是用 dsh-* 起的 → 三样一起静默失效
+#   （没声音 + MJPEG 挂 + 点不动）。所以判据必须是**代码里的赋值**，而且优先看启动脚本自己。
 $targetScrubbed = $false
+$targetPipePrefix = ''
 try {
   $ss = Join-Path $prod 'start-screen.ps1'
   if (Test-Path -LiteralPath $ss) {
     $sst = [IO.File]::ReadAllText($ss, [Text.Encoding]::UTF8)
-    if ($sst -match 'pa-audio|pa-screen-frames') { $targetScrubbed = $true }
+    $m = [regex]::Match($sst, "\`$audioPipe\s*=\s*'([a-z]+)-audio'")
+    if (-not $m.Success) { $m = [regex]::Match($sst, "dsh-audio|pa-audio|web-audio") }
+    if ($m.Success) {
+      $v = $m.Groups[1].Value
+      if (-not $v) { $v = ($m.Value -split '-')[0] }
+      $targetPipePrefix = $v
+    }
   }
-  if (-not $targetScrubbed) {
+  if (-not $targetPipePrefix) {
+    # 退路：服务端自己的默认值（同样只看 || 后面的字面量，不看注释）
     $cand = Join-Path $prod 'screen-server.mjs'
     if (Test-Path -LiteralPath $cand) {
       $cst = [IO.File]::ReadAllText($cand, [Text.Encoding]::UTF8)
-      if ($cst -match "pipeName:\s*'pa-") { $targetScrubbed = $true }
+      $m2 = [regex]::Match($cst, "\|\|\s*'[^']*?([a-z]+)-audio'")
+      if ($m2.Success) { $targetPipePrefix = $m2.Groups[1].Value }
     }
   }
+  if ($targetPipePrefix -and $targetPipePrefix -notin @('dsh')) { $targetScrubbed = $true }
 } catch { }
 $renamePairs = @()
 if ($targetScrubbed) {
@@ -133,7 +148,11 @@ if ($targetScrubbed) {
       $renamePairs += , @($m.Groups[1].Value, $m.Groups[2].Value)
     }
   }
-  Write-Host ('  [目标=脱敏命名] 将套用 ' + $renamePairs.Count + ' 条 scrub 改名规则，保证两端名字一致')
+  Write-Host ('  [目标=脱敏命名 ' + $targetPipePrefix + '-*] 将套用 ' + $renamePairs.Count + ' 条 scrub 改名规则，保证两端名字一致')
+}
+elseif ($targetPipePrefix) {
+  # 本机是未脱敏命名：原样复制。管道名的一致性由 start-screen.ps1 自己保证（位置参数 + set 注入）。
+  Write-Host ('  [目标=本机命名 ' + $targetPipePrefix + '-*] 原样复制，不改管道名')
 }
 
 # ── 全部通过才复制 ──
