@@ -53,7 +53,7 @@
 | **产品能力上限（不是某台设备的）** | **2560×1600 / 240fps / 100Mbps**（服务端 `caps` 就是这三个数：`fpsCap=240`、`kbpsCap=100000`、`maxWidth=CAPTURE_W`=2560）。<br>**2026-11-19 实测**：桌面 Chrome 走 WS+WebCodecs 真的吃下了 **2560×1600@88fps / 41.2Mbps**（页面 HUD 原话），服务端 `/h264-status` 同步显示 2560×1600@90，`provenW=2560`。 |
 | **平板解码上限（这台设备，不是产品）** | **2368×1480@88 ✔**；2432×1520 ✘；**2560×1600 ✘**（持续 `Decoding error`）。<br>→ 这是**设备记忆**该收起的地方（`paWsCapW` / `device-profiles`），**不要**再写成全局常量（2026-11-19 已把 `PA_MAX_W` 2368→2560，见 §12.10）。 |
 | **延迟** | 净 **28~39ms**（三段探针）。局域网直连 18.1ms **反而比** Tailscale 常热通道 13ms **慢**（主项是 Wi-Fi 射频唤醒）。**"TCP/UDP/Tailscale 是延迟主因"已被实测推翻**，不要再提"UDP 化追延迟" |
-| **静止桌面 CPU** | `capture.exe` 0.01 核 + `screen-server` 0.03 核（原生编码器 + JPEG 需求分离后）→ **优于 UU 的 0.10 核**，不需要"大修" |
+| **静止桌面 CPU** | `capture.exe` 0.01 核 + `screen-server` 0.03 核（原生编码器 + JPEG 需求分离后）→ **优于 UU 的 0.10 核**，不需要"大修"。<br>**2026-11-21 混合模式实测（mf 核显硬编后端）**：`mf-dual` **0.217 核** @1728×1080@90（2368×1480@90 为 0.34；NVENC 路径 0.02~0.06）。所以 `cpu-probe.cjs` **按后端分阈值**：nvnec 0.15 / mf 0.60 |
 | **GOP_SEC 必须 = 2 秒** | IDR ≈350KB，最小化窗口不恶化。<br>**8 秒 → 最小化变慢 + 花屏恢复要等 8 秒（实测回归）**；<br>**0.5 秒 → IDR 1MB → 队头阻塞 + 巨帧整帧丢 → 花屏**（历史根因） |
 | 关键帧以外的编码参数 | `intraRefreshMs=500`（ffmpeg 路径的渐进刷新）、`wsHighBytes=96KB`（发送队列上限，改大 = 陈旧帧堆积 = 手感迟到） |
 
@@ -176,7 +176,7 @@ cd D:\download\办共\phone-access-product
 | **完整历史坑字典**（57 条仍有效 / 27 条已过时 / 11 条疑点，逐条验证过） | `docs/调研-2026-11-18/E-历史坑审计.md` ← 本文只摘了最高频的，细节查这里 |
 | 音频链路诊断（单设备基线 / 多设备背压） | `release-tools\audio-probe.cjs`（单客户端，测间隔与缺口）<br>`release-tools\audio-multi-probe.cjs`（**两台同时听，一台故意卡住**，看服务端会不会丢块） |
 | 自适应双向诊断（降下去能不能升回来） | `release-tools\abr-probe.cjs`（也可 `smoke.mjs --abr` 一键跑）<br>⚠ 看 `abrKbps` 字段，不是 `kbps`（后者是配置上限，我第一次就因此误判 ABR 没反应） |
-| 静止 CPU 断言（路线图 A1） | `release-tools\cpu-probe.cjs`（`smoke.mjs --cpu` 调它）<br>阈值 0.15 核；实测 0.012~0.022 |
+| 静止 CPU 断言（路线图 A1） | `release-tools\cpu-probe.cjs`（`smoke.mjs --cpu` 调它）<br>**阈值按后端分**：nvnec 0.15 核 / mf 0.60 核（2026-11-21）；实测 0.012~0.022（nvenc 空闲）、**0.217（mf @1728×1080@90）** |
 | **原生播放器"卡不卡"**（帧率/丢帧/到达空档，判上游还是自己） | `release-tools\native-jank-probe.ps1 -Seconds 10`<br>读法见 §12.8：`arrgap ≈ gapmax` = 上游卡；只有 `gapmax` 大 = 解码/上屏慢 |
 | **"点不动/点不准"端到端复现**（触摸语义回归） | `release-tools\input-target.ps1 -Seconds 60`（弹一个靶子窗口，把坐标写进 `%TEMP%\ls-tap-coords.txt`，事件写进 `%TEMP%\ls-tap-events.log`）<br>`release-tools\ws-tap.cjs <base> <key> <x> <y> <次数>`（走真实 `/ws-input` 发点击）<br>用法见 §12.9：单击=1 次 left-down、长按=right-down+up、两次快速点=doubleclick |
 | 弱网音频量化（代替人耳） | `release-tools\audio-weaknet-probe.cjs` —— 周期卡顿下算**静音占比**（卡 37.5% 时间 → 静音 6.9%） |
@@ -223,6 +223,8 @@ cd D:\download\办共\phone-access-product
 | **降帧率 ≠ 省带宽**（2026-11-20，`tier-lab.cjs` 实测 5Mbps） | 码率被 ABR 钉死时，降帧率只是**把每帧变大**（5M/30 帧≈20KB vs 5M/120 帧≈5KB），大帧更容易被 96KB 发送队列卡住 → 更卡。实测：`2560x1600@30` **只输出 2.4fps、帧超时 p95 1222ms**；同码率下 `1280x800@60` 是 **46fps / 30ms**、bpp 高 8 倍。**极弱链路的正解是降分辨率，不是降帧率**（`2560x1600@120` 的 bpp 只有 0.0101，等于马赛克）。 |
 | **Gitee 发行版附件只有 1 GB 配额**（2026-11-20 发 v1.0.27 撞到） | 每个安装包 ≈90 MB，**10 个版本就把 1 GB 顶满**，第 11 个上传直接失败：`验证失败：文件大小已超出仓库附件配额：1 GB`。**最坑的是失败时机**：发行版已经建好了、只是附件没上去 → 应用内更新读到「最新发行版里没有安装包」会直接抛错，**连上一版都不提示**。GitHub 侧官方原文（`docs.github.com` about-releases 的「Storage and bandwidth quotas」）：单附件 < 2 GiB、单个 release 约 1000 个附件、**发布总大小与带宽都不限**。<br>**规则：Gitee 只保留最近 4 个版本的 exe（够回滚），更老的只留 GitHub；发版时顺手清掉第 5 个往前的。**<br>删除必须走 `GET/DELETE /repos/{o}/{r}/releases/{rid}/attach_files[/{aid}]` —— release 详情的 assets 里**没有 id**，只能从这个接口拿。发行版条目和更新说明一律保留（只删二进制）。工具：`tools/gitee-prune-exes.mjs --keep 4`。 |
 | **混合显卡（Optimus）上 NVENC 物理上不可能**（2026-11-21 定论，别再试共享纹理） | 桌面输出挂在核显时，NVENC 只能编 **NVIDIA 显存**里的帧；要么跨适配器搬帧，要么用核显自己的编码器。<br>**跨适配器共享在 D3D11 里不存在**：`D3D11_RESOURCE_MISC_FLAG` 没有这一项（只有 D3D12 有 `SHARED_CROSS_ADAPTER`）；本机实测 `OpenSharedResource1` 直接 `E_INVALIDARG`（探针 `bin\xadapter-probe.exe`），而且就算能用，2560×1600 BGRA@90 也要 **1.37GB/s** 跨卡拷贝。<br>**正解 = 谁驱动桌面谁编码**：`nvenc.exe --probe`（只枚举、不复制）判定桌面归属 → 桌面不在 NVIDIA 就跳过 nvenc、改用 `bin\mf-dual.exe`（核显硬件 MFT，一次 NV12 回读）。代码位置：`app\nvenc-dual.cs` 的 `ProbeMode`/`InitDxgi`，`app\screen-server.mjs` 的 `h264NvencProbe`/`h264AdapterState`/`h264MfWanted`。<br>另有硬洞已补：**默认适配器那条路必须验厂商**（核显当默认设备时会去建 NVENC 会话 → 真机 rc=15、100% 黑屏）。 |
+| **自研 WS 后端（nvenc / mf）必须让页面走 WS**（2026-11-21 混合模式实测踩到） | 页面原来只认 `nativeEncoder`（= nvenc）才走 WS。混合显卡上 nvenc 不可用 → 页面走了 **RTC**，而 **WebRTC 不认 H.265** → 只能 H.264 1496×934@35fps，**mf 的 HEVC 完全白做**（平板 Chrome 155 实测）。<br>修法：`/h264-status` 新增 `wsHevc`（**能力**，不看当前 codec/进程 —— 否则死锁：编码器为某个 h264 观众切成 h264 → mfWanted=false → 页面永远不试 WS+HEVC），页面用 `__paWsBackend` 纳入 `_isWv`（页面版本 `2026-11-21.35`）。<br>**加任何新 WS 后端，第一件事是让页面知道"这台机器的 HEVC 走 WS"**，否则播放端永远看不到它。 |
+| **实时服务里不许同步跑子进程**（2026-11-21 再次踩到：`[lag] 事件循环卡了 2043ms`） | 混合显卡分流第一版用 `execFileSync(nvenc.exe --probe)`，起编码器那一刻事件循环被卡 **2043ms**，音频管道/视频 feed 一起停（和 2026-11-11 `/sources` 那次同一个坑，见记忆 cafe7253）。<br>规则：`screen-server.mjs` 里任何"起编码器 / 查状态 / 探测设备"都用**异步** `execFile` + 缓存；判慢半拍靠**失败退出码**兜底（nvenc exit=4 → 立刻改走 mf）。改完断言：日志 `[lag]` 0 条。 |
 
 ---
 
@@ -374,6 +376,7 @@ cd D:\download\办共\phone-access-product
 | 2026-11-19 | 触摸语义 adb 真机验证 + 桌面 Chrome `?forcew=2560` 能力实测 + 生产配置被写的现场复核 | 新增 §12.9（触摸/右键，证伪"钩子吞事件"）、§12.10（产品上限 2560/240/100M 实测成立；修掉"一台设备解不动 → 全体永久降档"的真 bug） |
 | 2026-11-20 | 新建**限速台架**（`limit-lab.cjs`，用户态令牌桶，无需管理员）+ **档位 A/B 台架**（`tier-lab.cjs`）+ 修好 `abr-probe`/`smoke --abr` 的假红；平板真机（adb）端到端 | ①限速下**稳态利用率 ~90%**（20M→90.7% / 10M→90.1%）；此前报的 60% 是**瞬态**，不是稳态能力 ②**"降幅 0.7 太狠"这个假设被推翻**（降得猛才收敛快：70M→20M 仅 12 秒），改为修"升得慢"（快恢复 ×1.5） ③**降帧率 ≠ 省带宽**（5M 上 `2560@30` 只出 2.4fps），极弱链路正解是**降分辨率** ④新增带宽维度宽度上限（双向 + TTL + fail-open），真机三态验通 ⑤新增 §9 三条坑（`devProfLoad` 白名单 / 决策点不在 `devProfCeiling` / 降帧率反效果） |
 | 2026-11-21 | 混合显卡后端分流（真机部署 + 测试钩子模拟混合模式）+ 新探针实测 D3D11 跨适配器 Open | ①原计划"跨适配器共享纹理"**不成立**（D3D11 无该语义；实测 `E_INVALIDARG`；且要 1.37GB/s 跨卡拷贝）②改成「谁驱动桌面谁编码」：`nvenc --probe` → 桌面在核显走 `mf-dual`，本机验通"进 mf / 回 nvenc"（smoke `--gop --cpu` 全绿，静止 0.039 核）③补"默认适配器不验厂商"的黑屏洞 ④新增 §9 一条 + §12.2 抓手 + §8 探针索引 |
+| 2026-11-21 | **真混合模式端到端**（Legion Zone 切智能/混合 → 桌面落 AMD 610M）+ 平板真机（adb/Chrome 155）+ 跨适配器探针复测 | ①`--probe`/`/h264-status` 正确判成 `encoder=mf`；真异构对（AMD↔NVIDIA）跨适配器 Open 仍 `E_INVALIDARG` → 原计划彻底否决 ②平板真机解出 HEVC：HUD `1728×1080 · 91fps · 17.0M`，诊断 `hevc=1/1/0/1 ws=1 lat≈11/24ms`；`check-gop` 89.9fps / GOP 1.99s / max 2.01s ③**新发现并修**：页面只认 nvenc 才走 WS → 混合显卡走 RTC（WebRTC 不认 H.265）→ 只能 H.264 35fps；加 `wsHevc` + `__paWsBackend`（页面 .35）后 HEVC 才真正用上 ④**新发现并修**：同步探针使 `[lag]` 2043ms → 改异步后 0 条 ⑤`cpu-probe` 假红（无 nvenc 进程时 PowerShell exit 1）→ 逐名取进程 + 按后端分阈值 ⑥smoke `--gop --cpu` 13/14 全绿、CPU 0.219（mf 0.217） |
 
 ---
 

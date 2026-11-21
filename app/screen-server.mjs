@@ -2164,12 +2164,19 @@ const NVENC_PROBE_TTL = 30000;
 const NVENC_PROBE_OVERRIDE = join(HERE, 'h264-probe-override.json');
 let nvencProbeCache = { at: 0, info: null, err: '' };
 let nvencProbeSig = '';
+let nvencProbePending = false;
 function h264NvencProbeReset() { nvencProbeCache = { at: 0, info: null, err: '' }; nvencProbeSig = ''; }
+// 2026-11-21【不许阻塞事件循环】：探测**异步**跑。
+// 第一版用了 execFileSync —— 起编码器那一刻日志里出现 `[lag] 事件循环卡了 2043ms`（音频管道/视频 feed
+// 一起停）。这正是 AGENTS 记过的老坑（同步子进程会把实时链路拖死）。
+// 所以：这里只返回**缓存值**（可能是 null），过期了就 fire-and-forget 刷新一次；
+// 判断慢半拍没关系 —— 真判错了 nvenc.exe 会退 4（桌面不在 NVIDIA），服务端立刻改走 mf。
 function h264NvencProbe(allowRun) {
   const now = Date.now();
-  if (now - nvencProbeCache.at < NVENC_PROBE_TTL) return nvencProbeCache.info;
+  const stale = (now - nvencProbeCache.at) >= NVENC_PROBE_TTL;
+  if (!stale) return nvencProbeCache.info;
   if (!allowRun) return nvencProbeCache.info;
-  nvencProbeCache.at = now;
+  // override 是小文件，同步读没关系（微秒级）；它存在时也不必起子进程。
   try {
     if (fileExists(NVENC_PROBE_OVERRIDE)) {
       const j = JSON.parse(readFileSync(NVENC_PROBE_OVERRIDE, 'utf8'));
@@ -2181,28 +2188,41 @@ function h264NvencProbe(allowRun) {
       }
     }
   } catch (e) { console.log('h264: [probe] override 文件无效，忽略：' + String((e && e.message) || e)); }
+  if (nvencProbePending) return nvencProbeCache.info;
+  if (!fileExists(NATIVE_ENC_EXE)) { nvencProbeCache = { at: now, info: null, err: '缺 bin\\nvenc.exe' }; return null; }
+  nvencProbePending = true;
+  const t0 = Date.now();
   try {
-    if (!fileExists(NATIVE_ENC_EXE)) { nvencProbeCache = { at: now, info: null, err: '缺 bin\\nvenc.exe' }; return null; }
-    const t0 = Date.now();
-    const out = execFileSync(NATIVE_ENC_EXE, ['--probe'], { timeout: 3000, encoding: 'utf8', windowsHide: true });
-    const dt = Date.now() - t0;
-    if (dt > 150) console.log('h264: [probe] nvenc --probe 用了 ' + dt + 'ms（偏慢，可能驱动没热）');
-    const lines = String(out || '').split(/\r?\n/).filter(function (s) { return s.trim().length > 0; });
-    const info = JSON.parse(lines[lines.length - 1] || '{}');
-    if (!info || info.probe !== 1) throw new Error('probe 输出不是预期 JSON');
-    nvencProbeCache = { at: now, info: info, err: '' };
-    const sig = info.nvidia + '/' + info.nvidiaOwnsDesktop + '/' + (info.desktop ? info.desktop.vendor : '');
-    if (sig !== nvencProbeSig) {      // 只在"结论变化"时打日志，免得每 30 秒刷一行
-      nvencProbeSig = sig;
-      console.log('h264: [probe] 适配器：nvidia=' + (info.nvidia ? '有' : '无')
-        + '，桌面主人=' + (info.desktop ? (info.desktop.name + '（' + info.desktop.vendor + ' ' + info.desktop.w + 'x' + info.desktop.h + '）') : '无')
-        + ' → NVENC ' + (info.nvidiaOwnsDesktop ? '可用' : '不可用'));
-    }
-    return info;
+    execFile(NATIVE_ENC_EXE, ['--probe'], { timeout: 3000, windowsHide: true, encoding: 'utf8' }, (err, out) => {
+      nvencProbePending = false;
+      const dt = Date.now() - t0;
+      if (dt > 150) console.log('h264: [probe] nvenc --probe 用了 ' + dt + 'ms（偏慢，可能驱动没热）');
+      const at = Date.now();
+      if (err) {
+        nvencProbeCache = { at: at, info: null, err: String((err && err.message) || err).slice(0, 160) };
+        return;
+      }
+      try {
+        const lines = String(out || '').split(/\r?\n/).filter(function (s) { return s.trim().length > 0; });
+        const info = JSON.parse(lines[lines.length - 1] || '{}');
+        if (!info || info.probe !== 1) throw new Error('probe 输出不是预期 JSON');
+        nvencProbeCache = { at: at, info: info, err: '' };
+        const sig = info.nvidia + '/' + info.nvidiaOwnsDesktop + '/' + (info.desktop ? info.desktop.vendor : '');
+        if (sig !== nvencProbeSig) {      // 只在"结论变化"时打日志，免得每 30 秒刷一行
+          nvencProbeSig = sig;
+          console.log('h264: [probe] 适配器：nvidia=' + (info.nvidia ? '有' : '无')
+            + '，桌面主人=' + (info.desktop ? (info.desktop.name + '（' + info.desktop.vendor + ' ' + info.desktop.w + 'x' + info.desktop.h + '）') : '无')
+            + ' → NVENC ' + (info.nvidiaOwnsDesktop ? '可用' : '不可用'));
+        }
+      } catch (e2) {
+        nvencProbeCache = { at: at, info: null, err: String((e2 && e2.message) || e2).slice(0, 160) };
+      }
+    });
   } catch (e) {
+    nvencProbePending = false;
     nvencProbeCache = { at: now, info: null, err: String((e && e.message) || e).slice(0, 160) };
-    return null;
   }
+  return nvencProbeCache.info;
 }
 // 适配器状态（后端选择 + /h264-status 共用）。known=false = 没探过/探测失败 →
 // **绝不能**据此禁用 nvenc（宁可按老路试一次）。
@@ -2223,6 +2243,9 @@ function h264AdapterState() {
 function mfAutoOk() {
   try { const e = cfgH264 && cfgH264.encoders; return !(e && e.mfAuto === false); } catch { return true; }
 }
+// 服务刚起来时先把探测预热一次（异步，2 秒后），这样第一个观众连进来时
+// wsHevc / backend 判定已经是准的，页面不会因为"探测还没跑"掉到 RTC。
+try { setTimeout(function () { try { h264NvencProbe(true); } catch { } }, 2000); } catch { }
 function h264NativeWanted() {
   if (!H264_ENABLED) return false;
   // 2026-11-17（体检）：连续起不来就冷却 2 分钟，避免和 ffmpeg 抢同一块桌面复制反复抖动
@@ -2321,6 +2344,27 @@ function h264EncBackend() {
     if (h264MfWanted()) return 'mf';
     return 'ffmpeg';
   } catch { return 'ffmpeg'; }
+}
+// 2026-11-21【混合显卡·关键一环】：这台机器的 HEVC 能不能走 **WS 通道**（自研后端 = nvenc 零拷贝 或 mf 核显硬编）。
+// 为什么必须有这个字段：页面原来只认 nativeEncoder（= nvenc）才走 WS；混合显卡上 nvenc 物理上不可用，
+// 页面于是走了 RTC —— 而 **WebRTC/浏览器根本不认 H.265** → 只能退 H.264 低分辨率，mf 的 HEVC 等于白搭。
+// 注意：这里回答的是**能力**，不看当前 codec / 进程状态 —— 否则会死锁：
+//   编码器正因为某个只收 H.264 的观众切成了 h264 → mfWanted=false → 页面永远不试 WS+HEVC → 永远回不到 HEVC。
+function h264MfCapable() {
+  try {
+    if (!H264_ENABLED) return false;
+    if (!mfExeOk()) return false;
+    if (mfCfgOn()) return true;
+    const ad = h264AdapterState();
+    return !!(mfAutoOk() && ad.known && ad.optimus);
+  } catch { return false; }
+}
+function h264WsHevcCapable() {
+  try {
+    if (!H264_ENABLED || !HEVC_AVAIL) return false;
+    if (h264NativeWanted()) return true;
+    return h264MfCapable();
+  } catch { return false; }
 }
 // 2026-11-21：为什么在用这个后端（混合显卡/适配器归因）。排障、用户沟通只看这一条。
 function h264BackendWhy(backend, mfWhy) {
@@ -10677,6 +10721,9 @@ async function handler(req, res) {
     if (H264_CAPABLE === false && !h264TemporarilyUnavailable()) { H264_CAPABLE = null; H264_REASON = ''; }
     // 2026-11-20：编码后端（nvenc/mf/ffmpeg）+ mf 不可用原因，先算出来再拼 JSON
     let __encBackend = 'ffmpeg', __mfWhy = '';
+    // 2026-11-21：页面来问状态时顺手让探测保持新鲜（异步，不阻塞）。显示模式切换后
+    // 最多一个轮询周期就能看到正确结论。
+    try { h264NvencProbe(true); } catch { }
     try { __encBackend = h264EncBackend(); __mfWhy = h264MfWhy(); } catch { }
     // 页面用它决定「清晰模式走 H.264 还是回落 MJPEG」
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -10710,6 +10757,9 @@ async function handler(req, res) {
       viewers: h264.clients.size,
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
       nativeEncoder: h264NativeWanted(),
+      // 2026-11-21（混合显卡）：HEVC 有没有自研 WS 后端（nvenc 或 mf）。页面据此把 HEVC 走 WS，
+      // 而不是退到"不认 H.265"的 WebRTC。1=有，0=没有（纯 ffmpeg 机器保持原有行为）。
+      wsHevc: h264WsHevcCapable() ? 1 : 0,
       inRecent: INPUT_RECENT.slice(-24),
       // 2026-11-17（软编优化）：如实告诉页面这台电脑的编码能力 —— HEVC 只有 NVENC 一条路，
       // AMD/Intel 机器没有 HEVC 编码器，设置里那句「本机支持 HEVC」会误导用户反复重试。

@@ -305,7 +305,11 @@ for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', 
       const here = fileURLToPath(new URL('.', import.meta.url));
       const out = execFileSync(process.execPath, [here + 'cpu-probe.cjs', '--json'], { encoding: 'utf8', stdio: 'pipe' });
       const r = JSON.parse(String(out).trim().split('\n').pop());
-      ok('静止 CPU', r.total + ' 核（阈值 ' + r.limit + '；记录值 capture 0.01 + server 0.03，UU 0.10）');
+      // 2026-11-21：mf 后端（核显硬编）比 NVENC 多一次 NV12 回读，CPU 上限单独定（cpu-probe 里 MF_LIMIT）
+      const cpuBits = r.mf
+        ? (r.total + ' 核（mf 编码 ' + r.mf.cores + '/' + r.mf.limit + ' 核；其它 ' + r.otherTotal + '/' + r.limit + ' 核）')
+        : (r.total + ' 核（阈值 ' + r.limit + '；记录值 capture 0.01 + server 0.03，UU 0.10）');
+      ok('静止 CPU', cpuBits);
     } catch (e) {
       let detail = 'CPU 探针失败';
       try {

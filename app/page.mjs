@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.34';
+  const PA_PAGE_VER = '2026-11-21.35';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -4919,6 +4919,10 @@ async function startH264() {
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
   // 那所有客户端都要走 WS —— 因为原生编码器一条流服务所有人，不能和 ffmpeg/RTC 并存。
   try { if (st && st.nativeEncoder === true) window.__paNativeEncoder = true; } catch (e) { }
+  // 2026-11-21（混合显卡 / mf 后端）：mf（核显硬编）也**只喂 WS 通道**，但它不是"零拷贝"，
+  // 所以单开一个标记，别去污染 __paNativeEncoder（那个还管 HUD 文案）。
+  // 页面据此让 HEVC 走 WS —— 否则会走 RTC，而 WebRTC 不认 H.265，只能退 H.264 低分辨率。
+  try { window.__paWsBackend = !!(st && Number(st.wsHevc) === 1); } catch (e) { }
   // 2026-11-17：电脑侧的编码能力（HEVC 只有 NVENC 一条路；AMD/Intel 只能 H.264 硬件编码）
   try {
     window.__paPcEnc = { hevc: !!(st && st.hevcAvail), kind: (st && st.encKind) || '', mfHw: !!(st && st.mfHw) };
@@ -4969,7 +4973,7 @@ async function startH264() {
     // ?hevcws=1 可以**强制**走这条通道（平板排障/验收用；桌面端也能用它复现 WebView 的行为）
     let _forceWsHevc = false;
     try { _forceWsHevc = (new URLSearchParams(location.search).get('hevcws') === '1'); } catch (e) { }
-    const _isWv = _forceWsHevc || window.__paNativeEncoder === true || /; wv\)/.test(navigator.userAgent || '') || /Version\/4\.0.*Chrome/i.test(navigator.userAgent || '');
+    const _isWv = _forceWsHevc || window.__paNativeEncoder === true || window.__paWsBackend === true || /; wv\)/.test(navigator.userAgent || '') || /Version\/4\.0.*Chrome/i.test(navigator.userAgent || '');
     // 2026-11-17（关键修正，平板实测踩到）：resolveSessionCodec() 的门禁里含 **rtp**（WebRTC SDP
     // 能不能谈 H.265）—— 那是 WebRTC 专属条件，**WS 通道根本不需要它**。平板实测 rtp 不稳定（有时 0），
     // 于是它一路判成 h264、被分到第二路（1920 H.264），我们上线的 WS+HEVC 压根没被用上。
@@ -12708,7 +12712,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.34';
+export const PAGE_VER = '2026-11-21.35';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
