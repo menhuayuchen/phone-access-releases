@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.35';
+  const PA_PAGE_VER = '2026-11-21.36';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5478,7 +5478,9 @@ function ws264Diag() {
       if (P.worklet) {
         // worklet 模式：stat 由音频线程每秒回传；还没回传（上下文挂起）时也给 w:1，别误报成 ScriptProcessor
         const s = P.stat || {};
-        return { w: 1, st: P.ctx ? String(P.ctx.state) : '?', ms: s.ms | 0, ur: s.ur | 0, sk: s.sk | 0, dp: s.dp | 0, hd: s.hd | 0, tg: s.tg | 0, ch: P.chunks | 0 };
+        // sr = 播放端 AudioContext 实际采样率（不是 48000 就说明走了重采样分支，排查"变调"看这个）
+        const sr = P.ctx ? (P.ctx.sampleRate | 0) : 0;
+        return { w: 1, st: P.ctx ? String(P.ctx.state) : '?', sr: sr, rt: sr ? Number((sr / 48000).toFixed(4)) : 1, ms: s.ms | 0, ur: s.ur | 0, sk: s.sk | 0, dp: s.dp | 0, hd: s.hd | 0, tg: s.tg | 0, ch: P.chunks | 0 };
       }
       const R = PCM_RING;
       return { w: 0, ms: Math.round(R.avail / 96), ur: R.underruns | 0, sk: R.trimSkip | 0, dp: R.trimDup | 0, hd: R.hardDrops | 0, ch: (P.chunks | 0),
@@ -5800,9 +5802,25 @@ async function startPcmAudio() {
             return;
           }
           if (window.__pcm) window.__pcm.chunks++;
+          // 2026-11-21（手机端"变调/发闷"）：**AudioContext 的采样率不一定是 48000**（安卓常见 44100）。
+          // 服务端 PCM 固定 48k；不重采样就送进 worklet，等于 91.9% 速度播放（音调降 8%），
+          // 而且每秒多出 8.8% 数据把缓冲顶高 → 持续裁样 → 发闷/破音。这里按 ratio 线性重采样。
           const i16 = new Int16Array(ev.data);
-          const f32 = new Float32Array(i16.length);
-          for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+          let f32;
+          if (Math.abs(ratio - 1) < 0.001) {
+            f32 = new Float32Array(i16.length);
+            for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+          } else {
+            const frames = i16.length >> 1, outFrames = Math.floor(frames * ratio);
+            f32 = new Float32Array(outFrames * 2);
+            for (let i = 0; i < outFrames; i++) {
+              const src = i / ratio, i0 = Math.floor(src), i1 = Math.min(i0 + 1, frames - 1), tt = src - i0;
+              for (let c = 0; c < 2; c++) {
+                const a = i16[i0 * 2 + c] / 32768, bb = i16[i1 * 2 + c] / 32768;
+                f32[i * 2 + c] = a + (bb - a) * tt;
+              }
+            }
+          }
           try { node.port.postMessage({ pcm: f32 }); } catch (e) { }
         };
         audioWs.onclose = () => {
@@ -12712,7 +12730,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.35';
+export const PAGE_VER = '2026-11-21.36';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
