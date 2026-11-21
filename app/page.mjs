@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.64';
+  const PA_PAGE_VER = '2026-11-21.66';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7028,6 +7028,7 @@ window.__paMouseButton = function (b, down) {
     if (!paGameOn()) return;                 // 只在游戏鼠标模式下接管（其余情况仍走系统 pointer）
     var bb = Number(b) | 0;
     if (bb < 0 || bb > 2) return;
+    paDbg('APK btn=' + bb + ' down=' + (down ? 1 : 0));
     if (down) {
       if (!mouseBtns.has(bb)) { mouseBtns.add(bb); queue({ t: 'down', b: bb }); }
     } else {
@@ -7036,6 +7037,11 @@ window.__paMouseButton = function (b, down) {
     try { flushQueue(); } catch (e2) { }     // 按键事件立刻走，不攒批次
   } catch (e) { }
 };
+
+// 2026-11-21 临时诊断：鼠标按键链路（页面侧）打点。注入器会把非 cursor 的行写进 input.log。
+function paDbg(s) {
+  try { queue({ t: 'dbg', s: String(s).slice(0, 90) }); flushQueue(); } catch (e) { }
+}
 
 function releaseAllMouseBtns(why) {
   try {
@@ -7224,6 +7230,7 @@ overlay.addEventListener('pointerdown', (e) => {
     // 2026-11-07：检测到外接鼠标 → 自动切「电脑真实光标」（可在设置里关掉）
     mouseModeOn();
     if (!state.control) return;
+    paDbg('PD b=' + e.button + ' btns=' + e.buttons + ' gm=' + (paGameOn() ? 1 : 0) + ' ctl=' + (state.control ? 1 : 0));
     const qm0 = layoutPoint(e.clientX, e.clientY);
     const pm0 = toScreen(qm0.x, qm0.y);
     // 2026-11-21：游戏模式下鼠标按下不发绝对定位（会把光标钉到指针位置），只发按键
@@ -7246,6 +7253,18 @@ overlay.addEventListener('pointerdown', (e) => {
     // 现在物理键直接映射：左=0、右=1、中=2，按下发 down、抬起发 up（按住多久就按多久）。
     const mb = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
     mouseBtnDown = mb;
+    // 2026-11-21（真机日志实测）：这台设备的 Android **不投递"第二个鼠标键"**（按住右键再按左键
+    // 时我们的窗口收不到任何事件），所以"右键按住 + 左键开火"在系统层就不可能实现。
+    // 游戏模式下把右键改成**开关式按住**：点一下 = 一直按住（ADS/瞄准保持），再点一下 = 松开。
+    // 这样左手右键开关瞄准、右手左键随时开火，不再需要同时按住两个键。
+    if (paGameOn() && mb === 1) {
+      if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
+      else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
+      try { flushQueue(); } catch (e3) { }
+      try { buzz(8); } catch (e4) { }
+      e.preventDefault();
+      return;
+    }
     if (!mouseBtns.has(mb)) { mouseBtns.add(mb); queue({ t: 'down', b: mb }); }
     try { overlay.setPointerCapture(e.pointerId); } catch (err) { }
     e.preventDefault();
@@ -7497,6 +7516,9 @@ overlay.addEventListener('pointerup', (e) => {
   if (isMousePtr(e)) {
     // 2026-11-21：独立释放"这次抬起的那个键"，其余按 e.buttons 位掩码兜底补抬，
     // 保证电脑上不会有按键卡在按下状态（组合键、丢事件都能自愈）。
+    paDbg('PU b=' + e.button + ' btns=' + e.buttons + ' set=' + Array.from(mouseBtns).join(''));
+    // 游戏模式下的右键是"开关式按住"，抬起不能把它松开
+    if (paGameOn() && e.button === 2) { try { window.__paGameMouse.moved = false; } catch (e5) { } e.preventDefault(); return; }
     const mbUp = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
     if (mouseBtns.delete(mbUp)) queue({ t: 'up', b: mbUp });
     try {
@@ -13140,7 +13162,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.64';
+export const PAGE_VER = '2026-11-21.66';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

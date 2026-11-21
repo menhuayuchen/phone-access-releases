@@ -932,7 +932,9 @@ public class MainActivity extends Activity {
     // 并在 Activity 层直接读相对轴（AXIS_RELATIVE_X/Y —— 内核 REL_X/REL_Y，到屏幕边缘也继续有值），
     // 通过 JS 交给页面现有的 mm 通路。关闭游戏鼠标时一切照旧。
     private volatile boolean rawMouseOn = false;
-    private volatile int rawOffStreak = 0;   // 连续多少次明确的"关"（防页面重载瞬间闪回箭头）
+    private volatile int rawOffStreak = 0;
+    private volatile int rawBtnState = 0;
+    private final java.util.ArrayList<Integer> apkHeld = new java.util.ArrayList<>();   // APK 侧推断的已按下键（栈：后按的在后面）   // 上一次的鼠标按键位掩码（用于差分判定按了哪个键）   // 连续多少次明确的"关"（防页面重载瞬间闪回箭头）
     private PointerIcon transparentPointer = null;
 
     private PointerIcon getTransparentPointer() {
@@ -989,6 +991,12 @@ public class MainActivity extends Activity {
     public boolean onGenericMotionEvent(android.view.MotionEvent ev) {
         try {
             int src = ev.getSource();
+            try {
+                if ((src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
+                    android.util.Log.d("LSIN", "motion act=" + ev.getAction() + " btn=" + ev.getActionButton()
+                        + " state=" + ev.getButtonState() + " raw=" + rawMouseOn);
+                }
+            } catch (Throwable ignored) { }
             boolean isMouse = (src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
             if (isMouse && rawMouseOn && ev.getAction() == android.view.MotionEvent.ACTION_HOVER_MOVE) {
                 float dx = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_X);
@@ -998,16 +1006,41 @@ public class MainActivity extends Activity {
             // 2026-11-21（用户实测"按住右键再点左键没反应"）：Android 对鼠标的**第 2 个及以后的键**
             // 发的是 ACTION_BUTTON_PRESS/RELEASE（第一个键才是 ACTION_DOWN），而 WebView 不把它转成
             // pointerdown → 页面完全收不到。这里自己收下来，直接告诉页面哪个键按下/抬起了。
+            // 2026-11-21（真机日志实测两次）：这台设备 getActionButton() **恒为 0**，
+            // 而且组合键时 getButtonState() 也只有最后按下的那个键（state 一直是 2，不会变 3）。
+            // 也就是说 Android 层拿不到"第二个键是谁"。既然如此：**能确定的就确定，不能确定的按最常用的推断**
+            //  —— 已有键按住时又来了一个按下事件 → 推断为左键（鼠标上最常见的就是 右键+左键）。
+            // 页面侧 mouseBtns 是集合，重复的 down 会被自动丢掉，所以这里宁可多发也不错发。
             if (isMouse && rawMouseOn && (ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_PRESS
                     || ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_RELEASE)) {
-                int btn = ev.getActionButton();
-                int b = (btn == android.view.MotionEvent.BUTTON_SECONDARY) ? 1
-                      : (btn == android.view.MotionEvent.BUTTON_TERTIARY) ? 2
-                      : (btn == android.view.MotionEvent.BUTTON_PRIMARY) ? 0 : -1;
-                if (b >= 0) {
-                    injectMouseButton(b, ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_PRESS);
-                    return true;
+                int st = ev.getButtonState();
+                boolean isPress = (ev.getAction() == android.view.MotionEvent.ACTION_BUTTON_PRESS);
+                if (isPress) {
+                    int newBits = st & ~rawBtnState;
+                    rawBtnState = st;
+                    int b;
+                    if ((newBits & android.view.MotionEvent.BUTTON_SECONDARY) != 0) b = 1;
+                    else if ((newBits & android.view.MotionEvent.BUTTON_TERTIARY) != 0) b = 2;
+                    else if ((newBits & android.view.MotionEvent.BUTTON_PRIMARY) != 0) b = 0;
+                    else b = 0;                       // 位没变（组合键）→ 推断为左键
+                    if (!apkHeld.contains(b)) { apkHeld.add(b); injectMouseButton(b, true); }
+                } else {
+                    rawBtnState = st;
+                    int b = -1;
+                    if (st == 0) {
+                        if (!apkHeld.isEmpty()) b = apkHeld.remove(apkHeld.size() - 1);   // 松开最后按下的那个
+                    } else {
+                        for (int i = apkHeld.size() - 1; i >= 0; i--) {
+                            int cand = apkHeld.get(i);
+                            int bit = cand == 1 ? android.view.MotionEvent.BUTTON_SECONDARY
+                                    : cand == 2 ? android.view.MotionEvent.BUTTON_TERTIARY
+                                    : android.view.MotionEvent.BUTTON_PRIMARY;
+                            if ((st & bit) == 0) { b = cand; apkHeld.remove(i); break; }
+                        }
+                    }
+                    if (b >= 0) injectMouseButton(b, false);
                 }
+                return true;
             }
         } catch (Throwable ignored) { }
         return super.onGenericMotionEvent(ev);
@@ -1026,7 +1059,7 @@ public class MainActivity extends Activity {
                                 // 页面重载/evaluate 失败时拿到 null 或空串就当成"关闭" → 箭头闪回来。
                                 // 现在：拿不到结果就当没变化；要连续两次明确的 '0' 才关。
                                 if (v == null || v.trim().isEmpty() || v.contains("null")) return;
-                                if (v.contains("1")) { rawOffStreak = 0; applyRawMouse(true); }
+                                if (v.contains("1")) { rawOffStreak = 0; applyRawMouse(true); applyGestureExclusion(); }
                                 else if (++rawOffStreak >= 2) { rawOffStreak = 0; applyRawMouse(false); }
                             }
                         });
@@ -1035,6 +1068,22 @@ public class MainActivity extends Activity {
                 h.postDelayed(this, 400);
             }
         }, 800);
+    }
+
+    /** 2026-11-21：把四边排除掉，系统边缘手势不再抢输入（真机上只设一次常常不生效，所以定时补）。 */
+    private void applyGestureExclusion() {
+        try {
+            if (Build.VERSION.SDK_INT < 29 || web == null) return;
+            int w = web.getWidth(), h = web.getHeight();
+            if (w <= 0 || h <= 0) return;
+            int edge = (int) (16 * getResources().getDisplayMetrics().density);
+            java.util.List<android.graphics.Rect> list = new java.util.ArrayList<>();
+            list.add(new android.graphics.Rect(0, 0, w, edge));
+            list.add(new android.graphics.Rect(0, h - edge, w, h));
+            list.add(new android.graphics.Rect(0, 0, edge, h));
+            list.add(new android.graphics.Rect(w - edge, 0, w, h));
+            web.setSystemGestureExclusionRects(list);
+        } catch (Throwable ignored) { }
     }
 
     private void toast(final String s) {
@@ -2230,7 +2279,7 @@ public class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         // 2026-11-21：开游戏鼠标时，系统会在窗口获得焦点后把指针图标重置 —— 这里重设一次
-        if (hasFocus && rawMouseOn) { try { applyPointerIconEverywhere(); } catch (Throwable ignored) { } }
+        if (hasFocus && rawMouseOn) { try { applyPointerIconEverywhere(); applyGestureExclusion(); } catch (Throwable ignored) { } }
 
         super.onWindowFocusChanged(hasFocus);
         // 焦点变化后部分 ROM 会把刷新率重置，这里补一次
