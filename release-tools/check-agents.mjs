@@ -139,6 +139,26 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
       : (docCopies === copies ? '与文档一致' : `文档写 ${docCopies} 份，实际 ${copies} 份 → 更新 §9`));
 }
 
+// 版本号纪律（2026-11-21 用户定：版本号跟着发版走，不许提前顶 —— AGENTS §1）
+// 判据：仓库 product.config.json 的 version 必须 == 站点 site/versions/index.html 里最高的 v1.0.N。
+// 刻意做成"软提示"而不是红：发版中途（先改版本号、后更新站点）本来就会短暂不等。
+{
+  let vCfg = null;
+  try { vCfg = JSON.parse(read('app/product.config.json') || '{}').version || null; } catch { }
+  const siteRaw = read('site/versions/index.html') || '';
+  const nums = [...siteRaw.matchAll(/v1\.0\.(\d+)/g)].map((m) => Number(m[1]));
+  const vPub = nums.length ? '1.0.' + Math.max(...nums) : null;
+  const what = '版本号跟着发版走（§1）';
+  if (!vCfg || !vPub) {
+    bad('version.discipline', what, `读不到版本：仓库=${vCfg} 站点=${vPub}`);
+  } else if (vCfg === vPub) {
+    ok('version.discipline', what, `仓库 ${vCfg} == 站点已发布 ${vPub} ✔`);
+  } else {
+    const higher = vCfg > vPub ? '（仓库比发布版新 = 提前顶号，除非正在发版）' : '（仓库比发布版旧 = 生产/站点没跟上）';
+    ok('version.discipline', what, `⚠ 仓库 ${vCfg} ≠ 站点已发布 ${vPub}${higher} → 见 §1/§12.5`);
+  }
+}
+
 // 文档自身完整性
 {
   const md = read('AGENTS.md');
