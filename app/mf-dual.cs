@@ -448,6 +448,11 @@ internal static class MfDual
 
     // ---- 模式 / ws 协议状态（2026-11-20）----
     private static bool wsMode;                 // true = ws 模式（stdout 出协议）
+    // 2026-11-22【延迟优化】双 staging 原来"回读上一帧"换吞吐（Map 不阻塞），代价是**固定 1 帧管线延迟**
+    // （60fps = 16.7ms，对远控跟手是实打实的延迟）。实测 Map 只等 0.36~0.7ms（罕见 4.6ms），
+    // 也就是说：为省不到 1ms 的阻塞硬加 16.7ms —— 不划算。现在默认"低延迟"：拷完立刻回读本帧那块。
+    // 想恢复老行为：环境变量 PA_MF_STAGE_DELAY=1。
+    private static readonly bool noPipeDelay = Environment.GetEnvironmentVariable("PA_MF_STAGE_DELAY") != "1";
     private static bool cbrMode;                // <vbr|cbr>（只在 cbr 时显式设码控模式）
     private static string codecName = "hevc";   // hevc | h264
     private static Stream wsOut;                // 真 stdout（Console.SetOut 之后 OpenStandardOutput 仍是真句柄）
@@ -2121,6 +2126,8 @@ float4 ps_main(VToP i) : SV_Target
             double winAt = 0;
             string fail = null;
             int fed = 0;
+            double ageSum = 0, ageMax = 0;
+            long[] tStampSlot = new long[2];
 
             for (int f = 0; f < totalFrames; f++)
             {
@@ -2134,20 +2141,33 @@ float4 ps_main(VToP i) : SV_Target
                 long c0 = proc.TotalProcessorTime.Ticks;
                 long t0 = sw.Elapsed.Ticks;
 
+                long tGrabStamp = sw.Elapsed.Ticks;      // 帧龄起点（管线延迟的直接量度）
                 bool got = GrabAndBlit(0, out capErr);
                 if (got) capGrabbed++; else dupFrames++;
 
                 // ★ 双 staging 第 1 步：本帧画面拷进 staging[stageNow]。
                 //   CopyResource 只是把命令丢进 GPU 队列就返回（不等），所以这一步 CPU 几乎不花时间。
                 StageCopy(stageNow);
+                tStampSlot[stageNow] = tGrabStamp;      // 记下"这一槽里装的是哪一帧"
                 long t1 = sw.Elapsed.Ticks; tgGrab += t1 - t0;
 
                 // ★ 双 staging 第 2 步：本轮回读的是**上一轮**已经拷好的那块（GPU 早在 ~16ms 前就完成了，
                 //   Map 不会再阻塞）。内容因此滞后 1 帧，但吞吐不受影响（尾帧在循环外补发）。
-                int readSlot = stagePrev;
-                stagePrev = stageNow;
-                stageNow ^= 1;
-                if (readSlot < 0) continue;    // 第 1 帧没有"上一帧"可读，只把拷贝排进队列
+                int readSlot;
+                if (noPipeDelay)
+                {
+                    // 低延迟：立刻回读本帧刚拷进去的槽（Map 等 GPU 把 CopyResource 做完，实测 ~0.4ms）
+                    readSlot = stageNow;
+                    stagePrev = stageNow;
+                    stageNow ^= 1;
+                }
+                else
+                {
+                    readSlot = stagePrev;
+                    stagePrev = stageNow;
+                    stageNow ^= 1;
+                    if (readSlot < 0) continue;    // 老行为：第 1 帧没有"上一帧"可读
+                }
 
                 long sampleTime = sw.Elapsed.Ticks;
                 IntPtr buf, sample;
@@ -2157,6 +2177,10 @@ float4 ps_main(VToP i) : SV_Target
                     if (buf != IntPtr.Zero) Release(buf);
                     if (sample != IntPtr.Zero) Release(sample);
                     fail = feedErr; break;
+                }
+                {   // 帧龄：被回读那一帧"从开始抓"到"交给 MFT"，才算真实管线延迟
+                    double ageMs = (sw.Elapsed.Ticks - tStampSlot[readSlot]) / 10000.0;
+                    if (ageMs > 0 && ageMs < 5000) { ageSum += ageMs; if (ageMs > ageMax) ageMax = ageMs; }
                 }
                 long t3 = sw.Elapsed.Ticks; tgDl += t3 - t1;
                 long cCapEnd = proc.TotalProcessorTime.Ticks;
@@ -2255,6 +2279,8 @@ float4 ps_main(VToP i) : SV_Target
               + " mf_submit=" + (tgMf / 10000.0 / nf).ToString("F2")
               + " drain=" + (tgDrain / 10000.0 / nf).ToString("F2")
               + "  | cap_window=" + (capWallMs / nf).ToString("F2") + "ms/f");
+            L("feed_age_ms  = 平均 " + (ageSum / Math.Max(1, fed)).ToString("F2") + "  最大 " + ageMax.ToString("F2")
+              + "   ← 抓帧→交给 MFT 的真实帧龄（" + (noPipeDelay ? "低延迟" : "PA_MF_STAGE_DELAY=1 老模式") + "）");
             L("readback_ms/f= copyres=" + (tg[0] / 10000.0 / nf).ToString("F2")
               + " map=" + (tg[1] / 10000.0 / nf).ToString("F2")
               + " memcpy=" + (tg[2] / 10000.0 / nf).ToString("F2")
