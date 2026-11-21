@@ -67,6 +67,15 @@ if (-not $script:HealthKey) {
   if (Test-Path -LiteralPath $kf) { try { $script:HealthKey = (Get-Content -LiteralPath $kf -Raw).Trim() } catch { } }
 }
 
+# `${@}` 本次演练的语义边界（2026-11-21 实测踩到）：
+#   客户资产分两类，**不能都用哈希比**：
+#     · 凭据类（licence.json / screen.key）：没人会改它 → 哈希必须完全一致
+#     · 活状态（device-profiles.json）：服务运行时一直在写（设备连上/换档都会更新）
+#       → 哈希变了是正常的；真正要防的是"被旧包里的旧副本覆盖"，
+#         判据 = ①设备条目不许变少 ②文件 mtime 应在安装之后（说明是服务在写）
+$liveFiles = @('device-profiles.json')
+$beforeDir = Join-Path $env:TEMP 'pa-upgrade-drill-files'
+
 # ---- 采集 ---- //
 $cfgPath = Join-Path $ProdDir 'product.config.json'
 $cfg = $null
@@ -99,6 +108,21 @@ $now = [ordered]@{
 }
 
 foreach ($f in $stateFiles) { $now.hashes[$f] = (Get-Sha (Join-Path $ProdDir $f)) }
+# 活状态文件额外记：设备条目数 + mtime
+$now.liveInfo = [ordered]@{}
+foreach ($f in $liveFiles) {
+  $fp = Join-Path $ProdDir $f
+  $cnt = -1
+  if (Test-Path -LiteralPath $fp) {
+    try {
+      $o = Get-Content -LiteralPath $fp -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($o -and $o.clients) { $cnt = @($o.clients.PSObject.Properties.Name).Count } else { $cnt = 0 }
+    } catch { }
+  }
+  $mt = ''
+  if (Test-Path -LiteralPath $fp) { $mt = (Get-Item -LiteralPath $fp).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') }
+  $now.liveInfo[$f] = [ordered]@{ clients = $cnt; mtime = $mt }
+}
 
 # 网页 DSH 的"生效值"：主配置 < 本机覆盖（覆盖优先），和运行时口径一致
 $effDsh = $false
@@ -159,7 +183,16 @@ if ($Stage -eq 'before') {
   Write-Host ('  网页 DSH     生效 enableDsh=' + $now.effEnableDsh + ' enableWebConsole=' + $now.effEnableWebConsole + '；本机覆盖哈希 ' + $(if ($now.localCfgHash) { $now.localCfgHash.Substring(0, 12) } else { '(无)' }))
   foreach ($p in $dshPorts) { Write-Host ('  网页 DSH     端口 ' + $p + ' 监听=' + $now.dshListen[[string]$p]) }
   Write-Host ('  网页 DSH     进程数 ' + $now.dshProcs)
+  # 把状态文件复制一份留存：after 阶段判断"活状态是不是被旧副本覆盖"需要内容，不只有哈希
+  try {
+    if (-not (Test-Path -LiteralPath $beforeDir)) { $null = New-Item -ItemType Directory -Path $beforeDir -Force }
+    foreach ($f in $stateFiles) {
+      $fp = Join-Path $ProdDir $f
+      if (Test-Path -LiteralPath $fp) { Copy-Item -LiteralPath $fp -Destination (Join-Path $beforeDir $f) -Force }
+    }
+  } catch { }
   ($now | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $snapPath -Encoding UTF8
+
   Write-Host ''
   Write-Host ('基线已存：' + $snapPath) -ForegroundColor Green
   Write-Host '下一步：双击新的安装包，走完安装；然后跑 -Stage after' -ForegroundColor Yellow
@@ -187,18 +220,52 @@ if ($old.prodDir -eq $now.prodDir) { Pass ('安装目录未变：' + $now.prodDi
 else { Fail ('安装目录变了：' + $old.prodDir + ' -> ' + $now.prodDir) }
 
 # 2) 客户资产不被覆盖
+$installAt = [datetime]::MinValue
+try {
+  $ip = Join-Path $ProdDir 'install.ps1'
+  if (Test-Path -LiteralPath $ip) { $installAt = (Get-Item -LiteralPath $ip).LastWriteTime }
+} catch { }
+
 foreach ($f in $stateFiles) {
   $a = [string]$old.hashes.$f
   $b = [string]$now.hashes[$f]
   if (-not $a -and -not $b) { Pass ($f + '：升级前就没有，升级后也没有（正常）'); continue }
-  if ($a -eq $b) { Pass ($f + '：哈希未变（客户资产已保留）') }
-  else {
-    if ($f -eq 'product.config.json') {
-      Warn ($f + '：哈希变了（预期 —— install.ps1 会更新 版本号/更新源/套餐；下面逐键核对客户设置）')
-    } else {
-      Fail ($f + '：哈希变了！客户资产被覆盖了（' + $a.Substring(0, 12) + ' -> ' + $b.Substring(0, 12) + '）')
-    }
+  if ($a -eq $b) { Pass ($f + '：哈希未变（客户资产已保留）'); continue }
+
+  if ($f -eq 'product.config.json') {
+    Warn ($f + '：哈希变了（预期 —— install.ps1 会更新 版本号/更新源/套餐；下面逐键核对客户设置）')
+    continue
   }
+
+  if ($liveFiles -contains $f) {
+    # 活状态：哈希变了要先证明"是服务在写"，而不是"被旧副本盖掉"
+    $oldCnt = -1
+    $oldCopy = Join-Path $beforeDir $f
+    if (Test-Path -LiteralPath $oldCopy) {
+      try {
+        $oc = Get-Content -LiteralPath $oldCopy -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($oc -and $oc.clients) { $oldCnt = @($oc.clients.PSObject.Properties.Name).Count }
+      } catch { }
+    }
+    $newCnt = -1
+    if ($now.liveInfo -and $now.liveInfo[$f]) { $newCnt = [int]$now.liveInfo[$f].clients }
+    $mt = ''
+    if ($now.liveInfo -and $now.liveInfo[$f]) { $mt = [string]$now.liveInfo[$f].mtime }
+    $mtAfter = $false
+    if ($mt -and $installAt -ne [datetime]::MinValue) {
+      try { $mtAfter = ([datetime]::Parse($mt) -ge $installAt) } catch { }
+    }
+    if ($oldCnt -ge 0 -and $newCnt -ge 0 -and $newCnt -lt $oldCnt) {
+      Fail ($f + '：设备条目变少了（' + $oldCnt + ' -> ' + $newCnt + '）→ 像是被旧副本覆盖')
+    } elseif ($mtAfter) {
+      Pass ($f + '：哈希变了但设备条目 ' + $(if ($oldCnt -ge 0) { $oldCnt + ' -> ' } else { '' }) + $newCnt + ' 一条没少，且 mtime ' + $mt + ' 晚于安装 → 是服务运行时在写（正常）')
+    } else {
+      Warn ($f + '：哈希变了、条目 ' + $newCnt + '、mtime ' + $mt + ' 不晚于安装 → 不确定，人工看一下（包里本就不含这个文件时属正常）')
+    }
+    continue
+  }
+
+  Fail ($f + '：哈希变了！客户资产被覆盖了（' + $a.Substring(0, 12) + ' -> ' + $b.Substring(0, 12) + '）')
 }
 
 # 3) 客户设置逐键保留
