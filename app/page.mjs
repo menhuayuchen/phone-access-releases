@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.67';
+  const PA_PAGE_VER = '2026-11-21.68';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7277,6 +7277,15 @@ overlay.addEventListener('pointerdown', (e) => {
       if (!mouseBtns.has(_mb)) { mouseBtns.add(_mb); queue({ t: 'down', b: _mb }); }
     }
     if (_btns.length) { try { flushQueue(); } catch (e7) { } }
+    // 2026-11-21（用户实测"安卓鼠标依旧会影响操作"）：透明指针图标只是"不画"，物理指针还在跑、
+    // 到屏幕边缘还会触发系统手势。**pointer lock 才能把它真正关住**（指针被锁在元素上，
+    // 只有相对位移，系统指针不再移动）。拿不到锁就退回原来的行为，不影响使用。
+    if (paGameOn() && !document.pointerLockElement) {
+      try {
+        const r = overlay.requestPointerLock && overlay.requestPointerLock();
+        if (r && r.catch) r.catch(function () { });
+      } catch (e9) { }
+    }
     const mb = mouseBtnDown;
     if (mb < 0) { e.preventDefault(); return; }
     // 2026-11-21（真机日志实测）：这台设备的 Android **不投递"第二个鼠标键"**（按住右键再按左键
@@ -7543,16 +7552,10 @@ overlay.addEventListener('pointerup', (e) => {
       if (mouseBtns.delete(_mb)) queue({ t: 'up', b: _mb });
     }
     try { flushQueue(); } catch (e8) { }
-    try {
-      const mask = Number(e.buttons) || 0;
-      if (mask === 0) {
-        for (const b of Array.from(mouseBtns)) { mouseBtns.delete(b); queue({ t: 'up', b: b }); }
-        mouseBtnDown = -1;
-      } else {
-        const still = ((mask & 1) ? [0] : []).concat((mask & 2) ? [1] : []).concat((mask & 4) ? [2] : []);
-        for (const b of Array.from(mouseBtns)) { if (still.indexOf(b) < 0) { mouseBtns.delete(b); queue({ t: 'up', b: b }); } }
-      }
-    } catch (e2) { }
+    // 2026-11-21：这里原来有一段"e.buttons==0 就把所有键都松开"的兜底 —— 它会把
+    // 游戏模式的右键开关（点一下保持按住）立刻撤销，等于瞄准一秒就没了。删掉。
+    // 兜底改由 releaseAllMouseBtns（失焦/切后台/pointercancel）负责。
+    mouseBtnDown = -1;
     try { if (window.__paGameMouse) window.__paGameMouse.moved = false; } catch (e1) { }
     return;
   }
@@ -13184,7 +13187,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.67';
+export const PAGE_VER = '2026-11-21.68';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
