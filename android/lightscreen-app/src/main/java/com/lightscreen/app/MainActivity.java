@@ -944,17 +944,23 @@ public class MainActivity extends Activity {
         return transparentPointer;
     }
 
+    /** 2026-11-21（用户实测：开了游戏鼠标偶尔还看得到安卓箭头）：指针图标要在**所有层级**都改，
+     * 并且系统在窗口获得焦点/恢复时会把它重置 —— 所以焦点变化时再设一次。 */
+    private void applyPointerIconEverywhere() {
+        try {
+            PointerIcon ic = rawMouseOn ? getTransparentPointer() : null;
+            if (web != null) web.setPointerIcon(ic);
+            if (root != null) root.setPointerIcon(ic);
+            if (getWindow() != null && getWindow().getDecorView() != null) getWindow().getDecorView().setPointerIcon(ic);
+        } catch (Throwable ignored) { }
+    }
+
     private void applyRawMouse(boolean on) {
         if (on == rawMouseOn) return;
         rawMouseOn = on;
         try {
             runOnUiThread(new Runnable() {
-                @Override public void run() {
-                    try {
-                        if (web == null) return;
-                        web.setPointerIcon(rawMouseOn ? getTransparentPointer() : null);
-                    } catch (Throwable ignored) { }
-                }
+                @Override public void run() { applyPointerIconEverywhere(); }
             });
         } catch (Throwable ignored) { }
     }
@@ -2171,6 +2177,9 @@ public class MainActivity extends Activity {
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
+        // 2026-11-21：开游戏鼠标时，系统会在窗口获得焦点后把指针图标重置 —— 这里重设一次
+        if (hasFocus && rawMouseOn) { try { applyPointerIconEverywhere(); } catch (Throwable ignored) { } }
+
         super.onWindowFocusChanged(hasFocus);
         // 焦点变化后部分 ROM 会把刷新率重置，这里补一次
         if (hasFocus) { requestImmersive(); reassertRefreshRate(); if (targetRefresh > 60) startKeepAlive(); else stopKeepAlive(); pollPageFps(); }

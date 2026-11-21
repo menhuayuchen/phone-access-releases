@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.61';
+  const PA_PAGE_VER = '2026-11-21.62';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7186,12 +7186,12 @@ function mouseModeOn() {
 }
 overlay.addEventListener('pointerdown', (e) => {
   try { window.__tapDbg.down++; } catch (e0) { }
+  try { window.__paLastPtrType = e.pointerType || ''; } catch (e0) { }
   // 外接鼠标：立即在鼠标位置按下（右键交给 contextmenu，避免触发两次）
   if (isMousePtr(e)) {
     // 2026-11-07：检测到外接鼠标 → 自动切「电脑真实光标」（可在设置里关掉）
     mouseModeOn();
     if (!state.control) return;
-    if (e.button === 2) return;
     const qm0 = layoutPoint(e.clientX, e.clientY);
     const pm0 = toScreen(qm0.x, qm0.y);
     // 2026-11-21：游戏模式下鼠标按下不发绝对定位（会把光标钉到指针位置），只发按键
@@ -7209,7 +7209,10 @@ overlay.addEventListener('pointerdown', (e) => {
     }
     try { hideMouseCur(); } catch (e) { }
     focusStage();
-    const mb = (e.button === 1) ? 2 : 0;
+    // 2026-11-21（用户实测"游戏里长按右键不生效"）：以前右键在 pointerdown 直接 return，
+    // 靠 contextmenu 发一次 {t:'click',b:1} —— 那是"按下+抬起"一瞬完成，**按住无效**。
+    // 现在物理键直接映射：左=0、右=1、中=2，按下发 down、抬起发 up（按住多久就按多久）。
+    const mb = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
     mouseBtnDown = mb;
     queue({ t: 'down', b: mb });
     try { overlay.setPointerCapture(e.pointerId); } catch (err) { }
@@ -7772,6 +7775,9 @@ overlay.addEventListener('pointerdown', () => { wheelAcc = 0; }, { passive: true
 overlay.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   if (!state.control) return;
+  // 2026-11-21：**鼠标右键已经由 pointerdown/up 发过 down/up 了**，这里不能再补一个 click
+  //（否则按住右键会变成"按住 + 松开时再来一下"）。只有触摸长按才继续走 click。
+  try { if (window.__paLastPtrType === 'mouse') return; } catch (e0) { }
   const q = layoutPoint(e.clientX, e.clientY);
   const p = toScreen(q.x, q.y);
   queue({ t: 'move', x: p.x, y: p.y });
@@ -13096,7 +13102,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.61';
+export const PAGE_VER = '2026-11-21.62';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
