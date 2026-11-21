@@ -9937,6 +9937,22 @@ async function handler(req, res) {
       // 注意必须放在 `let m = ...` **之后**（第一次写的时候放到前面，m 还没定义，
       // 被 try/catch 静默吞掉 → 开关看起来"下发了但没生效"，白查半天）。
       try { if (m.uiTrack != null) H264_UI_TRACK = Number(m.uiTrack) ? 1 : 0; } catch { }
+      // 2026-11-21（局域网「画面反复重启/一下好一下坏」的真凶）：日志里同时有两种请求 ——
+      //   [q] POST quality client=cbgzspe w=1920 auto=1  ← 平板自己在要 1920（它的解码上限）
+      //   [q] POST quality client=-        w=2560 auto=0 ← 另一个来源（同 IP/UA，无 client）硬要 2560
+      // 无 client 的请求绕过了「主路主人」规则，把正在看的设备反复顶到 2560 → 解不动 → 重连 → 再降 →
+      // 再被顶回去 = 死循环（实测 [switch] 28 次/400 行、viewer 连接 34 次）。
+      // 规则：有观众在看时只认带 client 的改档请求（页面对所有改档都带 client，台架工具也带 --client）。
+      const _qc = String((m && m.client) || '').slice(0, 40);
+      if (!_qc) {
+        let _nViewers = 0;
+        try { for (const _w of h264.clients) { if (_w && _w.__stream !== 2) _nViewers++; } } catch { }
+        if (_nViewers > 0) {
+          try { console.log('h264: [q] 忽略无 client 的画质请求（有 ' + _nViewers + ' 个观众在看）：w=' + (Number(m && m.width) || 0) + ' auto=' + (m && m.auto ? 1 : 0)); } catch { }
+          try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ ok: false, ignored: 'missing-client' })); } catch { }
+          return;
+        }
+      }
       // 2026-11-16（弱设备适配 P0-1/P0-3）：
       // ① 记下这台终端上报的解码能力（devCap），算出它的档位上限并落盘；
       // ② **自动档**请求按上限压一下（自动档是系统自己的选择，压它安全）；

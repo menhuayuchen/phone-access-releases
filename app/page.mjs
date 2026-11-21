@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.43';
+  const PA_PAGE_VER = '2026-11-21.45';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1145,18 +1145,25 @@ try {
       }
       h264.connAt = 0;
       if (!w || w.readyState !== 1) return;
-      if (!h264.lastFrameAt) return;
-      if (Date.now() - h264.lastFrameAt <= 2500) return;
+      const _nowWd = Date.now();
+      const _dataAt = h264.lastMsgAt || h264.lastFrameAt || 0;
+      if (!_dataAt) return;
+      // 2026-11-21（实测纠正·局域网「反复重启」）：原判据是「2.5 秒没出帧就重连」。
+      // 但解不出帧的原因很多（分辨率太大、解码器卡住），此时连接是好的 —— 重连只会让服务端
+      // 每 2.5 秒重建一次编码器，画面就成「一下好一下坏」。现在分两种：
+      //   ① 2.5 秒没有任何数据进来 = 僵尸连接（换网最常见）→ 主动重连；
+      //   ② 数据在来、只是 10 秒没出帧 = 解码问题 → 不重连，交给页面的回落/解码器自愈。
+      if (_nowWd - _dataAt <= 2500) return;
       // 2026-11-21（用户实测「切网后画面 7~8 秒才回来」）：原限流 10 秒太粗 ——
       // 2.5 秒那次重连时网络往往还没恢复，失败后要等到 12.5 秒才再试。
       // 改成：每次触发就给 2.5 秒宽限、限流 2.5 秒 → 网络一回来最多再等 2.5 秒就重连上。
       if (Date.now() - (h264.wdAt || 0) <= 2500) return;
       h264.wdAt = Date.now();
-      h264.lastFrameAt = Date.now();      // 给这一轮 2.5 秒宽限，避免同一次卡顿里连环触发
+      h264.lastMsgAt = Date.now();        // 给这一轮 2.5 秒宽限，避免同一次卡顿里连环触发
       // 2026-11-21（实测纠正）：**千万不要在这里重建音频链**。第一版这么干 → 卡顿期间每 2.5 秒
       // 就把 AudioContext 销毁重建一次 → 日志里 st 在 suspended/running 间反复跳，起来时缓冲是空的
       // （ms=2、ur/sk 疯涨、hd 118）→ 恢复后几秒严重变调。音频要不要重连由 /ws-audio 自己的 onclose 决定。
-      try { console.log('h264: WS 2.5 秒没新帧（换网 / 僵尸连接？）→ 主动重连'); } catch (e1) { }
+      try { console.log('h264: WS 2.5 秒没有任何数据（僵尸连接）→ 主动重连'); } catch (e1) { }
       try { restartH264(); } catch (e2) { }
     } catch (e) { }
   }, 1000);
@@ -4763,10 +4770,23 @@ function rtc264Retry(why) {
 // 2026-11-11（C 方案）：这台设备的稳定 id（同一浏览器持久），用于"谁是主路主人"的认领。
 // 没有它就只能按"有没有人在看"猜，实测会把两台设备分到同一路。
 function paClientId() {
+  // 2026-11-21（用户实测「局域网地址进去画面反复重启、一下好一下坏」的根因）：
+  // 原来的 id 是 localStorage 里的随机串，而 localStorage **按 origin 隔离** ——
+  // tailnet 地址和局域网地址成了两个 origin、两个 id，服务端就有**两套设备记忆**。
+  // 局域网地址第一次打开时没有记忆 → 直接请求 2560×1600 → 这台平板解不动 → 回落 1920 →
+  // 120 秒后服务端按"稳定"抬一档 → 又解不动 …… 用户看到的就是反复重建。
+  // 修法：id 用**设备指纹**（UA + 屏幕 + 色深 + 核数 + 内存 + DPR 的 32 位哈希），与 origin 无关；
+  // 同一台设备不论从哪个地址进来都是同一个 id → 画质记忆共用，第一次收敛后不会再抖。
+  // 注意：同型号同配置的两台设备会得到同一个 id（能力相同，共用一个记忆是可接受的取舍）。
   try {
-    let v = localStorage.getItem('pa-client');
-    if (!v) { v = 'c' + Math.random().toString(36).slice(2, 12); localStorage.setItem('pa-client', v); }
-    return v;
+    const _fp = [navigator.userAgent || "", screen.width || 0, screen.height || 0,
+      (screen.colorDepth || 0), navigator.hardwareConcurrency || 0,
+      (navigator.deviceMemory || 0), Math.round((window.devicePixelRatio || 1) * 100)].join("|");
+    let _h = 2166136261;
+    for (let _i = 0; _i < _fp.length; _i++) { _h ^= _fp.charCodeAt(_i); _h = Math.imul(_h, 16777619); }
+    const _want = "c" + (_h >>> 0).toString(36);
+    if (localStorage.getItem("pa-client") !== _want) localStorage.setItem("pa-client", _want);
+    return _want;
   } catch (e) { return 'c-nostore'; }
 }
 
@@ -5239,6 +5259,8 @@ async function startH264() {
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
     try { if (ev && ev.data && typeof ev.data !== 'string') { window.__net = window.__net || { ws: 0, rtc: 0, mjpeg: 0 }; window.__net.ws += (ev.data.byteLength || 0) + 9; h264.wsBytes = (h264.wsBytes || 0) + (ev.data.byteLength || 0); } } catch (e) { }
+    // 2026-11-21：「连接还活着吗」必须看**数据到达**，不是看有没有出帧（见下面的看门狗）
+    h264.lastMsgAt = Date.now();
     if (typeof ev.data === 'string') {
       let m = null;
       try { m = JSON.parse(ev.data); } catch (e) { }
@@ -12833,7 +12855,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.43';
+export const PAGE_VER = '2026-11-21.45';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
