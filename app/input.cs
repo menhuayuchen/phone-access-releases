@@ -150,6 +150,26 @@ static class Program
     [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
 
+    // 2026-11-21（游戏适配）：**相对鼠标 / 3D 视角**走这条路径 —— 只发相对位移，不碰 SetCursorPos。
+    // 为什么必须分开：3D 游戏（尤其开了指针锁定/读 raw input 的）关心的是"这一帧移动了多少"，
+    // 它们每帧会把光标锁回窗口中心，绝对定位（SetCursorPos）对它们完全无效。
+    // 这条路径操作的是**真光标**：位移交给系统，游戏自己取 raw input；
+    // 页面的"虚拟光标"（那个小圆点）在这种模式下不参与、也不应当参与。
+    static void RelMove(int dx, int dy)
+    {
+        if (dx == 0 && dy == 0) return;
+        // 单次夹一下：弱网重连时积压的旧事件可能一次甩出几千像素 → 视角瞬间飞掉
+        if (dx > 2048) dx = 2048; else if (dx < -2048) dx = -2048;
+        if (dy > 2048) dy = 2048; else if (dy < -2048) dy = -2048;
+        var inp = new INPUT[1];
+        inp[0].type = INPUT_MOUSE;
+        inp[0].mi.dx = dx;
+        inp[0].mi.dy = dy;
+        inp[0].mi.dwFlags = MOUSEEVENTF_MOVE;      // 相对移动：**不加** ABSOLUTE/VIRTUALDESK
+        if (SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))) == 0)
+            Log("sendinput relmove failed err=" + Marshal.GetLastWin32Error());
+    }
+
     static void MoveTo(int x, int y)
     {
         if (SetCursorPos(x, y)) return;
@@ -366,6 +386,7 @@ static class Program
         switch (t)
         {
             case "move": MoveTo(I(d, "x", 0), I(d, "y", 0)); break;
+            case "mm": RelMove(I(d, "dx", 0), I(d, "dy", 0)); break;
             case "down": Button(FlagFor(I(d, "b", 0), true), FlagFor(I(d, "b", 0), false), true); break;
             case "up": Button(FlagFor(I(d, "b", 0), true), FlagFor(I(d, "b", 0), false), false); break;
             case "click":

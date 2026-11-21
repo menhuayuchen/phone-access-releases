@@ -607,6 +607,9 @@ body.ha-right #paHandle {
     <button id="srcBtn" title="选择显示来源">全部屏幕</button>
     <button id="deskBtn" title="最小化所有窗口，露出桌面">桌面</button>
     <button id="cmdBtn">命令</button>
+    <!-- 2026-11-21：游戏适配 —— 相对鼠标（3D 视角）。开启后拖动=转动视角（走真光标的相对位移），
+         点=左键、长按=右键、两指=滚轮；这条路径**不使用**页面自绘的虚拟光标。 -->
+    <button id="gmBtn" title="游戏鼠标：拖动=转视角（真光标相对位移），点=左键，长按=右键">游戏鼠标</button>
     <!-- 2026-11-11：全屏常驻入口。真机实测：全屏**不会**提高刷新率（raf 仍 60），
          但能去掉浏览器工具栏、多出显示面积、锁横屏 —— 对远控观看本身就是体验提升。 -->
     <button id="fsBtn" title="全屏观看（隐藏浏览器工具栏，多一点画面面积）">全屏</button>
@@ -710,7 +713,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.47';
+  const PA_PAGE_VER = '2026-11-21.48';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -6483,6 +6486,15 @@ cmdtext.addEventListener('keydown', (e) => {
   }
 });
 
+// 2026-11-21（游戏适配·相对鼠标 / 3D 视角）：**只在真光标上实现**。
+// 页面自绘的虚拟光标（小黄点 #dot）在这种模式下完全不参与 —— 3D 游戏读的是"这一帧移动了多少"，
+// 光标位置由游戏自己锁定/隐藏；我们只负责把手指位移换算成系统级的相对位移。
+// 状态挂 window：页面有多个 <script> 块，局部变量跨块读不到（实测踩过）。
+window.__paGameMouse = window.__paGameMouse || { on: false, last: { x: 0, y: 0 }, sens: 1.6, stat: { n: 0, dx: 0, dy: 0 } };
+try { if (localStorage.getItem('paGameMouse') === '1') window.__paGameMouse.on = true; } catch (e) { }
+function paGameOn() { try { return !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e) { return false; } }
+function paGameSens() { try { return Math.max(0.2, Math.min(5, Number(window.__paGameMouse.sens) || 1.6)); } catch (e) { return 1.6; } }
+
 // ---- 输入：坐标换算 --------------------------------------------------------
 const media = () => (state.mode === 'h264' && h264.canvas) ? h264.canvas : (isVideoMode() ? vid : img);
 
@@ -6835,7 +6847,7 @@ function queue(ev) {
   if (!paTapDedup(ev)) return;   // 2026-11-17：WebView 重复派发导致的重复点击，丢掉
   sendQueue.push(ev);
   // 点击/按下/抬起/滚轮立刻发：输入延迟优先，不再等批处理
-  if (ev && (ev.t === 'click' || ev.t === 'down' || ev.t === 'up' || ev.t === 'wheel')) { flushQueue(); return; }
+  if (ev && (ev.t === 'click' || ev.t === 'down' || ev.t === 'up' || ev.t === 'wheel' || ev.t === 'mm')) { flushQueue(); return; }
   if (sendTimer) return;
   sendTimer = setTimeout(() => {
     sendTimer = null;
@@ -7163,7 +7175,12 @@ overlay.addEventListener('pointerdown', (e) => {
   ptr = { id: e.pointerId, x: q.x, y: q.y, t: Date.now(), up: false };
   moved = false; dragBtn = -1;
   const p = toScreen(q.x, q.y);
-  queue({ t: 'move', x: p.x, y: p.y });
+  // 2026-11-21：游戏鼠标模式**不发绝对定位** —— 绝对 move 会把光标钉到手指位置，3D 游戏里会立刻甩视角。
+  if (paGameOn()) {
+    window.__paGameMouse.last = { x: q.x, y: q.y };
+  } else {
+    queue({ t: 'move', x: p.x, y: p.y });
+  }
   // 2026-11-07：触屏也做本地预测 —— 触屏原来没有本地预测，光标要等电脑回传
   // （采样 + 推送 + 网络 + 平滑 ≈ 100-250ms）才动，这就是「不跟手」的根源。
   // move 已经发出去了，电脑光标最终会到这个点；1.5 秒后以电脑回传为准（纠偏）。
@@ -7171,7 +7188,7 @@ overlay.addEventListener('pointerdown', (e) => {
     try { if (window.__paCurLocal) window.__paCurLocal(p.x, p.y); } catch (e) { }
   }
   hideMouseCur();
-  showDot(q.x, q.y);
+  if (!paGameOn()) showDot(q.x, q.y);    // 游戏模式不画虚拟光标（真光标由系统/游戏负责）
   // 2026-11-09：按住就开始转进度环，转满同长按触发（550ms）
   try { startLongRing(q.x, q.y); } catch (e) { }
   longTimer = setTimeout(() => {
@@ -7207,6 +7224,26 @@ overlay.addEventListener('pointermove', (e) => {
     return;
   }
   scrollAnchor = null;
+  // 2026-11-21（游戏适配·相对视角）：拖动 = 相对位移（真光标）；不绝对定位、不画虚拟光标、不挪缩放画面
+  if (paGameOn() && state.control && ptr && !ptr.up && e.pointerId === ptr.id && !viewPan) {
+    const _g = window.__paGameMouse;
+    const q = layoutPoint(e.clientX, e.clientY);
+    let dx = q.x - (_g.last ? _g.last.x : q.x);
+    let dy = q.y - (_g.last ? _g.last.y : q.y);
+    _g.last = { x: q.x, y: q.y };
+    // 拖动一旦开始：取消"长按 = 右键"（用户是在转视角，不是在按右键）
+    if (longTimer && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) {
+      clearTimeout(longTimer); longTimer = null;
+      try { stopLongRing(false); } catch (e4) { }
+    }
+    if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+      const k = paGameSens();
+      const mdx = Math.round(dx * k), mdy = Math.round(dy * k);
+      try { _g.stat.n++; _g.stat.dx += mdx; _g.stat.dy += mdy; } catch (e5) { }
+      queue({ t: 'mm', dx: mdx, dy: mdy });
+    }
+    return;
+  }
   // 画面缩放放大后：单指拖动平移本机画面
   if (viewPan && e.pointerId === viewPan.id) {
     const dx = e.clientX - viewPan.x, dy = e.clientY - viewPan.y;
@@ -12856,6 +12893,30 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
       e.stopPropagation();
     }, true);
 
+    // 2026-11-21（游戏适配）：游戏鼠标开关。开 = 拖动转视角（相对位移/真光标）；关 = 原来的触摸语义。
+    var gmBtn = document.getElementById('gmBtn');
+    if (gmBtn) {
+      var paintGm = function () {
+        var on = !!(window.__paGameMouse && window.__paGameMouse.on);
+        gmBtn.classList.toggle('on', on);
+        gmBtn.textContent = on ? '游戏鼠标 ✓' : '游戏鼠标';
+      };
+      paintGm();
+      gmBtn.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        try {
+          window.__paGameMouse.on = !window.__paGameMouse.on;
+          localStorage.setItem('paGameMouse', window.__paGameMouse.on ? '1' : '0');
+        } catch (er) { }
+        paintGm();
+        try {
+          setStat(window.__paGameMouse.on
+            ? '游戏鼠标：拖动=转视角（真光标），点=左键，长按=右键，两指=滚轮'
+            : '游戏鼠标已关闭（恢复触摸语义）');
+        } catch (er2) { }
+      });
+    }
+
     // 2026-11-09：抽屉里的「重新连接」——重新加载页面即重建 WebRTC 会话
     var rc = document.getElementById('paReconnect');
     if (rc) rc.addEventListener('click', function (e) {
@@ -12871,7 +12932,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.47';
+export const PAGE_VER = '2026-11-21.48';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
