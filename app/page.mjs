@@ -710,7 +710,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.46';
+  const PA_PAGE_VER = '2026-11-21.47';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -4783,7 +4783,12 @@ function paClientId() {
   // 同一台设备不论从哪个地址进来都是同一个 id → 画质记忆共用，第一次收敛后不会再抖。
   // 注意：同型号同配置的两台设备会得到同一个 id（能力相同，共用一个记忆是可接受的取舍）。
   try {
-    const _fp = [navigator.userAgent || "", screen.width || 0, screen.height || 0,
+    // 2026-11-21（实测踩到）：指纹里放 screen.width/height 会让**转屏就换一个 id** ——
+    // 服务端当场当成新设备、档案全空（画质重新学一遍，观感就是"怎么又糊了"）。
+    // 改成用"长短边排序后的尺寸"，转屏不变；同型号同配置仍会共用一个 id（能力相同，可接受）。
+    const _sw = Math.round(Math.max(screen.width || 0, screen.height || 0));
+    const _sh = Math.round(Math.min(screen.width || 0, screen.height || 0));
+    const _fp = [navigator.userAgent || "", _sw, _sh,
       (screen.colorDepth || 0), navigator.hardwareConcurrency || 0,
       (navigator.deviceMemory || 0), Math.round((window.devicePixelRatio || 1) * 100)].join("|");
     let _h = 2166136261;
@@ -12866,7 +12871,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.46';
+export const PAGE_VER = '2026-11-21.47';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

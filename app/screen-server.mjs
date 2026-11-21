@@ -4899,6 +4899,19 @@ function noteClientSeen(cid) {
   if (CLIENT_SEEN.size > 64) { for (const [k, v] of CLIENT_SEEN) { if (now - v > 3600 * 1000) CLIENT_SEEN.delete(k); } }
   CLIENT_SEEN.set(c, now);
 }
+// 2026-11-21（画质横跳的第二层根因）：**主人身份不能因为一次 WS 断开就立刻作废**。
+// 实测：平板每几分钟断一次 WS，断开那一刻 PRIMARY_OWNER 被清空 → 另一台设备的自动请求立刻合法，
+// 把主路改成 1496x934/17M；平板重连后又改回 1920 —— 一来一回就是用户看到的"糊一下清晰一下"。
+// 现在：主人身份保留到"心跳 30 秒没来"为止（租约），短暂缝隙里其它设备仍然不能改主路。
+function primaryOwnerExpected() {
+  try {
+    const c = String(PRIMARY_OWNER.client || '');
+    if (!c) return false;
+    if (primaryOwnerAlive()) return true;
+    const seen = CLIENT_SEEN.get(c) || 0;
+    return (Date.now() - seen) < 30000;
+  } catch { return false; }
+}
 function primaryOwnerAlive() {
   if (!PRIMARY_OWNER.client) return false;
   // ① 心跳优先：**30 秒**内见过主人 = 它在看。
@@ -4924,6 +4937,88 @@ function releasePrimaryIf(cid) {
     }
   } catch { }
 }
+
+// 2026-11-21（用户实测「画质一下糊一下清晰，反复横跳」的根因修法）：
+// 主路只有一条共享流，原来**最后一条 /h264-quality 请求说了算** —— 平板/手机/电脑标签谁后轮询到
+// 就按谁的档位重建（实测：第二台设备一连上，主路立刻从 1920x1200/45M 掉到 1496x934/17M），
+// 而且那台走了也不会还回来（实测 40 秒仍停在 1496x934）—— 用户看到的就是横跳 + 长期发糊。
+// 现在的规则：
+//   · 主路档位只由「主路主人」决定；非主人的自动请求一律忽略（记日志）；
+//   · 观众连上/断开、主人闲置、有人开始操作 → 都重新协商一次主人与主路档位；
+//   · 第二路（H.264）逻辑不动：它是"设备解不了主流"时的兜底，不随便分流。
+let h264MainReplanAt = 0;
+function h264MainActiveCids() {
+  const out = [];
+  try {
+    for (const c of h264.clients) {
+      if (!c || c.__stream === 2 || !c.__cid) continue;
+      if (!out.includes(c.__cid)) out.push(c.__cid);
+    }
+  } catch { }
+  return out;
+}
+function h264ReplanMain(why) {
+  try {
+    const now = Date.now();
+    if (now - h264MainReplanAt < 1500) return;           // 防抖：观众进出是成串事件
+    h264MainReplanAt = now;
+    const act = h264MainActiveCids();
+    if (!act.length) return;                              // 没人看：不动
+    let owner = String(PRIMARY_OWNER.client || '');
+    const ownerOk = !!owner && primaryOwnerExpected() && act.includes(owner);
+    if (!ownerOk) {
+      const _actC = String(h264.activeCid || '');
+      const _actFresh = !!_actC && act.includes(_actC) && (now - Number(h264.activeAt || 0) < 60000);
+      const pick = _actFresh ? _actC : act[0];
+      claimPrimary(pick);
+      owner = pick;
+      try { console.log('h264: [replan] 主路主人 -> ' + String(pick).slice(0, 12) + '（' + why + '）'); } catch { }
+    }
+    let lim = null;
+    try { lim = devProfCeiling(owner); } catch { }
+    if (!lim || !(Number(lim.w) > 0)) return;
+    const curW = Number(H264_W) || 0, curF = Number(H264_FPS) || 0;
+    // 2026-11-21（实测纠正）：**不能拿纸面 devCap 当目标**。刚刚实测 replan 把主路从 1920x@60 推到
+    // 2560x@90（该设备 cap 写着 2560，但它上次真实请求是 1920）→ 平板解不动/发糊。
+    // 规则：目标取"这台设备**上次真实请求**（lastCap）"，没有才退回档案上限；
+    //      并且 replan **只降不升**（升档只由设备自己发请求来做，避免来回拉锯）。
+    let _wantW = 0, _wantF = 0;
+    try {
+      const _p = DEVPROF[String(owner || '').slice(0, 40)];
+      const _lc = _p && _p.lastCap;
+      if (_lc && Number(_lc.w) > 0) { _wantW = Number(_lc.w); _wantF = Number(_lc.fps) || 0; }
+    } catch { }
+    if (!(_wantW > 0)) { _wantW = Number(lim.w); _wantF = Number(lim.fps) || 0; }
+    const cfgWRe = Number((cfgH264 && cfgH264.width) || 0), cfgFRe = Number((cfgH264 && cfgH264.fps) || 0);
+    if (cfgWRe >= 640) _wantW = Math.min(_wantW, cfgWRe);
+    if (cfgFRe > 0) _wantF = Math.min(_wantF || cfgFRe, cfgFRe);
+    if (_wantW > curW) { try { console.log('h264: [replan] 只降不升：不做 ' + curW + 'x -> ' + _wantW + 'x（升档由设备自己请求）'); } catch { } return; }
+    const wantW = _wantW, wantF = _wantF || curF;
+    if (Math.abs(wantW - curW) < 32 && Math.abs(wantF - curF) < 2) return;   // 已在位：不重建
+    try { console.log('h264: [replan] 按主人 ' + String(owner).slice(0, 12) + ' 的档案重设主路: ' + curW + 'x@' + curF + ' -> ' + wantW + 'x@' + wantF + '（' + why + '）'); } catch { }
+    // 复用 /h264-quality 的完整夹取/重启逻辑（本机自调用；异步不阻塞）
+    try {
+      const body = JSON.stringify({ width: wantW, fps: wantF, kbps: Number(lim.kbps) || 0, client: owner, auto: true, persist: false });
+      fetch('http://127.0.0.1:' + port + '/h264-quality?k=' + encodeURIComponent(KEY), {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body,
+      }).catch(() => { });
+    } catch { }
+  } catch (e) { try { console.log('h264: [replan] 失败 ' + String((e && e.message) || e)); } catch { } }
+}
+// 10 秒巡检：主人闲置/断线但还有人在看 -> 交棒（防止"设备关了还霸占主路"）
+try {
+  setInterval(() => {
+    try {
+      if (!h264AnyViewer()) return;
+      const act = h264MainActiveCids();
+      if (!act.length) return;
+      const _oc = String(PRIMARY_OWNER.client || '');
+      if (!_oc) { h264ReplanMain('owner-empty'); return; }
+      if (!primaryOwnerExpected()) { h264ReplanMain('owner-idle'); return; }        // 真闲置 → 交棒
+      if (!act.includes(_oc)) { h264ReplanMain('owner-not-watching'); return; }   // 不在观众集合 → 交棒
+    } catch { }
+  }, 10000);
+} catch { }
 function s2BudgetFps(w, fps) {
   // 两路合计像素预算：主路当前的像素率 + 第二路请求的像素率不能超预算
   const px2 = Math.max(1, w * evenDown(Math.max(360, Math.round(w * CAP_H / CAP_W))));
@@ -5238,6 +5333,14 @@ function attachH264Ws(server, key) {
     try { if (ws.__cid) { h264.watchCid = ws.__cid; h264.watchAt = Date.now(); } } catch { }
     h264.clients.add(ws);
     console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0) + (ws.__cid ? (' client=' + ws.__cid.slice(0, 12)) : ''));
+    // 2026-11-21：观众来了 -> 记心跳；没有活着的主人就认领它；并重新协商一次主路档位
+    try {
+      if (ws.__stream !== 2 && ws.__cid) {
+        noteClientSeen(ws.__cid);
+        if (!primaryOwnerAlive()) claimPrimary(ws.__cid);
+      }
+    } catch { }
+    if (ws.__stream !== 2) setTimeout(() => { try { h264ReplanMain('viewer-join'); } catch { } }, 900);
     setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
     // 第二路来了新观众 / 换了设备 → 重新算一次第二路档位（防抖，见 h264DualReplan）
     if (ws.__stream === 2) setTimeout(() => { try { h264DualReplan('stream2-join'); } catch { } }, 800);
@@ -5274,6 +5377,10 @@ function attachH264Ws(server, key) {
     ws.on('close', () => {
       h264.clients.delete(ws);
       console.log('h264: viewer closed (' + h264.clients.size + ')');
+      // 2026-11-21：**不要在这里立刻释放主人**。短暂断线（页面重连/切网/息屏）一释放，
+      // 另一台设备的自动请求就会在缝隙里改主路（实测就是这么把 1920 改成 1496 的）。
+      // 交给心跳租约（30 秒）+ 10 秒巡检：真闲置了会自动交棒，不会一直霸占。
+      if (ws.__stream !== 2) setTimeout(() => { try { h264ReplanMain('viewer-leave'); } catch { } }, 900);
       // 2026-11-17（第二路换档）：走的人可能是第二路唯一的观众 → 剩下的观众可能吃得起更高档
       if (ws.__stream === 2) setTimeout(() => { try { h264DualReplan('stream2-leave'); } catch { } }, 800);
       // 2026-11-19：主路观众走了 → 之前为"不打扰主路"而推迟的第二路换档可以补上了
@@ -5327,6 +5434,13 @@ function attachInputWs(server, key) {
         touchProbeMark();
         // 2026-11-17（活跃设备优先）：谁在这台设备上操作，谁就该拿到主流的高档位。
         try { if (ws.__cid) { h264.activeCid = ws.__cid; h264.activeAt = Date.now(); } } catch { }
+    // 2026-11-21：正在操作的设备优先当主人 —— 用户在那台上点/划，主路就该按它的档位跑
+    try {
+      if (ws.__cid && ws.__stream !== 2 && PRIMARY_OWNER.client !== ws.__cid) {
+        claimPrimary(ws.__cid);
+        setTimeout(() => { try { h264ReplanMain('touch-takeover'); } catch { } }, 600);
+      }
+    } catch { }
         for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __b); }
         INPUT_STATS.ws += evs.length;
       } catch { }
@@ -9980,6 +10094,24 @@ async function handler(req, res) {
           + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
       } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
+      // 2026-11-21（画质横跳的正面拦截）：主路档位只认主路主人。
+      // 实测现场：平板在 1920x1200/45M 好好地看，电脑标签页一连上就按它自己的 1496x934/17M 重建主路，
+      // 而且它关了也不还 —— 用户看到"一下糊一下清晰"。非主人的自动请求在这里直接回绝。
+      // 手动档（auto !== true）是用户在那台设备上的显式选择 -> 接受，并把主人交给它。
+      try {
+        if (m.auto === true && _dpcid && _dpcid !== String(PRIMARY_OWNER.client || '') && primaryOwnerExpected()) {
+          if (!h264.__nonOwnerLogAt || Date.now() - h264.__nonOwnerLogAt > 60000) {
+            h264.__nonOwnerLogAt = Date.now();
+            try { console.log('h264: 忽略非主人的自动改档（' + _dpcid.slice(0, 12) + '，主人 ' + String(PRIMARY_OWNER.client).slice(0, 12) + '）：请求 ' + (Number(m.width) || 0) + 'x@' + (Number(m.fps) || 0)); } catch { }
+          }
+          try {
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(JSON.stringify({ ok: true, skipped: 'not-primary-owner', width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, owner: String(PRIMARY_OWNER.client || '') }));
+          } catch { }
+          return;
+        }
+        if (m.auto !== true && _dpcid) claimPrimary(_dpcid);
+      } catch { }
       // 2026-11-19：客户端自证"这一路解不动" → 只降这台设备的档位记忆（不落配置、不影响别人）
       if (m.decodeFail === true && _dpcid) {
         try { devProfNoteDecodeFail(_dpcid, Number(m.failW) || 0); } catch { }
