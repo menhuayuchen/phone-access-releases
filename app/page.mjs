@@ -715,7 +715,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.62';
+  const PA_PAGE_VER = '2026-11-21.63';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7021,6 +7021,16 @@ function flushQueue() {
 
 // 兜底：页面失焦 / 切后台 / 被关掉时，把所有还按着的键补发 up。
 // 少了这一步，用户按着 Ctrl 切走（或被通知打断），电脑上就永远卡着 Ctrl。
+function releaseAllMouseBtns(why) {
+  try {
+    if (!mouseBtns.size) return;
+    for (const b of Array.from(mouseBtns)) { mouseBtns.delete(b); queue({ t: 'up', b: b }); }
+    mouseBtnDown = -1;
+    try { flushQueue(); } catch (e2) { }
+    console.log('鼠标键全部抬起（' + (why || '?') + '）');
+  } catch (e) { }
+}
+
 function releaseAllKeys(why) {
   if (!heldByCode.size) return;
   const vks = [];
@@ -7081,9 +7091,10 @@ document.addEventListener('keyup', (e) => {
 });
 
 // 三路兜底：窗口失焦、切到后台、页面被关掉（手机最常走的是切后台/锁屏）
-window.addEventListener('blur', () => releaseAllKeys('window blur'));
-document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllKeys('page hidden'); });
-window.addEventListener('pagehide', () => releaseAllKeys('page hide'));
+window.addEventListener('blur', () => { releaseAllKeys('window blur'); releaseAllMouseBtns('window blur'); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { releaseAllKeys('page hidden'); releaseAllMouseBtns('page hidden'); } });
+window.addEventListener('pagehide', () => { releaseAllKeys('page hide'); releaseAllMouseBtns('page hide'); });
+try { window.addEventListener('pointercancel', () => { releaseAllMouseBtns('pointercancel'); }, true); } catch (e) { }
 
 // ---- 特殊键按钮：不接物理键盘也能敲退格/删除/方向键 ------------------------
 const keysrow = document.getElementById('keysrow');
@@ -7141,6 +7152,11 @@ let multiGesture = false;
 
 // 2026-11-07：外接鼠标走"电脑鼠标逻辑"。触屏那套（点哪移哪+点击、长按右键、拖动阈值）不参与。
 let mouseBtnDown = -1;
+// 2026-11-21（用户实测"按住右键再点左键没反应"）：**原来是单个变量**，右键按下记 1，
+// 左键按下把它覆盖成 0，左键抬起发 up b=0 后清成 -1 —— 右键的抬起永远发不出去，
+// 电脑上右键就一直按着（游戏里等于一直处于瞄准态，点什么都没反应）。
+// 改成集合：每个键独立 down/up；再用 e.buttons 位掩码兜底补抬。
+const mouseBtns = new Set();
 // 2026-11-07：设置里的"接鼠标自动切换"开关（事件委托，面板重建也不丢）
 document.addEventListener('click', function (e) {
   var t = e.target;
@@ -7214,7 +7230,7 @@ overlay.addEventListener('pointerdown', (e) => {
     // 现在物理键直接映射：左=0、右=1、中=2，按下发 down、抬起发 up（按住多久就按多久）。
     const mb = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
     mouseBtnDown = mb;
-    queue({ t: 'down', b: mb });
+    if (!mouseBtns.has(mb)) { mouseBtns.add(mb); queue({ t: 'down', b: mb }); }
     try { overlay.setPointerCapture(e.pointerId); } catch (err) { }
     e.preventDefault();
     return;
@@ -7463,15 +7479,21 @@ overlay.addEventListener('pointermove', (e) => {
 overlay.addEventListener('pointerup', (e) => {
   try { window.__tapDbg.up++; } catch (e0) { }
   if (isMousePtr(e)) {
-    if (mouseBtnDown >= 0) {
-      const mb = mouseBtnDown; mouseBtnDown = -1;
-      // 2026-11-21：游戏模式下"拖动过"就不发 click（否则转完视角会顺手来一枪）
-      let _skip = false;
-      try { if (paGameOn() && window.__paGameMouse.moved) _skip = true; } catch (e0) { }
-      if (!_skip) queue({ t: 'up', b: mb });
-      else queue({ t: 'up', b: mb });     // 抬起事件必须发（按键状态要归位）
-      try { if (window.__paGameMouse) window.__paGameMouse.moved = false; } catch (e1) { }
-    }
+    // 2026-11-21：独立释放"这次抬起的那个键"，其余按 e.buttons 位掩码兜底补抬，
+    // 保证电脑上不会有按键卡在按下状态（组合键、丢事件都能自愈）。
+    const mbUp = (e.button === 1) ? 2 : (e.button === 2 ? 1 : 0);
+    if (mouseBtns.delete(mbUp)) queue({ t: 'up', b: mbUp });
+    try {
+      const mask = Number(e.buttons) || 0;
+      if (mask === 0) {
+        for (const b of Array.from(mouseBtns)) { mouseBtns.delete(b); queue({ t: 'up', b: b }); }
+        mouseBtnDown = -1;
+      } else {
+        const still = ((mask & 1) ? [0] : []).concat((mask & 2) ? [1] : []).concat((mask & 4) ? [2] : []);
+        for (const b of Array.from(mouseBtns)) { if (still.indexOf(b) < 0) { mouseBtns.delete(b); queue({ t: 'up', b: b }); } }
+      }
+    } catch (e2) { }
+    try { if (window.__paGameMouse) window.__paGameMouse.moved = false; } catch (e1) { }
     return;
   }
   activePtr.delete(e.pointerId); scrollAnchor = null;
@@ -13102,7 +13124,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.62';
+export const PAGE_VER = '2026-11-21.63';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
