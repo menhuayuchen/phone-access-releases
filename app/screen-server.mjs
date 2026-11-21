@@ -1383,6 +1383,39 @@ try {
   }, 1000);
 } catch (e) { }
 
+// 2026-11-21（局域网模式验证发现的真 bug）：/offline/on|off 原来在**响应后 800ms 就 process.exit()**，
+// 而防火墙提权（UAC + Start-Process）需要 1~3 秒才真正起来 —— 服务一退出，那条提权链就被收走了，
+// 结果"开关打开了、配置写对了、端口也监听了，但防火墙规则一直没放行"（真机实测：allowLan=none、
+// 拒绝局域网 8660 仍 Enabled=True，手机就连不上）。
+// 修法：端点只写一个"待办标记"，由**重启后长驻的服务**在启动时执行提权 —— 那时候进程不会被收。
+const FW_PENDING = join(HERE, "firewall-pending.json");
+// 2026-11-21 实测（第二轮）：改成启动时执行后，标记被消费、日志也打了，但**规则仍然没变** ——
+// 说明从这个服务进程（计划任务 RunLevel=Limited）里 `-Verb RunAs` 提权拿不到可用的桌面/被收走。
+// 正解（待 1.0.28）：安装时注册一个 RunLevel=Highest 的计划任务（安装器本来就是提权的），
+// 运行期 /offline/on|off 只 `schtasks /run` 触发它 —— 用户永远不用点 UAC。下面的提权分支保留作兜底。
+function fwWritePending(action) {
+  try {
+    writeFileSync(FW_PENDING, JSON.stringify({ action: String(action), at: Date.now() }), "utf8");
+    return true;
+  } catch (e) { try { console.log("screen-server: [fw] 写待办失败 " + String(e && e.message || e)); } catch { } return false; }
+}
+function fwRunPending() {
+  try {
+    if (!fileExists(FW_PENDING)) return;
+    const rec = JSON.parse(String(readFileSync(FW_PENDING, "utf8") || "{}").replace(/^\uFEFF/, ""));
+    const action = rec && rec.action === "off" ? "off" : "on";
+    const fresh = rec && Number(rec.at) > 0 && (Date.now() - Number(rec.at)) < 600000;   // 10 分钟内有效
+    try { unlinkSync(FW_PENDING); } catch { }
+    if (!fresh) { try { console.log("screen-server: [fw] 待办已过期，忽略（action=" + action + "）"); } catch { } return; }
+    const fw = join(HERE, "offline-firewall.ps1");
+    if (!fileExists(fw)) { try { console.log("screen-server: [fw] offline-firewall.ps1 不存在，跳过"); } catch { } return; }
+    const psExe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    // 数组形式传参，避免把长路径+参数拼成字符串时的引号地狱
+    const inner = "Start-Process -FilePath '" + psExe + "' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','" + fw + "','-Action','" + action + "') -Verb RunAs -WindowStyle Hidden";
+    spawn(psExe, ["-NoProfile", "-Command", inner], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+    try { console.log("screen-server: [fw] 启动时补做防火墙放行（-Action " + action + "；若弹 UAC 请点「是」）"); } catch { }
+  } catch (e) { try { console.log("screen-server: [fw] 待办执行失败 " + String(e && e.message || e)); } catch { } }
+}
 function h264WsNeedKey(ws) {
   try {
     const now = Date.now();
@@ -9424,16 +9457,9 @@ async function handler(req, res) {
       try { res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: String(e.message || e) })); } catch { }
       return;
     }
-    // 防火墙：默认安装时"拒绝局域网私有网段"会挡住手机，开/关离线模式时用管理员权限放行/恢复。
-    // 会弹一次 UAC（页面/入口脚本都要提示用户点"是"）。
-    try {
-      const fw = join(HERE, 'offline-firewall.ps1');
-      if (fileExists(fw)) {
-        const psExe = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-        const argLine = "-NoProfile -ExecutionPolicy Bypass -File \"" + fw + "\" -Action " + (on ? 'on' : 'off');
-        spawn(psExe, ['-NoProfile', '-Command', "Start-Process -FilePath '" + psExe + "' -ArgumentList '" + argLine.replace(/'/g, "''") + "' -Verb RunAs -WindowStyle Hidden"], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-      }
-    } catch { }
+    // 防火墙：默认安装时"拒绝局域网私有网段"会挡住手机。
+    // 2026-11-21：改成**写待办标记**，由重启后的服务在启动时提权执行（见 fwRunPending 的注释）。
+    fwWritePending(on ? 'on' : 'off');
     // 监听地址要跟着变：让守护进程重启服务（约 10 秒）
     setTimeout(() => { try { process.exit(0); } catch { } }, 800);
     return;
@@ -9449,12 +9475,12 @@ async function handler(req, res) {
     }
     globalThis.__paRepairLast = Date.now();
     try {
+      // 2026-11-21：修复按钮不重启服务，所以这里直接提权执行；但**用数组传参**避免引号问题。
       const fwR = join(HERE, 'offline-firewall.ps1');
       if (fileExists(fwR)) {
         const psR = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-        const argR = "-NoProfile -ExecutionPolicy Bypass -File \"" + fwR + "\" -Action on";
-        spawn(psR, ['-NoProfile', '-Command', "Start-Process -FilePath '" + psR + "' -ArgumentList '" + argR.replace(/'/g, "''") + "' -Verb RunAs -WindowStyle Hidden"],
-          { windowsHide: true, stdio: 'ignore' }).unref();
+        const innerR = "Start-Process -FilePath '" + psR + "' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','" + fwR + "','-Action','on') -Verb RunAs -WindowStyle Hidden";
+        spawn(psR, ['-NoProfile', '-Command', innerR], { detached: true, windowsHide: true, stdio: 'ignore' }).unref();
       }
       try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify({ ok: true, repairing: true, note: '请在电脑上点「是」：只修复防火墙放行，不改任何开关' })); } catch { }
     } catch (e) {
@@ -11935,9 +11961,12 @@ function bindWithRetry(server, port, host, proto) {
   const MAX = 40;          // 40 × 500ms = 最多等 20 秒
   const tryBind = () => {
     attempt++;
-    try { server.listen(port, host); } catch (e) { console.log('screen-server: listen 抛错 ' + ((e && e.code) || (e && e.message))); }
+    try { server.listen(port, host); } catch (e) {
+  console.log('screen-server: listen 抛错 ' + ((e && e.code) || (e && e.message))); }
   };
   server.on('listening', () => {
+    // 2026-11-21：离线模式开关写的"防火墙待办"，在服务长驻之后执行（放下标进程，不会被退出前的 process.exit 收走）
+    try { setTimeout(() => { try { fwRunPending(); } catch { } }, 500); } catch { }
     console.log(`screen-server: ${proto}://${host}:${port}/` + (attempt > 1 ? ('（等了 ' + (attempt - 1) + ' 次重试）') : ''));
   });
   server.on('error', (e) => {
