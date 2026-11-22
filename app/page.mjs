@@ -614,6 +614,7 @@ body.ha-right #paHandle {
     <!-- 2026-11-21：游戏适配 —— 相对鼠标（3D 视角）。开启后拖动=转动视角（走真光标的相对位移），
          点=左键、长按=右键、两指=滚轮；这条路径**不使用**页面自绘的虚拟光标。 -->
     <button id="gmBtn" title="游戏鼠标：拖动=转视角（真光标相对位移），点=左键，长按=右键">游戏鼠标</button>
+    <button id="gmRightBtn" title="游戏鼠标的右键语义：按住=松开就结束（默认）；开关=点一下保持，适合边瞄准边开火">右键：按住</button>
     <!-- 2026-11-11：全屏常驻入口。真机实测：全屏**不会**提高刷新率（raf 仍 60），
          但能去掉浏览器工具栏、多出显示面积、锁横屏 —— 对远控观看本身就是体验提升。 -->
     <button id="fsBtn" title="全屏观看（隐藏浏览器工具栏，多一点画面面积）">全屏</button>
@@ -6649,6 +6650,14 @@ cmdtext.addEventListener('keydown', (e) => {
 window.__paGameMouse = window.__paGameMouse || { on: false, last: { x: 0, y: 0 }, sens: 1.6, stat: { n: 0, dx: 0, dy: 0 } };
 try { if (localStorage.getItem('paGameMouse') === '1') { window.__paGameMouse.on = true; document.body.classList.add('gm-on'); document.documentElement.classList.add('gm-on'); } } catch (e) { }
 function paGameOn() { try { return !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e) { return false; } }
+// 2026-11-22（用户：为什么按一下右键就一直开镜？）：游戏模式右键原来只有"开关式"（点一下一直按住），
+// 那是 2026-11-21 为了绕开"系统不投递第二个鼠标键、没法边瞄准边开火"做的权宜。
+// 现在改成**可选语义**，默认 hold = 物理语义：按下开镜、**松开就结束**。
+// toggle = 点一下保持（只有确实需要"边瞄准边开火"时才用）。
+try {
+  window.__paGameMouse.rightMode = (localStorage.getItem('paGameRightMode') === 'toggle') ? 'toggle' : 'hold';
+} catch (e) { window.__paGameMouse.rightMode = 'hold'; }
+function paGameRightToggle() { try { return !!(window.__paGameMouse && window.__paGameMouse.rightMode === 'toggle'); } catch (e) { return false; } }
 // 2026-11-21：游戏鼠标的"低延迟档"切换（页面侧，只改本机请求）
 function paGameQuality(on) {
   try {
@@ -7182,14 +7191,18 @@ window.__paMouseButton = function (b, down) {
     paDbg('APK btn=' + bb + ' down=' + (down ? 1 : 0));
     if (down) {
       if (bb === 1) {
-        // 游戏模式右键 = 开关式按住（和 pointer 通路保持同一语义）
-        if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
-        else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
+        // 2026-11-22：右键按语义分支（hold = 物理按下；toggle = 点一下保持）
+        if (paGameRightToggle()) {
+          if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
+          else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
+        } else if (!mouseBtns.has(1)) {
+          mouseBtns.add(1); queue({ t: 'down', b: 1 });
+        }
       } else if (!mouseBtns.has(bb)) {
         mouseBtns.add(bb); queue({ t: 'down', b: bb });
       }
     } else {
-      if (bb === 1) { try { flushQueue(); } catch (e0) { } return; }   // 开关不受物理松开影响
+      if (bb === 1 && paGameRightToggle()) { try { flushQueue(); } catch (e0) { } return; }   // 只有开关式不受物理松开影响
       if (mouseBtns.delete(bb)) queue({ t: 'up', b: bb });
     }
     try { flushQueue(); } catch (e2) { }     // 按键事件立刻走，不攒批次
@@ -7361,6 +7374,13 @@ let mouseBtnDown = -1;
 // 电脑上右键就一直按着（游戏里等于一直处于瞄准态，点什么都没反应）。
 // 改成集合：每个键独立 down/up；再用 e.buttons 位掩码兜底补抬。
 const mouseBtns = new Set();
+// 2026-11-22 诊断口：游戏鼠标按键状态（真机 CDP 里验证右键语义用；不参与业务逻辑）
+window.__paMouseState = function () {
+  try {
+    return { game: paGameOn(), mode: (window.__paGameMouse && window.__paGameMouse.rightMode) || 'hold',
+      btns: Array.from(mouseBtns), mask: (typeof mouseMask === 'number' ? mouseMask : -1) };
+  } catch (e) { return null; }
+};
 // 2026-11-21（真机日志）：**这台设备 e.button 会报错**（右键按下报 2、抬起却报 0），
 // 但 e.buttons 位掩码始终是对的（左=1、右=2、中=4）。所以按键身份一律从位掩码差出来。
 let mouseMask = 0;
@@ -7450,8 +7470,8 @@ overlay.addEventListener('pointerdown', (e) => {
     mouseBtnDown = _btns.length ? _btns[0] : -1;
     paDbg('PD mask=' + _nowMask + ' add=' + _added + ' gm=' + (paGameOn() ? 1 : 0));
     for (const _mb of _btns) {
-      if (paGameOn() && _mb === 1) {
-        // 游戏模式：右键 = 开关式按住（点一下按住、再点一下松开）
+      if (paGameOn() && _mb === 1 && paGameRightToggle()) {
+        // 开关式（可选）：点一下按住、再点一下松开
         if (mouseBtns.has(1)) { mouseBtns.delete(1); queue({ t: 'up', b: 1 }); }
         else { mouseBtns.add(1); queue({ t: 'down', b: 1 }); }
         continue;
@@ -7735,7 +7755,7 @@ overlay.addEventListener('pointerup', (e) => {
     mouseMask = _upMask;
     paDbg('PU mask=' + _upMask + ' rem=' + _removed + ' set=' + Array.from(mouseBtns).join(''));
     for (const _mb of paMaskBtns(_removed)) {
-      if (paGameOn() && _mb === 1) continue;    // 右键开关：抬起不松开（要再点一下才松）
+      if (paGameOn() && _mb === 1 && paGameRightToggle()) continue;    // 开关式：抬起不松开（要再点一下才松）
       if (mouseBtns.delete(_mb)) queue({ t: 'up', b: _mb });
     }
     try { flushQueue(); } catch (e8) { }
@@ -13396,6 +13416,33 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
             setNote('游戏鼠标已关闭（恢复触摸语义与原来的画质档位）', 2600);
           }
         } catch (er2) { }
+      });
+    }
+    // 2026-11-22：右键语义切换（按住 / 开关）。默认按住 = 松开就结束开镜。
+    var gmRightBtn = document.getElementById('gmRightBtn');
+    if (gmRightBtn) {
+      var paintGmRight = function () {
+        var tg = false;
+        try { tg = window.__paGameMouse && window.__paGameMouse.rightMode === 'toggle'; } catch (e0) { }
+        gmRightBtn.classList.toggle('on', tg);
+        gmRightBtn.textContent = tg ? '右键：开关' : '右键：按住';
+      };
+      paintGmRight();
+      gmRightBtn.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        try {
+          var tg2 = !(window.__paGameMouse && window.__paGameMouse.rightMode === 'toggle');
+          window.__paGameMouse.rightMode = tg2 ? 'toggle' : 'hold';
+          localStorage.setItem('paGameRightMode', tg2 ? 'toggle' : 'hold');
+          // 切换时把可能"卡住"的右键补一个 up，避免电脑上一直按着
+          try { if (window.__paMouseButton) window.__paMouseButton(1, false); } catch (e9) { }
+        } catch (er) { }
+        paintGmRight();
+        try {
+          setNote((window.__paGameMouse.rightMode === 'toggle')
+            ? '右键已改为「开关」：点一下保持按住，再点一下松开（适合边瞄准边开火；松开右键不会结束）'
+            : '右键已改为「按住」：按下开镜、松开就结束（物理鼠标语义）', 4200);
+        } catch (e7) { }
       });
     }
 
