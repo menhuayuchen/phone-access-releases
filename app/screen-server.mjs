@@ -2645,7 +2645,11 @@ function h264MfDown(why) {
 function h264NativeDualOn() {
   try {
     if (!h264NativeWanted()) return false;
-    if (!(cfgH264 ? cfgH264.nativeDual !== false : false)) return false;
+    // 2026-11-22【真机 bug 隔离】：主路 codec = **h264 + dual** 时 nvenc 初始化必失败
+    // （`[s1] MapInputResource rc=8` ×8 → FAIL: init stream 1 → exit code=6；单路 h264 和
+    // hevc+h264 双路都正常）。而设计上主路已经是 H.264 时**根本不需要第二路**
+    // （所有设备都能共享主路，见 h264Start 里那句"S2.codecFallback=false"）→ 这里直接单路。
+    try { if (H264_CODEC !== 'hevc') return false; } catch { }    if (!(cfgH264 ? cfgH264.nativeDual !== false : false)) return false;
     // 2026-11-19（真机故障护栏 · 当天踩到）：**二路刚失败过就别再试**。
     // 现场：主路 2560×1600@90 时，第二路 1920×1200@60 的 MapInputResource 连续 8 次 rc=8（显存/资源），
     // 回退成 single 之后主路也 15 秒不吐帧，看门狗反复重启（用户侧就是黑屏+抖动）。
@@ -3966,7 +3970,9 @@ async function offerSessionCodec(desired) {
   try {
     // __allowH264Switch 已经确认"没有别的观众"，这时必须 force —— 否则 h264Ensure 里那条用
     // **5 秒轮询的** rtc264Status.sessions 做的守卫会把刚断开的自己也数进去 → 拒绝切换 → 又回到 HEVC。
-    try { h264Ensure(desired, noOtherViewer || __allowH264Switch); } catch { }
+    // 2026-11-22：把"切过去仍是原生零拷贝"也算进 force —— 否则 h264Ensure 里第二道判据
+    // （!force 时有别人看就不切）会把这次切换挡掉，RTC 侧车只能等到 codec-init-timeout / 503。
+    try { h264Ensure(desired, noOtherViewer || __allowH264Switch || __h264NativeOk2); } catch { }
     // 切 codec 要 kill+重启 ffmpeg，耗时长一些；同 codec 只要等第一段 moov。
     ii = await waitInit(needSwitch ? 5000 : 2500);
   } finally {
@@ -4370,7 +4376,24 @@ function poll264() {
     rtc264Status.at = Date.now();
     rtc264Status.sessions = Number(j.sessions) || 0;
     rtc264Status.pending = Number(j.pending) || 0;
-    rtc264Status.lastFrameMs = typeof j.lastFrameMs === 'number' ? j.lastFrameMs : -1;
+    // 2026-11-22【完整性·真机发现】：RTC 空了、主路还停在"临时 H.264"时，把它恢复成配置默认（HEVC）。
+    // 以前只在 h264Stop（编码器真的停）里恢复；但只要还有 WS 观众在看，编码器永远不会停 ——
+    // 于是"一台只收 h264 的手机来过一次"会让之后所有观众一直吃 h264（HEVC 设备被无声降级）。
+    try {
+      const s2Sess = (typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0;
+      // 只在**一个 WS 观众都没有**时恢复：此时没有任何画面会被重建打搅，也不会和不支持 HEVC
+      // 的观众来回抖（那种设备连着看时本就该给 h264）。恢复后下一个连进来的设备按自己的请求定 codec。
+      const wsN = (h264.clients && h264.clients.size) || 0;
+      if (rtc264Status.sessions === 0 && wsN === 0 && rtc264IdleSince
+        && (Date.now() - rtc264IdleSince) > 12000 && H264_CODEC === 'h264'
+        && H264_CODEC_CFG === 'hevc' && HEVC_AVAIL && s2Sess === 0) {
+        h264.__h264Temporary = 0;
+        H264_WANT_CODEC = H264_CODEC_CFG;
+        console.log('rtc264: RTC 空闲 >12 秒且无人观看，主路从 H.264 恢复配置默认 ' + H264_CODEC_CFG);
+        if (h264.proc) { try { h264Ensure(H264_CODEC_CFG, true); } catch { } }
+        rtc264IdleSince = Date.now();   // 防每 5 秒重复触发
+      }
+    } catch { }    rtc264Status.lastFrameMs = typeof j.lastFrameMs === 'number' ? j.lastFrameMs : -1;
     rtc264Status.framesIn = Number(j.framesIn) || 0;
     rtc264Status.turnOk = !!j.turnOk;
     rtc264Status.version = String(j.version || '');
