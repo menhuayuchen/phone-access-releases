@@ -11040,8 +11040,33 @@ async function handler(req, res) {
         }
       }
       if (Number.isFinite(w) && w >= 640) {
-        H264_W = evenDown(Math.min(CAP_W, Math.round(w)));
-        H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+        // 2026-11-22【两台真机现场 · 共享主路的档位】主路只有一个编码器，多设备吃的是同一路：
+        //   现场：平板（2560 屏）在 RTC 上看 2304×1440；手机（1080 屏）一连上就发 auto=1、w=1280
+        //   → 主路被压到 1280×800，平板整屏变成放大糊（每帧都在插值）。
+        // 规则：**自动请求不得把"多人共享的主路"降下来**（只有唯一观众、或用户显式降档才允许）。
+        //   要小档位的设备由页面自己缩放到窗口；需要独立档位的走第二路（S2）。
+        const __wantW = evenDown(Math.min(CAP_W, Math.round(w)));
+        if (__wantW < H264_W) {
+          let __consumers = 0;
+          try {
+            __consumers = (h264.clients ? h264.clients.size : 0)
+              + (rtc264Status.sessions || 0)
+              + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
+          } catch (e) { __consumers = 0; }
+          const __explicit = (m.explicitDown === true) || (m.persist === true);
+          if (!__explicit && __consumers > 1) {
+            try {
+              console.log('h264: 保留共享主路 ' + H264_W + 'px（' + __consumers + ' 台在看），忽略自动降宽请求 '
+                + __wantW + 'px  client=' + String(m.client || '-').slice(0, 12));
+            } catch (e) { }
+          } else {
+            H264_W = __wantW;
+            H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+          }
+        } else {
+          H264_W = __wantW;
+          H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+        }
       }
       // 2026-11-10：像素率上限。实测 2560x1600@240fps 时 ffmpeg 反复 exit -8
       // （同样的参数手动输出到 NUL 能连续跑 25 秒以上，差别是实际走 pipe:1 由 Node 解析 fMP4）。
