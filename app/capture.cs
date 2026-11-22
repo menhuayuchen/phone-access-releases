@@ -1195,6 +1195,69 @@ static string intervalFile;          // server-written fps cap, so the link can 
         stop.Dispose();
     }
 
+    // 2026-11-22 深夜（诊断用）：capture.exe -probe
+    // 只读枚举 DXGI 适配器/输出 + 主屏，打印"将会选哪个输出"，然后退出 —— 不动服务、不动 UU。
+    // 客户现场排查虚拟显示器（GameViewer/MuMu）冲突时，一条命令就能看清拓扑。
+    static void DxgiProbe()
+    {
+        var sb = new System.Text.StringBuilder();
+        Action<string> W = delegate (string s) { Console.WriteLine(s); sb.AppendLine(s); };
+        try
+        {
+            Rectangle pb = Rectangle.Empty;
+            try { pb = Screen.PrimaryScreen.Bounds; } catch { }
+            W("primary=" + pb.Width + "x" + pb.Height + " (DPI aware process)");
+            bool nodxgi = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "capture.nodxgi"));
+            W("capture.nodxgi=" + (nodxgi ? "yes（强制 GDI）" : "no"));
+            int bestA = -1, bestO = -1, bestScore = int.MaxValue;
+            int bestW = 0, bestH = 0;
+            string bestA2 = "", bestO2 = "";
+            using (var factory = new SharpDX.DXGI.Factory1())
+            {
+                for (int ai = 0; ; ai++)
+                {
+                    SharpDX.DXGI.Adapter a = null;
+                    try { a = factory.GetAdapter(ai); } catch { break; }
+                    using (a)
+                    {
+                        var ad = a.Description;
+                        long vram = 0;
+                        string an = "";
+                        try { an = ad.Description; vram = ad.DedicatedVideoMemory / (1024 * 1024); } catch { }
+                        for (int oi = 0; ; oi++)
+                        {
+                            SharpDX.DXGI.Output o = null;
+                            try { o = a.GetOutput(oi); } catch { break; }
+                            using (o)
+                            {
+                                var od = o.Description;
+                                int w = od.DesktopBounds.Right - od.DesktopBounds.Left;
+                                int h = od.DesktopBounds.Bottom - od.DesktopBounds.Top;
+                                bool match = (pb.Width > 0 && w == pb.Width && h == pb.Height);
+                                W("adapter[" + ai + "] " + an + " vram=" + vram + "MB  output[" + oi + "] "
+                                    + od.DeviceName + " " + w + "x" + h + (match ? "   <== 与主屏一致" : ""));
+                                if (w <= 0 || h <= 0) continue;
+                                int score;
+                                if (match) score = 0;
+                                else if (pb.Width > 0)
+                                {
+                                    double ar = (double)w / (double)h, pr = (double)pb.Width / (double)pb.Height;
+                                    score = Math.Abs(ar - pr) < 0.02 ? (10 + Math.Abs(w - pb.Width)) : 100000;
+                                }
+                                else score = 10;
+                                if (score < bestScore) { bestScore = score; bestA = ai; bestO = oi; bestW = w; bestH = h; bestA2 = an; bestO2 = od.DeviceName; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (nodxgi) W("结论：capture.nodxgi 存在 -> 实际会走 GDI（不用 DXGI）");
+            else if (bestA < 0 || bestScore >= 10000) W("结论：没有与主屏匹配的输出 -> 实际会走 GDI（画面正确、帧率低）。最近 " + bestW + "x" + bestH + " score=" + bestScore);
+            else W("结论：实际会选 adapter[" + bestA + "] " + bestA2 + " output[" + bestO + "] " + bestO2 + " " + bestW + "x" + bestH);
+        }
+        catch (Exception ex) { W("probe error: " + ex.Message); }
+        try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "capture-probe.log"), sb.ToString()); } catch { }
+    }
     static int Main(string[] args)
     {
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
@@ -1222,6 +1285,11 @@ static string intervalFile;          // server-written fps cap, so the link can 
 
         EnableDpiAwareness();
         timeBeginPeriod(1);
+        if (args.Length >= 1 && string.Equals(args[0], "-probe", StringComparison.OrdinalIgnoreCase))
+        {
+            DxgiProbe();
+            return 0;
+        }
 
         jpeg = FindJpeg();
         enc = new EncoderParameters(1);
