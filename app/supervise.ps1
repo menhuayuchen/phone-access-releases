@@ -99,6 +99,23 @@ function Get-Owner([int]$localPort) {
     Select-Object -First 1).OwningProcess
 }
 
+# 2026-11-22【红线：不许托管别人的进程】
+# 8642 上跑的可能是**外部程序**（某些桌面版应用会自己监听这个端口）。实测本机：
+#   127.0.0.1:8642 = 外部桌面程序（不是我们安装目录里的）
+#   本机 tailnet 地址:8642 / 127.0.0.1:8650 = 我们自己的 tunnel-proxy（门）
+# 原来守护把「8642 的监听者」一律当成自己的控制台：内存超限或探活失败就 Restart-Service，
+# 而那个函数会 Stop-Process 杀掉 8642 的 owner —— 等于替用户把别人的控制台杀了。
+# 规则：只有**安装目录内**的进程归我们管；目录外的一律只当"已在监听"，不探内存、不探健康、不重启。
+function Get-OwnerPath([int]$procId) {
+  try { return [string](Get-Process -Id $procId -ErrorAction Stop).Path } catch { return '' }
+}
+function Test-OwnProcess([int]$procId) {
+  $p = Get-OwnerPath $procId
+  if (-not $p) { return $false }
+  $root = $here.TrimEnd('\') + '\'
+  return $p.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 # Extra doors: the tailnet-IP door is a separate proxy process and needs its own check;
 # the tailnet name door is the 127.0.0.1:8650 listener above.
 # 2026-10-31 安全收紧：LAN 门已移除，不再检查 lan-url.txt（旧文件残留也不管）。
@@ -171,10 +188,15 @@ function Restart-Service([string]$reason) {
   Save-Diagnostics $reason
   $owner = Get-Owner $port
   if ($owner) {
-    $p = Get-Process -Id $owner -ErrorAction SilentlyContinue
-    if ($p) {
-      Log "killing dsh web pid=$owner ($($p.ProcessName), ws=$([math]::Round($p.WorkingSet64/1MB))MB): $reason"
-      Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
+    # 2026-11-22【红线】只杀安装目录内的进程。外部程序（DSH 桌面版等）只记录，不动。
+    if (Test-OwnProcess $owner) {
+      $p = Get-Process -Id $owner -ErrorAction SilentlyContinue
+      if ($p) {
+        Log "killing dsh web pid=$owner ($($p.ProcessName), ws=$([math]::Round($p.WorkingSet64/1MB))MB): $reason"
+        Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
+      }
+    } else {
+      Log ("skip killing external process on port {0} (pid={1}, path={2}): {3}" -f $port, $owner, (Get-OwnerPath $owner), $reason)
     }
   }
   Start-Sleep -Seconds 2
@@ -521,7 +543,15 @@ while ($true) {
     }
 
     # 改动（P0-4）：下面是 DSH 自身的存活/内存/HTTP 探活，只在 enableDsh=true 时有意义（方案甲整段跳过）。
-    if ($enableDsh) {
+    if ($enableDsh -and $dshPid -and -not (Test-OwnProcess $dshPid)) {
+      # 2026-11-22【红线】：8642 是**外部程序**在服务（本机实测 = 某个桌面版应用）。
+      # 只维护门（tunnel-proxy），绝不探它的内存/健康、也绝不重启它 —— 它归那个应用自己管。
+      if (-not $script:externalConsoleLogged) {
+        Log ("port {0} is served by an external program (pid={1}, path={2})；只维护门，不探活/不重启它" -f $port, $dshPid, (Get-OwnerPath $dshPid))
+        $script:externalConsoleLogged = $true
+      }
+    } elseif ($enableDsh) {
+    $script:externalConsoleLogged = $false
     $proc = Get-Process -Id $dshPid -ErrorAction SilentlyContinue
     if (-not $proc) { $fails = 0; Start-Sleep -Seconds 5; continue }
 

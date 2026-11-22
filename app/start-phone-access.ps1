@@ -125,7 +125,22 @@ if ($enableDsh) {
   # 下面的探测只用来在日志里提示"桌面上还跑着一个 DSH"，不参与选端口。
   $dshTargetPort = 0
   if (Test-Listen '127.0.0.1' $dshPort) {
-    Write-Host "[i] DSH already listening on 127.0.0.1:$dshPort"
+    # 2026-11-22：这个监听者可能是**外部程序**（实测本机 = 某个桌面版应用）。只提示，绝不杀。
+    # 历史坑（见下面注释）：手机那扇门靠 web-lan.log 里的 token 登录，桌面版不写这个日志 →
+    # 复用桌面版实例时 /go 可能 503。所以要把"外部程序在提供 8642"这件事明写出来。
+    $extPid = 0
+    try {
+      $extPid = [int]((Get-NetTCPConnection -State Listen -LocalPort $dshPort -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -eq '127.0.0.1' } | Select-Object -First 1).OwningProcess)
+    } catch { }
+    $extPath = ''
+    if ($extPid -gt 0) { try { $extPath = [string](Get-Process -Id $extPid -ErrorAction Stop).Path } catch { } }
+    $ownRoot2 = $here.TrimEnd('\') + '\'
+    if ($extPath -and -not $extPath.StartsWith($ownRoot2, [System.StringComparison]::OrdinalIgnoreCase)) {
+      Write-Host ("[i] 127.0.0.1:{0} 由外部程序提供（pid {1}: {2}）—— 轻屏不重启它；若手机开控制台报 503/要重登，原因是它没有我们门的登录凭据（web-lan.log）" -f $dshPort, $extPid, (Split-Path $extPath -Leaf))
+    } else {
+      Write-Host "[i] DSH already listening on 127.0.0.1:$dshPort"
+    }
     $dshTargetPort = $dshPort
   }
   $otherDsh = Get-DshWebPort -Preferred 0
@@ -215,7 +230,17 @@ if ($enableDsh) {
     if ($s.Owner -le 0) { continue }
     $proc = Get-Process -Id $s.Owner -ErrorAction SilentlyContinue
     if (-not $proc) { continue }
-    if ($proc.ProcessName -notmatch '^(node|DeepSeek Harness)$') { continue }
+    # 2026-11-22【红线】只停**安装目录内**的进程。原来按进程名匹配（node / 某个桌面版应用），
+    # 而那类桌面版应用的名字也在名单里 —— 等于会替用户杀掉他自己的控制台。现在按可执行文件路径判定。
+    $ownPath = ''
+    try { $ownPath = [string]$proc.Path } catch { }
+    $ownRoot = $here.TrimEnd('\') + '\'
+    if (-not $ownPath -or -not $ownPath.StartsWith($ownRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+      if ($proc.ProcessName) {
+        Write-Host ("[i] 方案甲：端口 {0} 上是外部程序 {1}（pid {2}），不动它" -f $s.Port, $proc.ProcessName, $s.Owner)
+      }
+      continue
+    }
     try {
       Stop-Process -Id $s.Owner -Force -ErrorAction Stop
       Write-Host ("[i] 方案甲：已停掉上一轮残留的 {0}（pid {1}，端口 {2}）" -f $proc.ProcessName, $s.Owner, $s.Port)
