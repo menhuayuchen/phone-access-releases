@@ -718,7 +718,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-22.07';
+  const PA_PAGE_VER = '2026-11-22.08';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -2898,6 +2898,28 @@ function wStepTick() {
   } catch (e) { }
 }
 setInterval(function () { try { wStepTick(); } catch (e) { } }, 5000);
+// 2026-11-22 深夜（陈旧帧保护）：有观众但电脑端画面已停更（/h264-status stale=1）→ 直接提示，
+// 不要让人一直以为"在连/在解码"。客户现场就是服务全绿、帧却是 31.5 小时前的旧图。
+try {
+  var __paStaleAt = 0;
+  setInterval(function () {
+    try {
+      if (document.hidden) return;
+      fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (st) {
+          if (!st || !Number(st.stale)) return;
+          var now = Date.now();
+          if (now - __paStaleAt < 30000) return;
+          __paStaleAt = now;
+          var sec = Math.max(1, Math.round((Number(st.frameAgeMs) || 0) / 1000));
+          var t = sec >= 60 ? (Math.round(sec / 60) + ' 分钟') : (sec + ' 秒');
+          setNote('电脑端画面已停更 ' + t + '（采集异常，不是网络问题）：在电脑上双击「启动」', 9000);
+        })
+        .catch(function () { });
+    } catch (e) { }
+  }, 10000);
+} catch (e) { }
 // 2026-11-12：删掉启动即降码率（只在真检测到丢包时才降，避免一加载就把画质压到 12M）
 
 // ---- 单窗口采集（实验）--------------------------------------------------------
@@ -13746,7 +13768,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-22.07';
+export const PAGE_VER = '2026-11-22.08';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

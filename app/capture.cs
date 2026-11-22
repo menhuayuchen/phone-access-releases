@@ -462,6 +462,9 @@ static string intervalFile;          // server-written fps cap, so the link can 
     static SharpDX.DXGI.OutputDuplication dxgiDup = null;
     static SharpDX.Direct3D11.Texture2D dxgiStage = null;
     static int dxgiW = 0, dxgiH = 0;
+    // 2026-11-22 深夜：ACCESS_LOST 的处理计数 + GDI 冷却（别一掉就永久退 GDI）
+    static int dxgiLostCount = 0;
+    static DateTime dxgiCooldownUntil = DateTime.MinValue;
 
     static void DxgiRelease()
     {
@@ -853,7 +856,22 @@ static string intervalFile;          // server-written fps cap, so the link can 
                 }
                 catch (Exception ex)
                 {
-                    Log("dxgi grab error: " + ex.Message + " -> 退回 GDI");
+                    string em = ex.Message;
+                    bool lost = em.IndexOf("887A0026", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (lost)
+                    {
+                        // 2026-11-22 深夜（UU 虚拟屏实测）：分辨率/显示模式被切走时 DXGI 会丢访问。
+                        // 旧行为是"一丢就退 GDI"，于是 4K 虚拟屏下长期用 30ms/帧的 GDI 顶着。
+                        // 现在先重建 DXGI（最多 5 次），连续失败才退 GDI，并冷却 10 秒后允许再试。
+                        dxgiLostCount++;
+                        Log("dxgi ACCESS_LOST（第 " + dxgiLostCount + " 次）：重建 DXGI，不直接退 GDI");
+                        dxgiOk = false; dxgiTried = false; DxgiRelease();
+                        if (dxgiLostCount <= 5) { Thread.Sleep(150); break; }
+                        Log("dxgi 连续 ACCESS_LOST " + dxgiLostCount + " 次：本次退回 GDI，10 秒后再试 DXGI");
+                        dxgiCooldownUntil = DateTime.Now.AddSeconds(10);
+                        break;
+                    }
+                    Log("dxgi grab error: " + em + " -> 退回 GDI");
                     dxgiOk = false;
                     break;
                 }
@@ -881,7 +899,7 @@ static string intervalFile;          // server-written fps cap, so the link can 
                 }
             }
         }
-        if (fresh) { lastFreshAt = DateTime.Now; lastProbeHash = 0; }
+        if (fresh) { lastFreshAt = DateTime.Now; lastProbeHash = 0; dxgiLostCount = 0; }
         // 2026-11-22：无新帧心跳（每 60 秒最多一条）。以前"没有 fps 行"既可能是静止桌面，
         // 也可能是 DXGI 卡死，日志分不出来；现在静止/卡死都能一眼看到。
         if (!fresh && (DateTime.Now - lastNoFrameLog).TotalSeconds >= 60)
@@ -981,7 +999,7 @@ static string intervalFile;          // server-written fps cap, so the link can 
     static void RunPipeline(Rectangle screen, int outW, int outH)
     {
         // 2026-11-09：整屏模式优先走 DXGI（实测 11.5ms/帧 vs GDI 32ms）；其余一律走原路径
-        if (ctlWindow == 0 && DxgiInit())
+        if (ctlWindow == 0 && DateTime.Now >= dxgiCooldownUntil && DxgiInit())
         {
             RunPipelineDxgi(screen, outW, outH);
             return;

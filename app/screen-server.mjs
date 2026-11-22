@@ -11703,6 +11703,9 @@ async function handler(req, res) {
       fps: H264_FPS,
       kbps: H264_KBPS,
       viewers: h264.clients.size,
+      // 2026-11-22 深夜（陈旧帧保护）：有观众却 3 秒没有新帧 → stale=1（页面据此提示"画面已停更"）。
+      stale: (function () { try { const a = Date.now() - (Number(h264.lastFrameAt) || 0); if (!(h264.clients.size > 0)) return 0; if (a > 3000) { const now = Date.now(); if (!globalThis.__paStaleLogAt || now - globalThis.__paStaleLogAt > 30000) { globalThis.__paStaleLogAt = now; console.log("[stale] 有观众但 " + Math.round(a / 1000) + "s 没有新帧（画面是旧的）"); } return 1; } return 0; } catch (e) { return 0; } })(),
+      frameAgeMs: (function () { try { return Math.max(0, Date.now() - (Number(h264.lastFrameAt) || 0)); } catch (e) { return 0; } })(),
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
       nativeEncoder: h264NativeWanted(),
       // 2026-11-21（混合显卡）：HEVC 有没有自研 WS 后端（nvenc 或 mf）。页面据此把 HEVC 走 WS，
