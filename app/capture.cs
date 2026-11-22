@@ -1,4 +1,4 @@
-// capture.cs — screen capture loop for the phone/tablet viewer.
+﻿// capture.cs — screen capture loop for the phone/tablet viewer.
 //
 // 【2026-11-09 DXGI 改造】整屏模式改用 DXGI Desktop Duplication + GPU 缩放（D3D11 VideoProcessor）。
 // 实测：抓帧 0ms + GPU 缩放 0ms + JPEG 5~12ms，比原 GDI 路径（32ms）快 3~6 倍；用户实测"很顺"。
@@ -477,18 +477,76 @@ static string intervalFile;          // server-written fps cap, so the link can 
         dxgiTried = true;
         try
         {
-            dxgiDev = new SharpDX.Direct3D11.Device(
-                SharpDX.Direct3D.DriverType.Hardware,
-                SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
-            using (var d = dxgiDev.QueryInterface<SharpDX.DXGI.Device>())
-            using (var a = d.Adapter)
-            using (var o = a.GetOutput(0))
-            using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
+            // 2026-11-22 深夜（客户现场定案）：**不能再"默认适配器 + 输出 0"了**。
+            // 客户机上装了 GameViewer 虚拟显示器：默认适配器是它，输出 0 的桌面是
+            // 3192x1368（21:9，正好 7:3），而真实桌面是 2560x1440 —— 结果抓到的是虚拟屏，
+            // 再被缩放成 2560x1097/2560x1440，画面既变形又可能整块黑屏，采集线程还反复重来。
+            // 现在改成：枚举所有适配器/输出，**只挑与主屏 bounds 完全一致（或宽高比一致）的那个**，
+            // 对不上就退回 GDI（宁可慢一点，也要画面正确），并把候选全部写进日志。
+            Rectangle pb = Rectangle.Empty;
+            try { pb = Screen.PrimaryScreen.Bounds; } catch { }
+            int bestA = -1, bestO = -1, bestScore = int.MaxValue, bestW = 0, bestH = 0;
+            string bestAdapter = "", bestOut = "";
+            using (var factory = new SharpDX.DXGI.Factory1())
             {
-                dxgiDup = o1.DuplicateOutput(dxgiDev);
-                var desc = o.Description;
-                dxgiW = desc.DesktopBounds.Right - desc.DesktopBounds.Left;
-                dxgiH = desc.DesktopBounds.Bottom - desc.DesktopBounds.Top;
+                for (int ai = 0; ; ai++)
+                {
+                    SharpDX.DXGI.Adapter a = null;
+                    try { a = factory.GetAdapter(ai); } catch { break; }
+                    using (a)
+                    {
+                        var ad = a.Description;
+                        string aName = "";
+                        long vramMB = 0;
+                        try { aName = ad.Description; vramMB = ad.DedicatedVideoMemory / (1024 * 1024); } catch { }
+                        for (int oi = 0; ; oi++)
+                        {
+                            SharpDX.DXGI.Output o = null;
+                            try { o = a.GetOutput(oi); } catch { break; }
+                            using (o)
+                            {
+                                var od = o.Description;
+                                int w = od.DesktopBounds.Right - od.DesktopBounds.Left;
+                                int h = od.DesktopBounds.Bottom - od.DesktopBounds.Top;
+                                Log("dxgi candidate adapter[" + ai + "] " + aName + " vram=" + vramMB + "MB output[" + oi + "] "
+                                    + od.DeviceName + " " + w + "x" + h);
+                                if (w <= 0 || h <= 0) continue;
+                                int score;
+                                if (pb.Width > 0 && w == pb.Width && h == pb.Height) score = 0;
+                                else if (pb.Width > 0)
+                                {
+                                    double ar = (double)w / (double)h;
+                                    double pr = (double)pb.Width / (double)pb.Height;
+                                    score = Math.Abs(ar - pr) < 0.02 ? (10 + Math.Abs(w - pb.Width)) : 100000;
+                                }
+                                else score = 10;
+                                if (score < bestScore)
+                                {
+                                    bestScore = score; bestA = ai; bestO = oi;
+                                    bestW = w; bestH = h; bestAdapter = aName; bestOut = od.DeviceName;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (bestA < 0 || bestScore >= 10000)
+                {
+                    Log("dxgi: 没有与主屏 " + pb.Width + "x" + pb.Height + " 匹配的输出（最近 " + bestW + "x" + bestH
+                        + ", score=" + bestScore + "） -> 走 GDI，保证画面正确（不抓虚拟屏）");
+                    DxgiRelease();
+                    return false;
+                }
+                using (var a = factory.GetAdapter(bestA))
+                using (var o = a.GetOutput(bestO))
+                using (var o1 = o.QueryInterface<SharpDX.DXGI.Output1>())
+                {
+                    dxgiDev = new SharpDX.Direct3D11.Device(a, SharpDX.Direct3D11.DeviceCreationFlags.BgraSupport);
+                    dxgiDup = o1.DuplicateOutput(dxgiDev);
+                    dxgiW = bestW;
+                    dxgiH = bestH;
+                    Log("dxgi picked adapter[" + bestA + "] " + bestAdapter + " output[" + bestO + "] " + bestOut
+                        + " " + dxgiW + "x" + dxgiH + " (primary " + pb.Width + "x" + pb.Height + ")");
+                }
             }
             dxgiStage = new SharpDX.Direct3D11.Texture2D(dxgiDev, new SharpDX.Direct3D11.Texture2DDescription
             {
@@ -746,6 +804,7 @@ static string intervalFile;          // server-written fps cap, so the link can 
         int grabN = 0, encN = 0;
         DateTime lastFrame = DateTime.Now;
         DateTime lastFreshAt = DateTime.Now;   // 2026-11-20：无新帧看门狗
+        DateTime lastNoFrameLog = DateTime.Now; // 2026-11-22：无帧心跳的日志节流
 
         try
         {
@@ -794,6 +853,13 @@ static string intervalFile;          // server-written fps cap, so the link can 
             }
         }
         if (fresh) { lastFreshAt = DateTime.Now; lastProbeHash = 0; }
+        // 2026-11-22：无新帧心跳（每 60 秒最多一条）。以前"没有 fps 行"既可能是静止桌面，
+        // 也可能是 DXGI 卡死，日志分不出来；现在静止/卡死都能一眼看到。
+        if (!fresh && (DateTime.Now - lastNoFrameLog).TotalSeconds >= 60)
+        {
+            lastNoFrameLog = DateTime.Now;
+            Log("dxgi no-frame " + (int)(DateTime.Now - lastFreshAt).TotalSeconds + "s (静止桌面或未变化)");
+        }
 
                 if (fresh)
                 {
