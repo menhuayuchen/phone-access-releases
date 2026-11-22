@@ -217,6 +217,12 @@ if (Test-Path $inputSrc) {
 # 也不会读成 1707）；product.config.json 的 screen.captureWidth/Height 可显式覆盖，推导失败才退回 2560×1600。
 $geo = Get-CaptureGeometry -Config $cfg
 Write-Host "[i] capture geometry $($geo.Width)x$($geo.Height) (来源: $($geo.Source))"
+# 2026-11-22 深夜（用户反馈：抓 UU 虚拟屏时我们的画面比 UU 糊）：
+# capture 产出的 JPEG 是 App/RTC 链路的中间帧，quality=70 会在 4K->2560 缩放后再压一次；
+# 这里改成默认 88（大屏/虚拟屏更接近肉眼无损），并允许 product.config.json 的
+# screen.captureQuality 覆盖（0/缺省=按源尺寸自动：>=2560 用 88，否则 82）。
+try { $capQ = [int]($cfg.screen.captureQuality) } catch { $capQ = 0 }
+if (-not $capQ -or $capQ -lt 40 -or $capQ -gt 100) { $capQ = if ($geo.Width -ge 2560) { 88 } else { 82 } }
 $cap = @(Get-Process capture -ErrorAction SilentlyContinue)
 if ($cap.Count -eq 0) {
   Write-Host '[i] starting screen capture loop'
@@ -227,11 +233,11 @@ if ($cap.Count -eq 0) {
     if (Test-Path $bak) { Copy-Item $bak $capExe -Force; Write-Host '[!] capture.exe restored from backup' }
     else { throw "capture.exe missing - compile capture.cs with csc" }
   }
-$capCmd = "`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" 70 `"$viewersFile`" $capturePipe `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`""
+$capCmd = "`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" $capQ `"$viewersFile`" $capturePipe `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`""
   # 改动（P0-3）：抓屏宽度参数 2560 → $geo.Width。上面那行 $capCmd 是历史遗留死代码（定义了但没用），
   # 为免以后有人 grep 到 2560 又抄错，一并换成同一个变量，不删（删代码属于重构，不在本次范围）。
   # 2026-11-21 夜：管道名同理，两处都改成 $capturePipe（定义在文件上半部分、并与 SCREEN_PIPE 同源导出）。
-  Start-Detached "cmd.exe /c `"`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" 70 `"$viewersFile`" $capturePipe `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`" > nul 2>&1`"" | Out-Null
+  Start-Detached "cmd.exe /c `"`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'screen-capture.log')`" $capQ `"$viewersFile`" $capturePipe `"$(Join-Path $here 'capture.interval')`" `"$(Join-Path $here 'capture.mode')`" > nul 2>&1`"" | Out-Null
   Start-Sleep -Seconds 3
 } else {
   Write-Host "[i] capture already running (pid $($cap[0].Id))"
