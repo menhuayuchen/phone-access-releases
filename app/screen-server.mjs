@@ -765,6 +765,13 @@ function bwCapSessionEnd(st) {
       } catch { }
       return;
     }
+    if (Number(st && st.maxSess) > 1) {
+      try {
+        console.log('[bwcap] 无法判定：cid=' + cid + ' 本场有 ' + st.maxSess
+          + ' 个并发会话（同设备多标签/多客户端）→ 峰值码率不代表链路，不动宽度上限');
+      } catch { }
+      return;
+    }
     const ceil = Math.max(3000, Number(H264_KBPS) || 0);
     try {
       console.log('[bwcap] 会话结束 cid=' + cid + ' 中位码率=' + Math.round(sustained) + 'kbps（峰值 ' + Math.round(Number(st && st.peak) || 0)
@@ -1573,7 +1580,7 @@ const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, 
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
 const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
-function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; }
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; st.maxSess = 0; }
 function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
 
 // ---- 2026-11-19（客户端"到达空档"上报 → 让自动档真正收敛到不卡的码率）----
@@ -1703,7 +1710,7 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 2026-11-21：丢帧/丢音频块的基线也要在这里起算（见下面 dDrops/dAudio 的注释）
         ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
-        ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = '';   // 2026-11-20：带宽维度会话统计从这里开始
+        ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = ''; ABR.maxSess = 0;   // 2026-11-20：带宽维度会话统计从这里开始
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
         // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
         // 用户会先撞一次卡顿才看到降档。先给 70%，稳了 15 秒后就自己爬上去。
@@ -1764,6 +1771,11 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         for (const x of h264.clients) { if (x && x.__stream !== 2) { raw++; if (x.__cid) cids.add(String(x.__cid)); } }
         if (cids.size === 1) ABR.sessCid = [...cids][0];
         else if (cids.size > 1) ABR.sessCid = '';      // 多设备 → 不归属（fail-open）
+        // 2026-11-22（真机教训：平板"一下糊一下清晰"的根因）：
+        // 同一台设备的**多个标签页/多客户端**会各自收一份全码流，平板解码器撑不住 →
+        // 每 5 秒丢 500+ 帧 → ABR 砍到地板 → 会话结束被判"网差"、宽度上限永久压到 1280
+        // → 下次一进来就糊。这种场次的峰值码率**不能代表链路**，所以要记下并发数，整场判定作废。
+        if (cids.size === 1 && raw > 1) ABR.maxSess = Math.max(Number(ABR.maxSess) || 0, raw);
         if (ABR.startedAt && now - ABR.startedAt > 30000) {
           ABR.peak = Math.max(Number(ABR.peak) || 0, Number(ABR.kbps) || 0);
           // 2026-11-20：除了峰值，再收一组"中后段码率样本"。判"网差"必须用**中位数**而不是峰值 ——
