@@ -718,7 +718,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-21.75';
+  const PA_PAGE_VER = '2026-11-22.04';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5673,6 +5673,26 @@ function ws264Diag() {
       hevc: (typeof __hevcCap !== 'undefined') ? __hevcCap : null,
       devCap: (typeof __devCapDev === 'function') ? __devCapDev() : null,
       err: String(h264.lastErr || '').slice(-120),
+      lt: (function () {
+        try {
+          var s = window.__paLongTask;
+          if (!s) return null;
+          var o = { n: s.n | 0, max: Math.round(s.max || 0), list: (s.list || []).slice(0, 5) };
+          window.__paLongTask = { n: 0, max: 0, list: [] };
+          return o;
+        } catch (e) { return null; }
+      })(),
+      mmj: (function () {
+        try {
+          var j = window.__paMmJit || {};
+          var a = (j.arr || []).slice().sort(function (x, y) { return x - y; });
+          var o = { n: j.n | 0, max: Math.round(j.max || 0), p90: a.length ? a[Math.floor(a.length * 0.9)] : 0, o80: j.over80 | 0,
+            drop: (window.__paMmStat && __paMmStat.dropped) | 0, sent: (window.__paMmStat && __paMmStat.sent) | 0,
+            raw: (window.__paRawPtr ? 1 : 0) };
+          window.__paMmJit = { last: j.last || 0, n: 0, max: 0, arr: [], over80: 0 };
+          return o;
+        } catch (e) { return null; }
+      })(),
       ua: navigator.userAgent
     });
     fetch('/wc264-diag?k=' + encodeURIComponent(KEY), { method: 'POST', headers: { 'content-type': 'application/json' }, body: body, cache: 'no-store' })
@@ -6701,27 +6721,94 @@ function paGameSens() { try { return Math.max(0.2, Math.min(5, Number(window.__p
 // 电脑上表现为"转到一半停一下再继续"。现在统一走这个函数：
 //   · 正常增量按不大于 200 拆成多条 mm（总量不丢，电脑端仍是连续的相对移动）；
 //   · 只有大到不可能是人手（>2500，多半是浏览器焦点切换/capture 恢复给的假事件）才丢弃并计数。
-window.__paMmStat = window.__paMmStat || { n: 0, dropped: 0, maxRaw: 0, chunks: 0 };
+// 2026-11-22 晚（用户关键线索：电脑上的鼠标自己也卡）：
+// 原来每个 mm 都会在 queue() 里**立即 flush**，等于每个指针事件发一条 WS 小消息；
+// 快速甩动时一秒几百条，传输/注入一抖，电脑光标就一顿一顿。
+// 现在改成**按动画帧合并**：一帧内所有位移累加，最多发一条（帧率 90Hz → 最多 90 条/秒），
+// 位移总量不变，电脑端拿到的是每帧一个连续增量，手感明显更顺。
+window.__paMmStat = window.__paMmStat || { n: 0, dropped: 0, maxRaw: 0, sent: 0 };
+var _paMmAcc = { dx: 0, dy: 0, sched: 0 };
+function paFlushMm() {
+  try {
+    _paMmAcc.sched = 0;
+    // 2026-11-22 深夜：只发整数部分，**小数尾数留在累加器里**。
+    // 原来每帧 Math.round 后清零，2ms 节拍下每秒 500 次四舍五入 → 最多累计 250px/秒 的随机抖动，
+    // 表现为"手在匀速移动、电脑光标却轻微抖"。现在尾数跨帧累积，轨迹更连续。
+    var dx = Math.trunc(_paMmAcc.dx), dy = Math.trunc(_paMmAcc.dy);
+    _paMmAcc.dx -= dx; _paMmAcc.dy -= dy;
+    _paMmAcc.last = performance.now();
+    if (!dx && !dy) return;
+    // 单条上限 2048（input.exe 的夹取范围）；人手一帧不可能超过
+    dx = Math.max(-2048, Math.min(2048, Math.round(dx)));
+    dy = Math.max(-2048, Math.min(2048, Math.round(dy)));
+    if (!dx && !dy) return;
+    window.__paMmStat.sent++;
+    // 游戏模式：本地预测光标（用和电脑端完全相同的增量）
+    try { if (paGameOn() && window.__paCurPredict) window.__paCurPredict(dx, dy); } catch (e8) { }
+    // 2026-11-22 晚：量"页面自己出事件的节奏" —— 和服务器收到的到达间隔对比，
+    // 就能判定卡顿是在页面（WebView 主线程）还是在传输/注入。
+    try {
+      var _j = window.__paMmJit = window.__paMmJit || { last: 0, n: 0, max: 0, arr: [], over80: 0 };
+      var _now = performance.now();
+      if (_j.last) {
+        var _g = _now - _j.last;
+        if (_g > _j.max) _j.max = _g;
+        if (_g > 80) _j.over80++;
+        if (_j.arr.length < 500) _j.arr.push(Math.round(_g));
+      }
+      _j.last = _now; _j.n++;
+    } catch (e9) { }
+    queue({ t: 'mm', dx: dx, dy: dy });
+  } catch (e) { }
+}
+// 2026-11-22 晚：主线程长任务观测（>50ms 的脚本任务）。
+// 目的：把"页面自己偶尔卡 1.8 秒"变成可读数（次数/最长/来源），别再靠猜。
+try {
+  window.__paLongTask = { n: 0, max: 0, list: [] };
+  if (window.PerformanceObserver) {
+    var _ltObs = new PerformanceObserver(function (l) {
+      try {
+        var s = window.__paLongTask;
+        l.getEntries().forEach(function (e) {
+          s.n++;
+          if (e.duration > s.max) s.max = e.duration;
+          if (s.list.length < 10) {
+            var a = (e.attribution && e.attribution[0]) || {};
+            s.list.push({ d: Math.round(e.duration), at: Math.round(e.startTime), c: String(a.containerType || ''), src: String(a.containerSrc || '').slice(0, 80) });
+          }
+        });
+      } catch (e2) { }
+    });
+    _ltObs.observe({ entryTypes: ['longtask'] });
+  }
+} catch (e0) { }
 function paQueueRel(rawDx, rawDy) {
   try {
     if (!isFinite(rawDx) || !isFinite(rawDy)) return;
     const st = window.__paMmStat;
-    const k = paGameSens();
-    let mx = rawDx * k, my = rawDy * k;
     const rawMax = Math.max(Math.abs(rawDx), Math.abs(rawDy));
     if (rawMax > st.maxRaw) st.maxRaw = rawMax;
-    if (Math.abs(mx) > 2500 || Math.abs(my) > 2500) { st.dropped++; return; }
-    let sent = 0;
-    while ((Math.abs(mx) > 200 || Math.abs(my) > 200) && sent < 24) {
-      const sx = Math.max(-200, Math.min(200, mx));
-      const sy = Math.max(-200, Math.min(200, my));
-      queue({ t: 'mm', dx: Math.round(sx), dy: Math.round(sy) });
-      mx -= sx; my -= sy; sent++;
+    if (rawMax > 2500) { st.dropped++; return; }   // 只丢浏览器给的假跳变
+    const k = paGameSens();
+    _paMmAcc.dx += rawDx * k;
+    _paMmAcc.dy += rawDy * k;
+    st.n++;
+    // 2026-11-22 深夜（用户：还差真实鼠标的感觉）：合并节拍 8ms -> 2ms。
+    // 真实鼠标 1000Hz；8ms 一步（125Hz）快速移动时仍能看出台阶，2ms 一步（<=500Hz）明显更连续。
+    // 策略：距上次发送 >=2ms 就立刻发（甩动时几乎每条原始事件都立刻落地），否则 2ms 定时器兜底。
+    try {
+      var _nowMs = performance.now();
+      // 2026-11-22 深夜（对照 Moonlight 源码 moonlight-common-c/src/InputStream.c）：
+      // 它的合并窗口是 MOUSE_BATCHING_INTERVAL_MS = 1（1ms），并解释"这种等待反而降低有效延迟，
+      // 因为避免了底层队列堆积"。我们原来是 2ms，这里对齐成 1ms。
+      if (_nowMs - (_paMmAcc.last || 0) >= 1) { paFlushMm(); }
+      else if (!_paMmAcc.sched) {
+        _paMmAcc.sched = 1;
+        setTimeout(paFlushMm, 1);
+      }
+    } catch (e2) {
+      if (!_paMmAcc.sched) { _paMmAcc.sched = 1; try { setTimeout(paFlushMm, 1); } catch (e3) { } }
     }
-    if (Math.abs(mx) >= 0.5 || Math.abs(my) >= 0.5) {
-      queue({ t: 'mm', dx: Math.round(mx), dy: Math.round(my) }); sent++;
-    }
-    if (sent) { st.n++; st.chunks += sent; }
   } catch (e) { }
 }
 window.__paMouseDelta = function (dx, dy) {
@@ -7457,6 +7544,29 @@ function mouseModeOn() {
   // 绝不覆盖用户手动选的模式 —— 之前这行把 pa.exp.mode 永久写成 real，
   // 用户的个性化黄点（形状/大小/颜色/自定义图片）就永远看不到了，重启也不恢复。
 }
+// 2026-11-22 晚（用户：电脑光标略微卡顿）：游戏模式优先用 pointerrawupdate。
+// 原来只靠 pointermove —— 它和显示合成对齐（约 90Hz），快速移动时电脑光标是每 11ms 跳一步。
+// pointerrawupdate 跟设备轮询走（最高 1kHz），配合 8ms 批处理，电脑端就是连续的细步。
+// 只有在真的收到原始事件后才启用（__paRawPtr），避免在旧 WebView 上把输入吃掉。
+try {
+  overlay.addEventListener('pointerrawupdate', function (e) {
+    try {
+      if (!paGameOn() || !state.control) return;
+      if (!isMousePtr(e)) return;
+      var dx = Number(e.movementX) || 0, dy = Number(e.movementY) || 0;
+      if (!dx && !dy) {
+        var _qm2 = layoutPoint(e.clientX, e.clientY);
+        var _g2 = window.__paGameMouse;
+        if (_g2.mLast) { dx = _qm2.x - _g2.mLast.x; dy = _qm2.y - _g2.mLast.y; }
+        _g2.mLast = { x: _qm2.x, y: _qm2.y };
+      }
+      if (!dx && !dy) return;
+      window.__paRawPtr = 1;
+      try { window.__paGameMouse.moved = true; } catch (e0) { }
+      paQueueRel(dx, dy);
+    } catch (e1) { }
+  }, { passive: true });
+} catch (e2) { }
 overlay.addEventListener('pointerdown', (e) => {
   try { window.__tapDbg.down++; } catch (e0) { }
   try { window.__paLastPtrType = e.pointerType || ''; } catch (e0) { }
@@ -7663,6 +7773,13 @@ overlay.addEventListener('pointermove', (e) => {
     // 2026-11-21（用户实测：手指能转视角、**外接鼠标不能**）：鼠标这条路径原来一直发**绝对坐标** move，
     // 而游戏（指针锁定/raw input）只认相对位移 → 鼠标怎么动都不转视角。这里跟触摸对齐走 mm。
     if (paGameOn()) {
+      // 原始指针事件已接管（更高频）：这里只做光标显示收尾，避免位移被算两遍
+      if (window.__paRawPtr) {
+        if (window.__paExp && window.__paExp.real) { try { document.body.classList.add('mouse-real'); } catch (e0) { } }
+        const _dd0 = document.getElementById('dot');
+        if (_dd0) _dd0.style.display = 'none';
+        return;
+      }
       const _g = window.__paGameMouse;
       let _dx = Number(e.movementX) || 0, _dy = Number(e.movementY) || 0;
       if (!_dx && !_dy) {                       // 有的 WebView 不给 movementX → 用位置差兜底
@@ -8080,22 +8197,38 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) relea
 // 所以接物理鼠标时滚动滚轮完全没反应（用户实测反馈）。这里补上。
 // 单位与双指滑动一致：页面发 d = 格数，后端 input.cs 再乘 120（WHEEL_DELTA）。
 let wheelAcc = 0;
-overlay.addEventListener('wheel', (e) => {
+// 2026-11-22 深夜（用户：游戏模式下滚轮不生效）：原来监听在 overlay 上。
+// 游戏模式会 requestPointerLock()，指针锁定后 wheel 事件派发到 document、不再冒泡到 overlay，
+// 于是"游戏里滚轮没反应"。改成 document 捕获阶段监听：锁定/非锁定都能收到，
+// 且 preventDefault 依然能挡住页面自身滚动/下拉刷新。
+function onWheelAny(e) {
+  if (e && e.__paWheelHandled) return;      // 同一事件被多条监听拿到时只处理一次
+  try { e.__paWheelHandled = true; } catch (e0) { }
   if (!state.control) return;
   e.preventDefault();
   // 电脑浏览器：Ctrl+滚轮 = 系统缩放（与 Windows 一致）
-  if (IS_DESKTOP && e.ctrlKey) { try { queueKey(0x11, 1); queue({ t: 'wheel', d: (e.deltaY > 0 ? -1 : 1) }); queueKey(0x11, 0); flushQueue(); } catch (err) { } return; }   // 别让浏览器自己滚页面/触发下拉刷新
-  // 物理鼠标一格通常 deltaY≈100~120；触控板会碎成 1~4 的小值，累积到 100 才走一格，
-  // 否则触控板上一次轻微滑动会发出几十条消息。
-  wheelAcc += e.deltaY;
-  const unit = 100;
-  const steps = Math.trunc(wheelAcc / unit);
+  if (IS_DESKTOP && e.ctrlKey) {
+    try { queueKey(0x11, 1); queue({ t: 'wheel', d: (e.deltaY > 0 ? -1 : 1) }); queueKey(0x11, 0); flushQueue(); } catch (err) { }
+    return;
+  }
+  // 2026-11-22 深夜：**必须按 deltaMode 归一化** —— WebView / 指针锁定下，浏览器可能给
+  // DOM_DELTA_LINE（deltaY=±1~3）而不是像素（±100），按 100 累积会永远凑不满一格 → 滚轮完全不生效。
+  var dy = Number(e.deltaY) || 0;
+  if (e.deltaMode === 1) dy *= 33;          // 行 → 像素
+  else if (e.deltaMode === 2) dy *= 300;    // 页 → 像素
+  wheelAcc += dy;
+  var unit = 100;
+  var steps = Math.trunc(wheelAcc / unit);
+  // 小增量（触控板/行模式）凑不满也允许单格：|deltaY| 已经超过半格就走一格
+  if (!steps && Math.abs(wheelAcc) >= 50) { steps = wheelAcc > 0 ? 1 : -1; }
   if (steps) {
     wheelAcc -= steps * unit;
-    // 浏览器 deltaY>0 表示向下滚；后端 d>0 表示滚轮向前（mouseData 正数），方向相反，取负。
     queue({ t: 'wheel', d: -steps });
   }
-}, { passive: false });
+}
+document.addEventListener('wheel', onWheelAny, { passive: false, capture: true });
+try { window.addEventListener('wheel', onWheelAny, { passive: false, capture: true }); } catch (e) { }
+try { overlay.addEventListener('wheel', onWheelAny, { passive: false, capture: true }); } catch (e) { }
 
 // 焦点/模式切换时清掉累积量，避免残留导致下一次滚动"跳一下"
 overlay.addEventListener('pointerdown', () => { wheelAcc = 0; }, { passive: true });
@@ -12789,6 +12922,46 @@ bindImg(img);
       } catch (e) { }
       if (!st.raf) frame();
     };
+    // 2026-11-22 深夜（用户：UU 更顺）：游戏模式（相对位移）本地预测光标。
+    // 依据 = **已经发给电脑的同一组 mm 增量**（电脑端按 SendInput 相对移动处理），
+    // 所以预测不需要猜 —— 唯一误差来自 Windows 的指针加速（实际位移 ≠ 请求增量）。
+    // 校正：/ws-exp 的 {t:"cur"}（约 50Hz）回传真实位置；偏差大就吸附，偏差小就平滑跟随。
+    window.__paCurPredictN = 0;
+    // 2026-11-22：预测可一键关闭（localStorage.paPredOff=1 或地址加 ?nopred=1），
+    // 出问题时不用等新包：页面控制台执行 localStorage.setItem('paPredOff','1') 再刷新即可。
+    try {
+      // 2026-11-22 深夜（用户实测：慢慢移动也闪，比之前更差）→ **默认关闭**，改成 opt-in：
+      //   要试预测：localStorage.setItem('paPredOn','1') 或地址加 ?pred=1
+      //   之前"慢慢移动不闪"的状态 = 预测关闭 + 跟随服务器回传，所以这里默认回到那个状态。
+      window.__paPredOff = !((localStorage.getItem('paPredOn') === '1')
+        || /[?&]pred=1/.test(location.search));
+    } catch (e0) { window.__paPredOff = false; }
+    window.__paCurPredict = function (dxScreen, dyScreen) {
+      try {
+        if (window.__paPredOff) return;
+        if (!st.got || !st.vis) return;                 // 还没拿到过真实位置：先等一次回传
+        if (!window.__paExp || !window.__paExp.real) return;
+        st.rx += Number(dxScreen) || 0;
+        st.ry += Number(dyScreen) || 0;
+        // 边界保护：预测不能跑出采集画面（真实光标被屏幕边缘卡住时，预测会一路飘出去）
+        try {
+          var _vs = videoSourceSize();
+          if (_vs && _vs.w > 10 && _vs.h > 10) {
+            if (st.rx < 0) st.rx = 0; else if (st.rx > _vs.w - 1) st.rx = _vs.w - 1;
+            if (st.ry < 0) st.ry = 0; else if (st.ry > _vs.h - 1) st.ry = _vs.h - 1;
+          }
+        } catch (e9) { }
+        lastLocalMouseAt = Date.now();
+        window.__paCurPredictN++;
+        var p0 = toPage(st.rx, st.ry);
+        if (p0 && isFinite(p0.x) && isFinite(p0.y)) {
+          if (!st.pw) paint(st.shape || 'arrow');
+          placeNow(p0.x, p0.y);
+          if (st.vis) show(true);
+        }
+        if (!st.raf) frame();
+      } catch (e) { }
+    };
     function frame() {
       st.raf = requestAnimationFrame(frame);
       if (!st.got || !st.vis) { show(false); return; }
@@ -12803,7 +12976,15 @@ bindImg(img);
       var want = drawnSize();
       if (!st.pw || Math.abs(want.w - st.pw) > 0.5) paint(st.shape || 'arrow');
       if (!st.shown) { st.x = p.x; st.y = p.y; }
-      var kk = st.snap ? 1 : 0.78; st.snap = false;
+      // 2026-11-22 深夜：光标回传现在 ~85-224Hz（注入器主动推 + 事件驱动转发），
+      // 已经比页面刷新还密，所以取消缓动、直接落位 —— 缓动在低频率下会变成「跳一下再滑」。
+      // 2026-11-22 深夜（中和版）：平滑系数按实际更新间隔自适应 ——
+      //   更新密（<=15ms）→ 直接落位；15~30ms → 轻度补间；>30ms（弱网/管道回退）→ 较强补间。
+      var _kk;
+      if (st.snap) { _kk = 1; st.snap = false; }
+      else if (!st.dtEma) _kk = 1;
+      else _kk = st.dtEma <= 15 ? 1 : (st.dtEma <= 30 ? 0.9 : 0.65);
+      var kk = _kk;
       var dx = p.x - st.x, dy = p.y - st.y;
       if (Math.abs(dx) < 0.4 && Math.abs(dy) < 0.4) { st.x = p.x; st.y = p.y; }
       else { st.x += dx * kk; st.y += dy * kk; }
@@ -12827,12 +13008,43 @@ bindImg(img);
         if (!j || j.t !== 'cur') return;
         if (typeof j.x !== 'number' || typeof j.y !== 'number') return;
         // 2026-11-07：鼠标刚动过的 400ms 内以本地预测为准，忽略电脑回传的旧位置（否则光标被"拽回去"）
-        if (Date.now() - lastLocalMouseAt > 1500) {   // 3s -> 1.5s：预测窗口短一点，电脑拒绝注入时更快纠回真实位置
-st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算交给 frame()
+        // 2026-11-22 深夜：游戏模式（相对位移）有本地预测，必须用**误差**校正，不能干等 1.5 秒 ——
+        // Windows 指针加速会让预测慢慢偏离真实位置。规则：偏差 >120px 立刻吸附；否则只要停手 250ms
+        // 就接受真实位置；快速移动过程中不打扰（避免把平滑轨迹拽回去）。
+        var _gameCursor = false;
+        try { _gameCursor = (typeof paGameOn === 'function') && paGameOn(); } catch (e0) { }
+        var _age = Date.now() - lastLocalMouseAt;
+        if (_gameCursor && !window.__paPredOff) {
+          // 预测开启时的校正：小偏差停手 250ms 后平滑收敛，>400px 才一次性对齐
+          var _ex = j.x - st.rx, _ey = j.y - st.ry;
+          var _d = Math.hypot(_ex, _ey);
+          if (!st.got) { st.rx = j.x; st.ry = j.y; st.snap = true; }
+          else if (_d > 400) { st.rx = j.x; st.ry = j.y; st.snap = true; }
+          else if (_age > 250) { st.rx += _ex * 0.35; st.ry += _ey * 0.35; }
+          st.got = true;
+        } else if (_age > 1500) {
+          // 预测关闭（默认）：回到原来的行为 —— 本地刚动过就忽略回传，停手 1.5 秒后才接受
+          st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算交给 frame()
         } else {
           st.got = true;
         }
-        st.vis = (j.v !== 0);
+        // 自适应平滑依据：cur 消息到达间隔的指数平均（只统计合理区间）
+        try {
+          var _nw = performance.now();
+          if (st.lastCurAt) {
+            var _dt = _nw - st.lastCurAt;
+            if (_dt > 0 && _dt < 500) st.dtEma = st.dtEma ? (st.dtEma * 0.8 + _dt * 0.2) : _dt;
+          }
+          st.lastCurAt = _nw;
+        } catch (e9) { }
+        // 2026-11-22 深夜（闪烁的另一半原因）：注入器偶尔报 v=0（切前台/游戏自绘光标），
+        // 一帧隐藏一帧显示也会闪。改成迟滞：连续 3 次报不可见才隐藏，收到可见立即显示。
+        if (j.v === 0) {
+          st.hideN = (st.hideN || 0) + 1;
+          if (st.hideN >= 8) st.vis = false;   // 高频推送下 3 次≈13ms 太急会闪，8 次≈36ms
+        } else {
+          st.hideN = 0; st.vis = true;
+        }
 
         // 2026-11-07：注入器回传的系统光标真实像素尺寸与热点（用于按真实大小/热点绘制）
         var sizeChanged = false;
@@ -13165,10 +13377,33 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
   function expMode() {
     try { return localStorage.getItem(EXP_MODE_KEY) === 'real' ? 'real' : 'dot'; } catch (e) { return 'dot'; }
   }
+  // 2026-11-22 深夜（用户：切光标时安卓光标出现且不消失）——根因是"谁负责画光标"没有单一出口：
+  // 隐藏系统光标的规则只覆盖 #overlay/#vid/#stage/canvas（真光标模式）或 body.gm-on（游戏模式），
+  // 而 body/工具栏/抽屉 上仍按默认 cursor 走 → 鼠标移出画面区域，安卓箭头就冒出来；另外
+  // mouse-real / ext-mouse / gm-on 三个类在 6 个地方各自加减，切换时很容易残留旧状态。
+  // 现在统一成一个出口 applyCursorUI()：由它决定要不要全局隐藏（html.pa-hidecursor）。
+  function applyCursorUI() {
+    try {
+      var real = false;
+      try { real = (localStorage.getItem(EXP_MODE_KEY) === 'real'); } catch (e0) { }
+      var game = false;
+      try { game = !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e1) { }
+      var pageOwnsCursor = real || game;      // 页面自己画光标 → 系统光标必须全局隐藏
+      document.documentElement.classList.toggle('pa-hidecursor', pageOwnsCursor);
+      document.documentElement.classList.toggle('gm-on', game);
+      document.body.classList.toggle('gm-on', game);
+      document.body.classList.toggle('mouse-real', real);
+      document.body.classList.toggle('expNoDot', real);
+      if (real) document.body.classList.remove('ext-mouse');
+      if (window.__paExp) { window.__paExp.real = real; window.__paExp.mode = real ? 'real' : 'dot'; }
+    } catch (e) { }
+  }
+  window.__paApplyCursorUI = applyCursorUI;
   function expApplyMode(m) {
     var real = (m === 'real');
     if (window.__paExp) { window.__paExp.mode = m; window.__paExp.real = real; }
     try { document.body.classList.toggle('mouse-real', !!real); } catch (e) { }
+    try { applyCursorUI(); } catch (e2) { }
     // 2026-11-07：切回「跟随手指」时必须把 ext-mouse 也清掉。
     // body.ext-mouse #dot { display:none !important } —— 之前只 toggle 了 expNoDot，
     // 这两个类留着，于是「先用真光标再切回来」黄点永远不显示（用户实测复现）。
@@ -13192,13 +13427,15 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
   }
   function expInitMode() {
     var css = document.createElement('style');
-    css.textContent = 'body.expNoDot #dot, body.expNoDot #mcur { display:none !important; }'
+    css.textContent = 'html.pa-hidecursor, html.pa-hidecursor * { cursor: none !important; }'
+      + ' body.expNoDot #dot, body.expNoDot #mcur { display:none !important; }'
       + ' body.ext-mouse #overlay, body.ext-mouse #stage, body.ext-mouse #vid, body.ext-mouse canvas { cursor: none !important; }'
       + ' body.ext-mouse #mcur, body.ext-mouse #dot { display:none !important; }'
       // real 模式下黄点的形状/大小/颜色没意义：置灰并禁点（CSS 跟着 body class 自动生效，不用重开面板）
       + ' body.expNoDot #p13nShapes, body.expNoDot #p13nImgRow, body.expNoDot #p13nSize, body.expNoDot #p13nColors { opacity:.3; pointer-events:none; }';
     document.head.appendChild(css);
     expApplyMode(expMode());
+    try { applyCursorUI(); } catch (e) { }
     // 设置面板每次打开都重建 DOM，用事件委托绑一次就够
     document.addEventListener('click', function (ev) {
       var t = ev.target;
@@ -13398,11 +13635,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
           localStorage.setItem('paGameMouse', window.__paGameMouse.on ? '1' : '0');
         } catch (er) { }
         paintGm();
-        try {
-          var _on = !!(window.__paGameMouse && window.__paGameMouse.on);
-          document.body.classList.toggle('gm-on', _on);
-          document.documentElement.classList.toggle('gm-on', _on);
-        } catch (eg) { }
+        try { if (window.__paApplyCursorUI) window.__paApplyCursorUI(); } catch (eg) { }
         // 2026-11-21（用户要求）：开启时用 toast 提示，**不写 HUD**（太碍眼）。
         // 游戏鼠标的操作对象是"电脑真实光标"，所以没选它就先告诉用户去哪儿开。
         try {
@@ -13466,7 +13699,7 @@ st.rx = j.x; st.ry = j.y; st.got = true;      // 存原始屏幕坐标，换算�
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-21.75';
+export const PAGE_VER = '2026-11-22.04';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

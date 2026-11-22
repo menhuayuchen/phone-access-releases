@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
@@ -377,7 +377,84 @@ static class Program
         return def;
     }
 
-    static void Handle(string line, StreamWriter reply)
+    // 2026-11-22 深夜（对照 Moonlight + 本机实测）：
+    // 光标回传原来只有「服务器问一次、我们答一次」，命名管道逐条往返把吞吐压到 ~40Hz，
+    // 页面上光标就只能以 40Hz 台阶移动。这里改成**主动推送**：连上后每 PA_CURSOR_PUSH_MS
+    // （默认 4ms ≈ 250Hz）自己写一行坐标，吞吐不再受往返限制；请求-应答保留（用于要 fresh 位图）。
+    // PA_CURSOR_PUSH_MS=0 可关闭，退回旧行为。
+    static readonly object writeLock = new object();
+    sealed class Reply
+    {
+        private readonly StreamWriter w;
+        public Reply(StreamWriter sw) { w = sw; }
+        public static int errCount;
+        public static string lastErr = "";
+        public void WriteLine(string s)
+        {
+            lock (writeLock)
+            {
+                try { w.WriteLine(s); w.Flush(); }
+                catch (Exception ex)
+                {
+                    errCount++;
+                    if (lastErr != ex.Message) { lastErr = ex.Message; Log("pipe write error: " + ex.Message); }
+                }
+            }
+        }
+        public void Flush() { lock (writeLock) { try { w.Flush(); } catch { } } }
+    }
+    static int CursorPushMs()
+    {
+        int v = 4;
+        try
+        {
+            var e = Environment.GetEnvironmentVariable("PA_CURSOR_PUSH_MS");
+            int t;
+            if (!string.IsNullOrEmpty(e) && int.TryParse(e, out t)) v = t;
+        }
+        catch { }
+        if (v < 0) v = 0;
+        return v;
+    }
+    // wantImg=true：强制重发位图（服务器要 fresh 图时用）；false：只在形状变化时带图，
+    // 而且不带 fg（前台窗口标题）—— 250Hz 的推送不该每帧去查前台窗口。
+    static string CursorJson(bool wantImg)
+    {
+        POINT p; GetCursorPos(out p);
+        int cw2 = 0, ch2 = 0, chx2 = 0, chy2 = 0;
+        string cs = "arrow";
+        int vis = 1;
+        string img = "";
+        CURSORINFO ci = new CURSORINFO();
+        ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+        if (GetCursorInfo(ref ci))
+        {
+            vis = (ci.flags & CURSOR_SHOWING) != 0 ? 1 : 0;
+            cs = CursorShapeId(ci.hCursor);
+            p.x = ci.ptScreenPos.x;
+            p.y = ci.ptScreenPos.y;
+            try { CursorMetrics(ci.hCursor, out cw2, out ch2, out chx2, out chy2); } catch { }
+            try
+            {
+                if (wantImg) { pngCursor = IntPtr.Zero; pngB64 = ""; }
+                if (ci.hCursor != pngCursor)
+                {
+                    string got = CursorPng(ci.hCursor, cw2 > 0 ? cw2 : 32, ch2 > 0 ? ch2 : 32);
+                    if (got != "") { pngB64 = got; pngCursor = ci.hCursor; img = got; }
+                }
+            }
+            catch { }
+        }
+        return "{\"cx\":" + p.x + ",\"cy\":" + p.y +
+               ",\"cs\":\"" + cs + "\",\"vis\":" + vis +
+               ",\"img\":\"" + img + "\"" +
+               ",\"cw\":" + cw2 + ",\"ch\":" + ch2 + ",\"chx\":" + chx2 + ",\"chy\":" + chy2 +
+               ",\"blocked\":" + blockedCount +
+               ",\"blkage\":" + BlockAgeMs() +
+               (wantImg ? (",\"fg\":\"" + Esc(ForegroundTitle()) + "\"") : "") + "}";
+    }
+
+    static void Handle(string line, Reply reply)
     {
         if (line.Length == 0) return;
         var d = Parse(line);
@@ -406,47 +483,8 @@ static class Program
             case "text": { string s; if (d.TryGetValue("s", out s)) Text(s); break; }
             case "cursor":
             {
-                // 2026-11-07：回传坐标 + 形状 + 真实尺寸/热点 + 光标位图（PNG，只在形状变化/客户端要求时发）
-                POINT p; GetCursorPos(out p);
-                int cw2 = 0, ch2 = 0, chx2 = 0, chy2 = 0;
-                string cs = "arrow";
-                int vis = 1;
-                string img = "";
-                CURSORINFO ci = new CURSORINFO();
-                ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
-                if (GetCursorInfo(ref ci))
-                {
-                    vis = (ci.flags & CURSOR_SHOWING) != 0 ? 1 : 0;
-                    cs = CursorShapeId(ci.hCursor);
-                    p.x = ci.ptScreenPos.x;
-                    p.y = ci.ptScreenPos.y;
-                    try { CursorMetrics(ci.hCursor, out cw2, out ch2, out chx2, out chy2); } catch { }
-                    try
-                    {
-                        if (I(d, "want", 0) != 0) { pngCursor = IntPtr.Zero; pngB64 = ""; }
-                        if (ci.hCursor != pngCursor)
-                        {
-                            string got = CursorPng(ci.hCursor, cw2 > 0 ? cw2 : 32, ch2 > 0 ? ch2 : 32);
-                            if (got != "") { pngB64 = got; pngCursor = ci.hCursor; img = got; }
-                        }
-                    }
-                    catch { }
-                }
-                if (reply != null)
-                {
-                    try
-                    {
-                        reply.WriteLine("{\"cx\":" + p.x + ",\"cy\":" + p.y +
-                                        ",\"cs\":\"" + cs + "\",\"vis\":" + vis +
-                                        ",\"img\":\"" + img + "\"" +
-                                        ",\"cw\":" + cw2 + ",\"ch\":" + ch2 + ",\"chx\":" + chx2 + ",\"chy\":" + chy2 +
-                                        ",\"blocked\":" + blockedCount +
-                                        ",\"blkage\":" + BlockAgeMs() +
-                                        ",\"fg\":\"" + Esc(ForegroundTitle()) + "\"}");
-                        reply.Flush();
-                    }
-                    catch { }
-                }
+                // 2026-11-22 深夜：改用 CursorJson（与主动推送共用同一份构造）。
+                if (reply != null) reply.WriteLine(CursorJson(I(d, "want", 0) != 0));
                 break;
             }
             case "hello": Log("client connected"); break;
@@ -825,6 +863,76 @@ static class Program
         try { SetProcessDPIAware(); } catch { }
     }
 
+    // 2026-11-22 深夜：光标专用管道（只写）。为什么单开一条：
+    // .NET 用 PipeOptions.None 建的同步命名管道，**不能让一个线程阻塞读、另一个线程同时写**
+    // （实测第一条写就报「管道已中断」）。单开一条只写管道既绕开这个限制，也让光标流不占命令通道。
+    // 2026-11-22 深夜（实测）：推送里带 PNG 会踩到「动画光标」——进度圈每帧换句柄，
+    // 每帧重新编码 PNG，吞吐被拖到 60Hz 且 CPU 15%。推送只发坐标/形状，图由命令通道按需取。
+    static string CursorPosJson()
+    {
+        POINT p; GetCursorPos(out p);
+        int vis = 1;
+        string cs = "arrow";
+        CURSORINFO ci = new CURSORINFO();
+        ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+        if (GetCursorInfo(ref ci))
+        {
+            vis = (ci.flags & CURSOR_SHOWING) != 0 ? 1 : 0;
+            cs = CursorShapeId(ci.hCursor);
+            p.x = ci.ptScreenPos.x;
+            p.y = ci.ptScreenPos.y;
+        }
+        return "{\"cx\":" + p.x + ",\"cy\":" + p.y + ",\"cs\":\"" + cs + "\",\"vis\":" + vis + "}";
+    }
+
+    // 2026-11-22 深夜：默认系统定时器精度 15.6ms，Thread.Sleep(4) 实际睡 ~15ms（实测只有 64Hz）。
+    // timeBeginPeriod(1) 把精度提到 1ms，推送才能真的跑到 ~250Hz。
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    static void CursorServe(string pipeName)
+    {
+        try { timeBeginPeriod(1); } catch { }
+        CursorServeInner(pipeName);
+    }
+    static void CursorServeInner(string pipeName)
+    {
+        int pushMs = CursorPushMs();
+        if (pushMs <= 0) { Log("cursor push disabled (PA_CURSOR_PUSH_MS=0)"); return; }
+        Log("cursor pipe start name=" + pipeName + " ms=" + pushMs);
+        while (true)
+        {
+            NamedPipeServerStream s = null;
+            try
+            {
+                var ps = new PipeSecurity();
+                ps.AddAccessRule(new PipeAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                    PipeAccessRights.FullControl, AccessControlType.Allow));
+                s = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.None, 0, 4096, ps);
+                s.WaitForConnection();
+                Log("cursor pipe client connected");
+                var writer = new StreamWriter(s, new UTF8Encoding(false));
+                writer.AutoFlush = true;
+                bool first = true;
+                while (s.IsConnected)
+                {
+                    try
+                    {
+                        string cj = CursorPosJson();
+                        if (first) { Log("cursor first len=" + cj.Length); first = false; }
+                        writer.WriteLine(cj);
+                        writer.Flush();
+                    }
+                    catch (Exception we) { Log("cursor write error: " + we.Message); break; }
+                    Thread.Sleep(pushMs);
+                }
+            }
+            catch (Exception e) { Log("cursor pipe error: " + e.Message); }
+            finally { try { if (s != null) s.Dispose(); } catch { } }
+            Thread.Sleep(300);
+        }
+    }
+
     static void Serve(string pipeName)
     {
         while (true)
@@ -845,11 +953,14 @@ static class Program
                 var reader = new StreamReader(s, Encoding.UTF8);
                 var writer = new StreamWriter(s, new UTF8Encoding(false));
                 writer.AutoFlush = true;
+                var reply = new Reply(writer);
+                // 2026-11-22 深夜（实测：同步管道不支持并发读写，第一条推送就「管道已中断」）：
+                // 光标推送改到**独立的只写管道**（pipeName + "-cursor"），见 CursorServe()。
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
                     if (line.IndexOf("\"cursor\"") < 0) Log("line: " + line);   // 光标轮询太频繁，不记日志
-                    try { Handle(line.Trim(), writer); } catch (Exception he) { Log("handle error: " + he.Message); }
+                    try { Handle(line.Trim(), reply); } catch (Exception he) { Log("handle error: " + he.Message); }
                 }
             }
             catch (Exception e) { Log("pipe error: " + e.Message); }
@@ -864,6 +975,9 @@ static class Program
         string pipeName = args.Length > 0 ? args[0] : "pa-input";
         logFile = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "pa-input.log");
         Log("input service start pipe=" + pipeName + " integrity=" + IntegrityLevel());
+        var ct = new Thread(delegate () { CursorServe(pipeName + "-cursor"); });
+        ct.IsBackground = true;
+        ct.Start();
         Serve(pipeName);
     }
 }

@@ -153,7 +153,12 @@ let rawStamp = 0;
 // prime（预置帧）必须和实际喂帧同尺寸：libwebrtc 在建轨时锁尺寸，改动前 decode.mjs 与 rtc.mjs
 // 各自写死 1280 / 1280×800，非 16:10 屏上两者会不一致。
 const rtc = createRtc({ log: (m) => console.log('rtc: ' + m), rawStampFn: () => rawStamp, prime: { width: RTC_W, height: RTC_H } });
-const input = createInput({ log: (m) => console.log('input: ' + m) });
+// 2026-11-22 深夜：光标回传改成**事件驱动**（见 attachExpWs 里的 EXP_CURSOR_HOOK）。
+let EXP_CURSOR_HOOK = null;
+const input = createInput({
+  log: (m) => console.log('input: ' + m),
+  onCursor: () => { try { if (EXP_CURSOR_HOOK) EXP_CURSOR_HOOK(); } catch (e) { } },
+});
 // 2026-11-17（输入延迟阶段 0）：输入事件的来源计数（http = 老 /input 通道，ws = 复用视频 WS 的新通道）。
 // 只做可观测性，不参与逻辑；/h264-status 里能看到 http/ws 各发了多少。
 const INPUT_STATS = { http: 0, ws: 0, key: 0, mm: 0, move: 0, since: Date.now() };   // 2026-11-21：按类型计数，键盘排障用
@@ -6263,7 +6268,8 @@ async function runSunshineCredFix() {
 //
 // 独立通道是刻意的：不碰 /ws-h264、/rtc、/ws-audio 里任何一行，出问题只会
 // 让光标不显示，画面和输入照常。
-const EXP_TICK_MS = 20;          // 2026-11-07: 30Hz -> 50Hz，光标推送更密，跟手性更好
+const EXP_TICK_MS = 8;           // 2026-11-22 深夜：注入器改成 250Hz 主动推坐标（PA_CURSOR_PUSH_MS=4），
+                                 // 这里 8ms 转发（125Hz）已高于屏幕刷新，足够顺；再快只是浪费带宽。
           // 30Hz：光标本体也就 125Hz 更新，30Hz + 客户端平滑已经看不出台阶
 const EXP_OCR_PORT = 8777;       // 常驻 Python OCR 服务（app/exp/ocr/ocr_server.py）
 
@@ -6362,19 +6368,40 @@ function attachExpWs(server, key) {
   let timer = null;
   let lastSent = '';
 
+  let lastSentShape = '';
+
   const tick = () => {
     if (!clients.size) return;
     let c;
-    try { if (input.requestCursorImage) input.requestCursorImage(); c = input.cursor(); } catch { return; }
+    // 2026-11-22 深夜（真凶）：原来**每个 tick 都 requestCursorImage()** → input.exe 每帧清 PNG 缓存
+    // 重新编码 → 光标回传被拖到 ~45Hz（实测），页面上就是「跳一下、慢慢滑」。
+    // 现在只在新客户端/形状变化时要求位图；平时只取坐标，回传能跑满 125Hz。
+    try {
+      c = input.cursor();
+      if (c && (c.s || 'arrow') !== lastSentShape) {
+        lastSentShape = (c.s || 'arrow');
+        if (input.requestCursorImage) input.requestCursorImage();
+      }
+    } catch { return; }
     if (!c || !(c.x >= 0)) return;
     // injector 断了/没回过：别把上一个位置一直画在那里
     if (!c.at || Date.now() - c.at > 1500) return;
     const msg = JSON.stringify({ t: 'cur', x: c.x, y: c.y, s: c.s || 'arrow', v: c.v === 0 ? 0 : 1, cw: c.cw || 0, ch: c.ch || 0, chx: c.chx || 0, chy: c.chy || 0, img: c.img || '' });
     if (msg === lastSent) return;                 // 屏幕没动：不占带宽
     lastSent = msg;
-    for (const ws of clients) { try { if (ws.readyState === 1) ws.send(msg); } catch { } }
+    // 2026-11-22 深夜（抗压）：光标是**绝对位置**，所以拥塞时跳过中间帧不会"错位"，
+    // 只会临时少几帧；每条连接超 48KB 积压就直接跳过，别和视频抢带宽。
+    for (const ws of clients) {
+      try {
+        if (ws.readyState !== 1) continue;
+        if (ws.bufferedAmount > 48 * 1024) { ws.__curSkip = (ws.__curSkip || 0) + 1; continue; }
+        ws.send(msg);
+      } catch { }
+    }
   };
 
+  // 事件驱动：注入器每推一行坐标就调一次 tick（内部按 lastSent 去重，不会重复发）
+  EXP_CURSOR_HOOK = tick;
   server.on('upgrade', (req, socket, head) => {
     let url;
     try { url = new URL(req.url, 'http://x'); } catch { try { socket.destroy(); } catch { } return; }
@@ -6400,7 +6427,10 @@ function attachExpWs(server, key) {
   wss.on('connection', (ws) => {
     clients.add(ws);
     lastSent = '';                                // 新连接的客户端要能立刻拿到当前状态
-    if (!timer) { timer = setInterval(tick, EXP_TICK_MS); if (timer.unref) timer.unref(); tick(); }
+    if (!timer) {
+      try { if (input.requestCursorImage) input.requestCursorImage(); } catch { }
+      timer = setInterval(tick, EXP_TICK_MS); if (timer.unref) timer.unref(); tick();
+    }
     ws.on('close', () => {
       clients.delete(ws);
       if (!clients.size && timer) { clearInterval(timer); timer = null; lastSent = ''; }
@@ -11485,6 +11515,8 @@ async function handler(req, res) {
           // fps 与 disp 一起看才知道丢帧在解码还是呈现（实测平板解码 87 / 呈现 72.8）。
           + ' disp=' + (Math.round((Number(m.dispFps) || 0) * 10) / 10)
           + ' ' + (m.useTrack ? 'track' : 'canvas') + ' gap=' + n(m.gapN) + ' pv=' + String(m.pv || '-')
+          + ' mmj=' + JSON.stringify(m.mmj || null)
+          + ' lt=' + JSON.stringify(m.lt || null)
           // 2026-11-17（延迟测量）：lat=帧到达→上屏（解码+合成）；rtt=输入通道 ping/pong 往返。
           + ' lat=' + (m.lat ? ((Math.round(m.lat.p50 * 10) / 10) + '/' + (Math.round(m.lat.p90 * 10) / 10) + 'ms') : '-')
           + ' rtt=' + (m.rtt ? ((Math.round(m.rtt.p50 * 10) / 10) + 'ms') : '-')
