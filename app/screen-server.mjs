@@ -777,7 +777,17 @@ function bwCapSessionEnd(st) {
       } catch { }
       return;
     }
-    const ceil = Math.max(3000, Number(H264_KBPS) || 0);
+    // 2026-11-23（**固化陷阱**：修"原生永远回到 1440 就再也上不去"）
+    // 原来这里比的是**配置上限**（50M）：自动档在 1440x900@120 的视觉无损上限只有 18662kbps，
+    // 于是本场中位码率 ≈18662 < 0.6×50000 又不 < 0.3×50000 → 判"中间区间（不动）"。
+    // 而 `[bwcap] pinned` 之前已经把宽度上限压到 1440 → **永远清不掉**（只有 30 分钟 TTL 兜底）。
+    // 实测现场：`[bwcap] 请求 2354 宽 → 压到上次这条链路撑不住的 1440`，而同一台机器网页版能跑 2368。
+    // 判定口径改成"**相对本次真正被允许的上限**"：自动档 = min(配置, 自动档视觉无损上限)。
+    // 真拥塞时 ABR 会掉到地板附近（< 0.3×effCeil），照样能判"网差（降宽）"，这条不放松安全性。
+    const hardCeil0 = Math.max(3000, Number(H264_KBPS) || 0);
+    let effCeil = hardCeil0;
+    try { if (H264_MODE_AUTO) effCeil = Math.max(3000, Math.min(hardCeil0, abrAutoCeiling())); } catch { }
+    const ceil = effCeil;
     try {
       console.log('[bwcap] 会话结束 cid=' + cid + ' 中位码率=' + Math.round(sustained) + 'kbps（峰值 ' + Math.round(Number(st && st.peak) || 0)
         + '）上限=' + Math.round(ceil)

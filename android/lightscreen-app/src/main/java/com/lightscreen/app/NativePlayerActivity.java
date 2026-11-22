@@ -99,9 +99,23 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private WsClient expWs;
     private final java.util.Map<String, Bitmap> cursorImgs = new java.util.HashMap<String, Bitmap>();
     private volatile String cursorShape = "arrow";
-    private volatile float curHx = 0, curHy = 0;   // 光标热点（PC 物理像素）
-    // 2026-11-22（稳定性）：缓存 Surface 屏幕偏移（不再每帧 IPC）+ 客户端看门狗计数
-    private volatile int surfOffX = 0, surfOffY = 0, zeroPresentTicks = 0;
+    private volatile float curHx = 0, curHy = 0;   // 光标热点（属于位图像素，不是归一化值）
+    private volatile int curCw = 0, curCh = 0;     // 光标位图尺寸（服务端 cw/ch，用来归一化热点）
+    // 2026-11-22（稳定性）：缓存 Surface 屏幕偏移（不再每帧 IPC）
+    private volatile int surfOffX = 0, surfOffY = 0;
+    // 2026-11-23（光标对位真凶）：光标叠加层**自己也在屏幕上有偏移** —— 横屏时窗口被挖孔裁掉左边
+    // 116px（uiautomator 实测：root=[116,0][2354,1080]、SurfaceView=[371,0][2099,1080]）。
+    // 原来把"SurfaceView 的屏幕坐标"直接当画布坐标用 → 整个箭头恒定右偏 116px（约屏宽 5%），
+    // 看起来就是"点得准但光标偏右"。现在画之前先减掉叠加层自己的屏幕原点。
+    private volatile int ovOffX = 0, ovOffY = 0;
+    // 2026-11-23（P0：解不动 → codec 级重建 → 降档，替换掉"无上屏就 recreate"的临时看门狗）：
+    //   freezeTicks     = 连续满足"帧还在到达、但解码帧率掉到个位数"的秒数
+    //   lastFreezeFixAt = 上次 codec 重建的时刻（20 秒内重建过还解不动 → 判定"这一档对本机太大"）
+    //   noFrameTicks    = 连续多少秒**一帧都没收到**（WS 半死：TCP 还连着、服务端不再发）
+    private volatile int freezeTicks = 0;
+    private volatile long lastFreezeFixAt = 0;
+    private volatile int noFrameTicks = 0;
+    private volatile long lastVideoReconnectAt = 0;
     private LinearLayout bar;
     private TextView hud;
     private TextView handle;   // 2026-11-18：边缘把手（点它才弹出工具排，平时几乎不挡画面）
@@ -111,6 +125,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile AudioPlayer audio;
 
     private volatile int streamW = 0, streamH = 0, streamFps = 0;
+    // 2026-11-23：最近一次请求成功的面板刷新档（避免每秒重复 setAttributes）
+    private volatile int lastAppliedRefresh = 0;
     // 2026-11-19：最近一次请求成功的码率（健康时写进 goodK，自动档据此收敛）
     private volatile int lastReqKbps = 0;
     // 2026-11-18（触屏不准 · 实测 0.75 倍）：输入注入用的是**远程桌面（采集分辨率）**坐标系，
@@ -143,7 +159,6 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile boolean pickInFlight = false;
     // 2026-11-19（自愈）：这条会话里已经判定"主路解不动"→ 请求服务端给我低一档/第二路
     private volatile boolean needLowPath = false;
-    private volatile int starveTicks = 0;
     private volatile long lastNeedLowFixAt = 0;
 
     // 2026-11-19（触摸语义补全，对齐网页版）：单击/拖动/双击/长按右键/双指滚轮。
@@ -1089,6 +1104,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "clip-push": pushClipboardToPc(); break;
                 case "clip-pull": pullClipboardFromPc(); break;
                 case "reconnect": reconnectNow(); break;
+                // 2026-11-23（P0 验证口）：人为让解码器停止取输出 = 复现"输出缓冲被卡住"的冻结现场，
+                // 用来验证 freeze 判定 + codec 级重建**真的**能自己救回来（rebuild 会解除模拟）。
+                case "freeze":
+                    if (decoder != null) { decoder.simFreeze = true; Log.w(TAG, "test-action: 已注入解码器冻结（等看门狗重建）"); }
+                    else setHud("原生播放器 · 解码器还没起来");
+                    break;
                 case "fill": toggleFillMode(); break;
                 case "sound": toggleAudio(); break;
                 case "zoom-reset": resetZoom(); break;
@@ -1358,6 +1379,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
      * 主路被推到 2560 时 `2048 < 容差 2355` → 被判"低档"直接扔进第二路 —— 设备明明没问题。
      * 现在每次选路/调档都带上真实屏幕尺寸与刷新率，服务端就用"设备自报"而不是陈旧记忆。
      */
+    /**
+     * 2026-11-23（P0：自动档对齐 · 必须先改这里，否则后面怎么请求都白搭）：
+     * 原来 hz 用的是 `getRefreshRate()` = **当前模式**的刷新率。这台手机当前是 60Hz 档，
+     * 于是我们自报 `max.f=60 / hz=60` → 服务端 `devProfCapFromDevCap` 把设备上限记成 **60fps**
+     * → 自动档永远拿不到 120（replan 只降不升，再也回不去）。而这块面板实际支持到 165Hz。
+     * 现在报**面板最高刷新率**（能力，不是当前模式）+ 标准帧率档（与服务端 fpsForHz 同一套台阶）。
+     */
     private String screenCapJson() {
         try {
             android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
@@ -1365,13 +1393,37 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             if (wm == null) return "";
             try { wm.getDefaultDisplay().getRealMetrics(dm); } catch (Throwable e) { wm.getDefaultDisplay().getMetrics(dm); }
             int w = dm.widthPixels, h = dm.heightPixels;
-            int hz = 60;
-            try { float rr = getWindowManager().getDefaultDisplay().getRefreshRate(); if (rr > 1) hz = Math.round(rr); } catch (Throwable ignored) { }
             if (w < 200 || h < 200) return "";
-            // max 用屏幕尺寸（解码输出最终要上屏，超过屏幕没有意义），fps 用屏幕刷新率
-            return ",\"devCap\":{\"w\":" + w + ",\"h\":" + h + ",\"fps\":" + hz
-                    + ",\"max\":{\"w\":" + w + ",\"f\":" + hz + ",\"hz\":" + hz + "}}";
+            int hz = panelMaxHz();
+            int f = tierFpsForHz(hz);
+            return ",\"devCap\":{\"w\":" + w + ",\"h\":" + h + ",\"fps\":" + f + ",\"hz\":" + hz
+                    + ",\"max\":{\"w\":" + w + ",\"h\":" + h + ",\"f\":" + f + ",\"hz\":" + hz + "}}";
         } catch (Throwable e) { return ""; }
+    }
+
+    /** 面板支持的最高刷新率（只算与当前物理分辨率相同的模式），拿不到就退回当前刷新率。 */
+    private int panelMaxHz() {
+        int hz = 0;
+        try {
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode cur = d.getMode();
+            int pw = cur.getPhysicalWidth(), ph = cur.getPhysicalHeight();
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() != pw || m.getPhysicalHeight() != ph) continue;   // 别把"换分辨率"的档算进来
+                float r = m.getRefreshRate();
+                if (r > hz) hz = Math.round(r);
+            }
+            if (hz <= 0) { float r = d.getRefreshRate(); if (r > 1) hz = Math.round(r); }
+        } catch (Throwable ignored) { }
+        return hz > 0 ? hz : 60;
+    }
+
+    /** 刷新率 → 标准帧率档（与服务端 `fpsForHz` 同一套台阶，否则两边会互相压）。 */
+    private static int tierFpsForHz(int hz) {
+        if (hz >= 100) return 120;
+        if (hz >= 70) return 90;
+        if (hz >= 48) return 60;
+        return 30;
     }
 
     private void reconnectNow() {
@@ -1633,6 +1685,61 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     /**
+     * 2026-11-23（P0：自动档对齐 · 四路径方案 §2「自动档改为吃服务端参数」）
+     *
+     * 实测事故（改前）：原生启动时把请求写死成 `width=1920, fps=60, kbps=20000`，
+     * 于是服务端把主路定成 **1280x800@60**；自动档码率上限 = 像素率×0.12bpp = **7373kbps**，
+     * 而 `h264ReplanMain` 是"只降不升"，**没有任何东西能把它抬回 2354x1470@120** ——
+     * 用户看到的就是"同一台手机，网页版很清楚、原生很糊"。
+     *
+     * 现在的做法（与页面同款）：把**本机屏幕尺寸 + 面板刷新率**报上去，让服务端算最终参数，
+     * 客户端只按回包应用。拿不到回包就返回 {0,0}（调用方沿用现有值，绝不因为一个辅助请求不出画面）。
+     *
+     * @return [最终宽度, 最终帧率]（服务端钳过之后的值）
+     */
+    private int[] askAutoQuality() {
+        int[] out = new int[] { 0, 0 };
+        try {
+            int[] cap = fetchQualityCaps();     // [maxWidth, maxFps, maxKbps, curW, curF, curK]
+            int sw = 0, sh = 0;
+            try {
+                android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                android.view.WindowManager wm = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+                if (wm != null) {
+                    try { wm.getDefaultDisplay().getRealMetrics(dm); } catch (Throwable e) { wm.getDefaultDisplay().getMetrics(dm); }
+                    sw = Math.max(dm.widthPixels, dm.heightPixels);   // 横屏宽（原生播放器是横屏）
+                    sh = Math.min(dm.widthPixels, dm.heightPixels);
+                }
+            } catch (Throwable ignored) { }
+            if (sw < 200) return out;
+            int hz = panelMaxHz();
+            int fps = tierFpsForHz(hz);
+            if (cap[1] > 0 && fps > cap[1]) fps = cap[1];                  // 服务端上限
+            int kbps = cap[2] > 0 ? Math.min(cap[2], 50000) : 50000;       // AGENTS R1：客户端码率上限 50M
+            String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+            String body = "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false"
+                    + ",\"width\":" + sw + ",\"fps\":" + fps + ",\"kbps\":" + kbps
+                    + screenCapJson() + screenAspectJson() + "}";
+            String resp = httpPostForBody(url, body);
+            if (resp != null) {
+                int w = jNum(resp, "width"), h2 = jNum(resp, "height");
+                int f = jNum(resp, "fps"), k = jNum(resp, "kbps");
+                if (f > 0) streamFps = f;
+                if (k > 0) lastReqKbps = k;
+                if (w > 0) out[0] = w;
+                if (f > 0) out[1] = f;
+                Log.i(TAG, "auto-quality 请求 " + sw + "x" + sh + "@" + fps + "/" + kbps
+                        + "（面板 " + hz + "Hz）→ 服务端给 " + w + "x" + h2 + "@" + f + " " + k + "kbps");
+            } else {
+                Log.w(TAG, "auto-quality 空回包（沿用当前档）");
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "auto-quality 失败（沿用当前档）：" + e);
+        }
+        return out;
+    }
+
+    /**
      * 2026-11-19（设备多样）：先问服务端"我该走哪一路"，再连视频。
      *
      * 原来这里写死 `&stream=1` —— 永远只走主路。主路宽度是**全设备共享**的：
@@ -1657,11 +1764,18 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             @Override public void run() {
                 int st = 1;
                 String codec = wantCodec;
+                // 2026-11-23（P0：自动档对齐）：先问服务端"这台设备该给什么档"，再按它去选路。
+                // 以前这里写死 width=1920/fps=60/kbps=20000 → 服务端把主路定成 1280x800@60 且不肯升回来。
+                int[] want = askAutoQuality();
+                int wantW = want[0] > 0 ? want[0] : (streamW > 0 ? streamW : 1920);
+                int wantF = want[1] > 0 ? want[1] : (streamFps > 0 ? streamFps : 60);
+                int wantK = lastReqKbps > 0 ? lastReqKbps : 50000;
                 try {
                     String url = joinHttp(base, "/h264-stream-pick") + "?k=" + enc(key);
                     String body = "{\"client\":\"" + client + "\",\"codec\":\"" + wantCodec + "\""
-                            + ",\"width\":" + (streamW > 0 ? streamW : 1920)
-                            + ",\"fps\":" + 60 + ",\"kbps\":20000" + screenCapJson()
+                            + ",\"width\":" + wantW
+                            + ",\"fps\":" + wantF + ",\"kbps\":" + wantK + screenCapJson()
+                            + ",\"auto\":true"
                             + ",\"needLow\":" + (needLowPath ? "true" : "false") + "}";
                     String resp = httpPostForBody(url, body);
                     if (resp != null) {
@@ -1836,9 +1950,43 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     + "（" + (chosenStream == 2 ? "第二路" : "主路") + "）"
                     + (capW > 0 ? "  桌面 " + capW + "x" + capH : ""));
             Log.i(TAG, "init codec=" + codec + " kind=" + k + " " + w + "x" + h + " desc=" + (desc == null ? 0 : desc.length));
+            // 2026-11-23（高刷才是原生播放器存在的意义）：按流帧率请求面板刷新率。
+            // 以前从来没请求过 → 面板一直停在自己的当前档（这台手机默认 60Hz），120fps 的流被 60Hz 吃掉。
+            try { applyRefreshRate(streamFps > 0 ? streamFps : 60); } catch (Throwable ignored) { }
         } catch (Throwable e) {
             Log.w(TAG, "handleInit: " + e);
         }
+    }
+
+    /**
+     * 2026-11-23（高刷）：按内容帧率请求屏幕刷新率（与 MainActivity 的 applyRefreshRate 同一套判据）。
+     * 只在与**当前物理分辨率相同**的模式里挑 —— 这台手机的 getSupportedModes() 里既有 1080x2354
+     * 也有 1272x2772 的档，挑错一档 = 整个界面换分辨率（布局/坐标全变，触屏立刻偏）。
+     */
+    private void applyRefreshRate(int fps) {
+        try {
+            int target = fps >= 100 ? 120 : (fps >= 75 ? 90 : 60);
+            if (target == lastAppliedRefresh) return;
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode cur = d.getMode();
+            int pw = cur.getPhysicalWidth(), ph = cur.getPhysicalHeight();
+            android.view.Display.Mode best = null;
+            float bestDiff = 9999f;
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() != pw || m.getPhysicalHeight() != ph) continue;
+                float diff = Math.abs(m.getRefreshRate() - target);
+                if (diff < bestDiff) { bestDiff = diff; best = m; }
+            }
+            if (best == null) return;
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp.preferredDisplayModeId != best.getModeId()) {
+                lp.preferredDisplayModeId = best.getModeId();
+                lp.preferredRefreshRate = best.getRefreshRate();
+                getWindow().setAttributes(lp);
+            }
+            lastAppliedRefresh = target;
+            Log.i(TAG, "面板刷新率 → " + Math.round(best.getRefreshRate()) + "Hz（流 " + fps + "fps，目标档 " + target + "）");
+        } catch (Throwable e) { Log.w(TAG, "applyRefreshRate: " + e); }
     }
 
     private void handleFrame(byte[] p) {
@@ -2070,7 +2218,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         double x = j.optDouble("x", -1), y = j.optDouble("y", -1);
                         if (x < 0 || y < 0) return;
                         cursorCx = (float) x; cursorCy = (float) y; cursorAt = System.currentTimeMillis();
-                        try { curHx = (float) j.optDouble("hx", 0); curHy = (float) j.optDouble("hy", 0); } catch (Throwable ignored) { }
+                        // 2026-11-23（光标对位 · 交接文档第 2 项）：服务端字段是 **chx/chy**（热点，位图像素）
+                        // 和 cw/ch（位图尺寸），**不是** hx/hy —— 原来读 hx/hy 永远拿到 0，
+                        // 于是箭头整体往右下偏了 (热点) 那一截。网页版用的是归一化热点（hxr = chx / cw），照抄。
+                        try {
+                            float _hx = (float) j.optDouble("chx", 0), _hy = (float) j.optDouble("chy", 0);
+                            if (j.has("hx")) _hx = (float) j.optDouble("hx", _hx);
+                            if (j.has("hy")) _hy = (float) j.optDouble("hy", _hy);
+                            curHx = _hx; curHy = _hy;
+                            curCw = j.optInt("cw", 0); curCh = j.optInt("ch", 0);
+                        } catch (Throwable ignored) { }
                         String sh = j.optString("s", "arrow");
                         if (sh != null && sh.length() > 0) cursorShape = sh;
                         String img = j.optString("img", "");
@@ -2144,19 +2301,21 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 float cx = cursorCx / (float) capw * vw;
                 float cy = cursorCy / (float) caph * vh;
                 float px = vw / 2f, py = vh / 2f;
-                // 用屏幕绝对坐标对齐（避免 CursorOverlay 与 SurfaceView 原点不同带来的偏移）
-                float offX = surfOffX, offY = surfOffY;
+                // 用屏幕绝对坐标对齐：SurfaceView 相对**本叠加层画布**的偏移（两个都减掉自己的屏幕原点）
+                float offX = surfOffX - ovOffX, offY = surfOffY - ovOffY;
                 float x = (cx - px) * viewScale + px + viewTx + offX;
                 float y = (cy - py) * viewScale + py + viewTy + offY;
                 Bitmap bm = cursorImgs.get(cursorShape);
                 if (bm == null) bm = cursorImgs.get("arrow");
                 if (bm != null) {
-                    // 与网页版同源：按"PC像素→视口像素"缩放，并用热点(hx,hy)对齐触摸点
+                    // 与网页版同源：按"PC像素→视口像素"缩放，并用**归一化热点**(chx/cw, chy/ch)对齐触摸点
                     float k = (capw > 0 ? (vw / (float) capw) : 1f) * Math.max(0.01f, viewScale);
+                    float hxr = (curCw > 0 ? curHx / (float) curCw : 0f);
+                    float hyr = (curCh > 0 ? curHy / (float) curCh : 0f);
+                    float dw = bm.getWidth() * k, dh = bm.getHeight() * k;
                     android.graphics.Rect dst = new android.graphics.Rect(
-                            Math.round(x - curHx * k), Math.round(y - curHy * k),
-                            Math.round(x - curHx * k + bm.getWidth() * k),
-                            Math.round(y - curHy * k + bm.getHeight() * k));
+                            Math.round(x - hxr * dw), Math.round(y - hyr * dh),
+                            Math.round(x - hxr * dw + dw), Math.round(y - hyr * dh + dh));
                     canvas.drawBitmap(bm, null, dst, null);
                 } else {
                     // 图还没到：画一个小圆点兜底（不再手绘箭头）
@@ -2217,40 +2376,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 // 判据：连着 5 秒 present=0 而解码在跑（说明不是没数据，是解不出来）。
                 // 动作：记 needLow → 重新问一次线路（服务端据此把它分到第二路），限 90 秒一次。
                 try {
-                    // 判据用"解码不动了"（decode≈0 且 drop≈输入帧率），**不要用 present** ——
-                    // present 依赖 codec 的渲染回调，某些 codec 不回调（这台平板的 H.264），会误判。
-                    if (d.lastDecodeFps <= 0.01 && d.lastDropFps > 5
-                            && streamStartNs > 0 && (System.nanoTime() - streamStartNs) > 8_000_000_000L) {
-                        starveTicks++;
-                    } else {
-                        starveTicks = 0;
-                    }
-                    if (starveTicks >= 5 && (System.currentTimeMillis() - lastNeedLowFixAt) > 90000) {
-                        lastNeedLowFixAt = System.currentTimeMillis();
-                        starveTicks = 0;
-                        // 2026-11-19（真机实测的代价）：**先只记录，不自动切路**。
-                        // 原因：切换线路会改变 init 尺寸/codec → VideoSurface 重新量尺寸 → Surface 重建 →
-                        // startStream 再连一次 → 触发下一轮…实测形成"主路/第二路每 3 秒来回跳"的环。
-                        // 正确做法是"先稳住旧连接、等新流首帧后再切"，那是下一轮的事。
-                        // 现在：把证据记下来（日志 + needLowPath 供手动"重新连接"使用），绝不自动重连。
-                        needLowPath = true;
-                        Log.w(TAG, "连续 5 秒解不出帧（这一路对本机太大）→ 已记录；点「重新连接」会重新选路（不自动切，避免来回跳）");
-                        // 2026-11-19（设备多样）：把这条**硬证据**只报给这台设备的档位记忆（服务端
-                        // devProfNoteDecodeFail 只改 device-profiles，**不写 product.config.json**、
-                        // 不影响别的设备）。下次选路它就会自动落到第二路。
-                        final int fw = streamW > 0 ? streamW : 0;
-                        Thread hb = new Thread(new Runnable() {
-                            @Override public void run() {
-                                try {
-                                    String u = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
-                                    httpPostBody(u, "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false" + screenAspectJson()
-                                            + ",\"decodeFail\":true,\"failW\":" + fw + "}", false);
-                                } catch (Throwable ignored) { }
-                            }
-                        }, "devprof-fail");
-                        hb.setDaemon(true);
-                        hb.start();
-                    }
+                    // 2026-11-23：这里的"连续 5 秒 decode≈0.01 就报 decodeFail"已并入下面 statsTick 的
+                    // 统一判定（先 codec 重建、再降档重选路），避免两套阈值互相打脸。
                 } catch (Throwable ignored) { }
                 try {
                     // 机器可读的一行（纯 ASCII，方便脚本/CI 断言"帧率够不够、有没有卡"）。
@@ -2261,24 +2388,91 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     try {
                         int[] p2 = new int[2];
                         if (surfaceView != null) { surfaceView.getLocationOnScreen(p2); surfOffX = p2[0]; surfOffY = p2[1]; }
+                        if (cursorView != null) { cursorView.getLocationOnScreen(p2); ovOffX = p2[0]; ovOffY = p2[1]; }
                     } catch (Throwable ignored3) { }
-                    // 2026-11-22（客户端看门狗）：连续 3 秒上屏为 0 且流还在 → 认为解码/上屏卡死，重连视频
+                    // 2026-11-23（P0：**"解不动"统一判定** —— 交接文档第 1 项）
+                    // 现场有三种，必须分开处理，否则要么不恢复、要么来回跳：
+                    //   ① 偶发卡死（输出缓冲被 Surface 扣住）：帧在到、解码几乎为零 → **codec 级重建**（实测 53ms，2 秒内恢复）
+                    //   ② 这一档对本机真的太大（软解/超规格）：重建也没用 → 报服务端降档 + 重新选路（90 秒限流）
+                    //   ③ WS 半死（TCP 还连着但没数据）：12 秒一帧都没有 → 重连视频通道（不碰 codec）
+                    // 判据只用硬证据：**帧还在到达**（不是"没数据"）+ **解码帧率掉到个位数**。
                     try {
-                        if (decoder != null && streamW > 0 && decoder.lastPresentFps < 1) {
-                            zeroPresentTicks++;
-                            if (zeroPresentTicks >= 3) {
-                                Log.w(TAG, "看门狗：连续 " + zeroPresentTicks + "s 无上屏 → 重建 Activity（解码器/WS 全重置）");
-                                zeroPresentTicks = 0;
-                                // 2026-11-22：卡死时 backlog=12 不会随 WS 重连恢复（解码器输出缓冲没释放），
-                                // 直接 recreate 是最可靠的硬重置（代价是无画面 ~1s，但好过永久冻结）。
-                                try { ui.post(new Runnable() { @Override public void run() { try { recreate(); } catch (Throwable ignored6) { } } }); } catch (Throwable ignored4) { }
+                        long __now = System.nanoTime();
+                        boolean arriving = lastArriveNs > 0 && (__now - lastArriveNs) < 1_500_000_000L;
+                        boolean started = streamStartNs > 0 && (__now - streamStartNs) > 4_000_000_000L;
+                        // "解不动"：帧还在到（不是没数据）+ 解码帧率掉到个位数 + **有排队/在丢帧**。
+                        // 2026-11-23 实测补上的第三个条件：2354x1470@120 时出现过一次"8 秒一帧都没收到"
+                        // （arrgap=0、drop=0、backlog=1=客户端完全健康，是上游/传输停了），
+                        // 只看前两条会把它误判成"解码器解不动"→ 白重建一次、还白降了一档设备档案。
+                        // 加了 backlog/drop 证据后：卡死时 backlog 会顶到 12、drop≈输入帧率；纯传输停顿时两者都小。
+                        boolean stuck = started && arriving && d.lastDecodeFps < 10
+                                && (d.pendingOut >= 6 || d.lastDropFps > 20);
+                        if (stuck) freezeTicks++; else freezeTicks = 0;
+                        if (!arriving && started) noFrameTicks++; else noFrameTicks = 0;
+                        if (freezeTicks >= 2) {
+                            freezeTicks = 0;
+                            final long __t = System.currentTimeMillis();
+                            if (__t - lastFreezeFixAt > 20000L) {
+                                // ① 先重建 codec（不碰 WS/Surface）：实测 2354x1470 卡死后 53ms 重建、2 秒恢复
+                                lastFreezeFixAt = __t;
+                                Log.w(TAG, "解不动（decode=" + String.format(java.util.Locale.US, "%.1f", d.lastDecodeFps)
+                                        + "fps drop=" + String.format(java.util.Locale.US, "%.1f", d.lastDropFps)
+                                        + " backlog=" + d.pendingOut + " 尺寸=" + d.width + "x" + d.height
+                                        + "）→ codec 级重建（WS/Surface 不动）");
+                                boolean okRebuild = false;
+                                try { okRebuild = d.rebuild("解不动"); } catch (Throwable ignoredR) { }
+                                if (!okRebuild) {
+                                    Log.w(TAG, "codec 重建失败（配置不全）→ 退回 Activity 硬重置");
+                                    try { ui.post(new Runnable() { @Override public void run() { try { recreate(); } catch (Throwable ignored6) { } } }); } catch (Throwable ignored4) { }
+                                }
+                            } else if (__t - lastNeedLowFixAt > 90000L) {
+                                // ② 20 秒内已经重建过还是解不动 → 不是偶发卡死，是**这一档真的解不了**。
+                                // 2026-11-19 的老规则是"只记录、不自动切"（当时自动切路会形成主路/二路来回跳的环）；
+                                // 现在不同了：服务端档位记忆"只降不升"、这里又有 90 秒限流，切一次只会落到更低一档。
+                                lastNeedLowFixAt = __t;
+                                needLowPath = true;
+                                final int fw = streamW > 0 ? streamW : 0;
+                                Log.w(TAG, "重建也没救回来 → 判定这一档对本机太大（" + fw + " 宽）→ 报服务端降档 + 重新选路");
+                                // 设备多样（AGENTS §1）：这条硬证据只进这台设备的档案（device-profiles），
+                                // 不写 product.config.json、不影响别的设备。
+                                Thread hb = new Thread(new Runnable() {
+                                    @Override public void run() {
+                                        try {
+                                            String u = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                                            httpPostBody(u, "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false" + screenAspectJson()
+                                                    + ",\"decodeFail\":true,\"failW\":" + fw + "}", false);
+                                        } catch (Throwable ignored) { }
+                                    }
+                                }, "devprof-fail");
+                                hb.setDaemon(true);
+                                hb.start();
+                                // 等 2.5 秒（让上面的 POST 先落盘）再重新选路
+                                ui.postDelayed(new Runnable() {
+                                    @Override public void run() {
+                                        try { if (!isFinishing()) reconnectNow(); } catch (Throwable ignored2) { }
+                                    }
+                                }, 2500);
                             }
-                        } else { zeroPresentTicks = 0; }
+                        }
+                        // ③ WS 半死：连续 8 秒一帧都没到（120fps 时 2 秒就有 240 帧；实测出现过一次 8 秒停顿）
+                        // → 重连视频通道。限流 30 秒一次，避免"服务端本来就没画面"时自己打自己。
+                        if (noFrameTicks >= 8 && (System.currentTimeMillis() - lastVideoReconnectAt) > 30000L && !pickInFlight) {
+                            noFrameTicks = 0;
+                            lastVideoReconnectAt = System.currentTimeMillis();
+                            Surface __s = surfaceView == null ? null : surfaceView.getHolder().getSurface();
+                            if (__s != null && __s.isValid()) {
+                                Log.w(TAG, "12 秒无任何视频帧（WS 半死？）→ 重连视频通道（不重建解码器）");
+                                try { connectVideo(__s, chosenStream == 2 ? 2 : 1, chosenCodec != null ? chosenCodec : wantCodec); } catch (Throwable ignored7) { }
+                            }
+                        }
                     } catch (Throwable ignored5) { }
                     Log.i(TAG, String.format(java.util.Locale.US,
-                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d rebuild=%d sz=%dx%d",
+                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d rebuild=%d freeze=%d sz=%dx%d cur=%d,%d/%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
-                            thisSecGap / 1000000L, arrJank, d.pendingOut, d.backlogWaits, d.rebuilds, d.width, d.height));
+                            thisSecGap / 1000000L, arrJank, d.pendingOut, d.backlogWaits, d.rebuilds, d.freezeCount, d.width, d.height,
+                            // 2026-11-23（光标对位验证用）：最近一次 /ws-exp 的采集坐标 + 采集坐标系。
+                            // 有这行才能把"服务端说光标在哪"和"屏幕上箭头画在哪"对齐来看，不用猜。
+                            (int) cursorCx, (int) cursorCy, capW, capH));
                     // 记进"最近 5 秒"环形表（给 ABR 上报用）
                     hSecGapMs[hSecIdx] = (int) (thisSecGap / 1000000L);
                     hSecIdx = (hSecIdx + 1) % hSecGapMs.length;
@@ -2828,6 +3022,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private final Surface surface;
         private MediaCodec codec;
         private String mime = "";
+        private volatile String codecName = "";   // 实际用的解码器实现名（软/硬件是画质差异的关键，必须能看见）
         private int width, height;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private volatile boolean released = false;
@@ -2853,6 +3048,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private volatile long lastOutNs = 0;
         private volatile double decEmaMs = 0, presEmaMs = 0;
         private volatile int rebuilds = 0;    // 解码器重建次数（换档/换 codec 会重建，期间无帧）
+        // 2026-11-23（P0：codec 级重建）：想"原地重建"就必须能自己复原配置 ——
+        // 所以把最近一次 init（kind + hvcC/avcC 描述）留着，冻结时不必等 WS 再发一次 init。
+        private String lastKind = "";
+        private byte[] lastDesc = null;
+        private volatile long graceUntilNs = 0;   // 新 codec 的起步宽限（在等首帧，别当冻结）
+        private volatile int freezeCount = 0;     // 累计冻结次数（HUD/日志可读）
+        // 仅测试用：让 drain() 停止取输出（模拟"输出缓冲被卡住"的现场），rebuild() 会清掉它
+        private volatile boolean simFreeze = false;
         // 最近一次 stats() 算出的数字，给 statsTick 打一行 ASCII 日志用
         // （logcat 里中文/换行都不好解析，机器读的那行必须只有 ASCII）。
         volatile double lastPresentFps = 0, lastDecodeFps = 0, lastDropFps = 0;
@@ -2863,6 +3066,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         synchronized void onInit(String kind, byte[] description, int w, int h) {
             if (released) return;
+            // 2026-11-23：留下最近一次 init —— 冻结时 rebuild() 用它自行复原，不必等 WS 重发 init
+            lastKind = kind;
+            lastDesc = description;
             boolean hevc = "hevc".equalsIgnoreCase(kind);
             String wantMime = hevc ? "video/hevc" : "video/avc";
             // 同一格式且尺寸没变：保持现有解码器，只重置关键帧守卫
@@ -2874,9 +3080,24 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             boolean codecWasPresent = codec != null;
             releaseCodec();
             if (codecWasPresent) rebuilds++;   // 换档/换 codec：重建期间是无帧的，HUD 要能看见
+            startCodec(kind, description, w, h, wantMime);
+        }
+
+        /**
+         * 2026-11-23（P0：codec 级重建 · 交接文档第 1 项）：
+         * 把 configure/start/回调整段抽出来，让「首次 init」与「冻结后原地重建」走**同一条**代码路径
+         * （两份副本迟早会漂移）。只碰 codec，不动 Surface / Activity / WS。
+         */
+        private synchronized void startCodec(String kind, byte[] description, int w, int h, String wantMime) {
+            boolean hevc = "hevc".equalsIgnoreCase(kind);
             width = Math.max(16, w);
             height = Math.max(16, h);
             mime = wantMime;
+            // 重建时旧的队列/计数必须清零，否则 backlog 一上来就"停喂等关键帧"，画面起不来
+            pendingOut = 0; backlogOn = false; needKey = true;
+            lastInNs = 0; lastOutNs = 0; lastPresentNs = 0;
+            gapMaxNs = 0; gapJank = 0;
+            graceUntilNs = System.nanoTime() + 3_000_000_000L;   // 等首帧的宽限，别把"还没出第一帧"当冻结
             try {
                 MediaFormat fmt = MediaFormat.createVideoFormat(wantMime, width, height);
                 if (description != null && description.length > 0) {
@@ -2909,7 +3130,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         else fmt.setByteBuffer("csd-0", ByteBuffer.wrap(description));   // 拆不出来就退回原样，别更糟
                     }
                 }
-                codec = MediaCodec.createDecoderByType(wantMime);
+                // 2026-11-23（实测事故）：2354x1470@120 present 只有 2~4fps、drop 116/s、backlog 12 ——
+                // `createDecoderByType` 在这台手机上选到了**软解**，软解扛不住这个尺寸。
+                // 显式优先硬件解码器（排除 c2.android.* / OMX.google.* / 名字带 software/sw 的）。
+                String hwName = pickHwDecoder(wantMime);
+                codec = (hwName != null) ? MediaCodec.createByCodecName(hwName) : MediaCodec.createDecoderByType(wantMime);
+                try { codecName = hwName != null ? hwName : "default"; } catch (Throwable ignored) { }
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
                 needKey = true;
@@ -2938,7 +3164,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     }, null);
                 } catch (Throwable ignored) { }
                 Log.i(TAG, "decoder start " + wantMime + " " + width + "x" + height
-                        + " csd=" + (description == null ? 0 : description.length));
+                        + " csd=" + (description == null ? 0 : description.length)
+                        + " impl=" + codecName);
             } catch (Throwable e) {
                 Log.e(TAG, "configure failed: " + e);
                 codec = null;
@@ -2992,6 +3219,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         }
 
         private void drain(MediaCodec c) {
+            if (simFreeze) return;   // 仅测试用：模拟"输出缓冲被卡住"（见 test-action freeze）
             try {
                 for (;;) {
                     int out = c.dequeueOutputBuffer(info, 0);
@@ -3046,6 +3274,34 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     + "   累计 解 " + f + " 丢 " + d;
         }
 
+        /**
+         * 2026-11-23（P0）：**codec 级重建**。
+         *
+         * 现场（交接文档第 1 项）：`present=0 drop=110+/s backlog=12`，而且 `reconnectNow()`（重连 WS）
+         * **不恢复** —— 因为输出缓冲还捏在被 Surface 卡住的 codec 手里，重连只会再排一队新帧。
+         * 只有 `stop()/release()` 才能把它们真正还回去。
+         *
+         * 与旧的 `recreate()` 的区别：这里**保留 Surface / Activity / WS / 输入 / 光标**，
+         * 恢复时间从"整页重来 1~2 秒"降到"等下一个 IDR（GOP 2 秒内，实测 0.5 秒档）"。
+         *
+         * @return 重建后 codec 是否可用（false = 调用方该退回硬重置）
+         */
+        synchronized boolean rebuild(String why) {
+            if (released) return false;
+            if (lastKind == null || lastKind.length() == 0 || mime.length() == 0 || width <= 0) return false;
+            long t0 = System.nanoTime();
+            freezeCount++;
+            rebuilds++;
+            simFreeze = false;      // 测试用的冻结由重建自己解除（模拟"真重建能救回来"）
+            try { releaseCodec(); } catch (Throwable ignored) { }
+            startCodec(lastKind, lastDesc, width, height, mime);
+            boolean ok = codec != null;
+            Log.w(TAG, "decoder rebuild(" + why + ") " + (ok ? "ok" : "FAIL")
+                    + " " + width + "x" + height + " in " + ((System.nanoTime() - t0) / 1000000L) + "ms"
+                    + " 累计冻结=" + freezeCount + " 累计重建=" + rebuilds);
+            return ok;
+        }
+
         synchronized void release() {
             released = true;
             releaseCodec();
@@ -3058,6 +3314,40 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 try { c.stop(); } catch (Throwable ignored) { }
                 try { c.release(); } catch (Throwable ignored) { }
             }
+        }
+
+        /**
+         * 2026-11-23（实测事故 · 软解 vs 硬解）：`createDecoderByType` 只保证"有解码器"，
+         * 不保证选到**硬件**那一个。这台手机在 2354x1470@120 下 present 只有 2~4fps、drop 116/s、
+         * backlog 12（典型的软解现场）；同机 1440x900@120 却是 118fps —— 差别就是实现不同。
+         * 这里按 MediaCodecList 显式挑硬件解码器，并把它的能力范围打进日志（换设备时能一眼看出上限）。
+         */
+        private static String pickHwDecoder(String mime) {
+            try {
+                android.media.MediaCodecList list = new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS);
+                for (android.media.MediaCodecInfo ci : list.getCodecInfos()) {
+                    if (ci.isEncoder()) continue;
+                    boolean match = false;
+                    try {
+                        for (String t : ci.getSupportedTypes()) if (t != null && t.equalsIgnoreCase(mime)) { match = true; break; }
+                    } catch (Throwable ignored) { }
+                    if (!match) continue;
+                    String n = ci.getName() == null ? "" : ci.getName();
+                    String low = n.toLowerCase();
+                    if (low.startsWith("c2.android.") || low.startsWith("omx.google.")
+                            || low.contains("software") || low.endsWith(".sw")) continue;
+                    try {
+                        android.media.MediaCodecInfo.VideoCapabilities vc = ci.getCapabilitiesForType(mime).getVideoCapabilities();
+                        if (vc != null) {
+                            Log.i(TAG, "硬件解码器 " + n + "  宽度 " + vc.getSupportedWidths()
+                                    + "  高度 " + vc.getSupportedHeights());
+                        }
+                    } catch (Throwable ignored2) { }
+                    return n;
+                }
+            } catch (Throwable ignored) { }
+            Log.w(TAG, "没找到硬件解码器，退回 createDecoderByType（可能是软解）");
+            return null;
         }
 
         // AVCC（4 字节长度前缀）→ Annex-B（00 00 00 01 起始码）
