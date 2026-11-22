@@ -1,4 +1,4 @@
-// nvenc.cs —— 原生编码器（DXGI 抓帧 → GPU 缩放 NV12 → NVENC 直接编码 → 服务端 WS 协议）
+﻿// nvenc.cs —— 原生编码器（DXGI 抓帧 → GPU 缩放 NV12 → NVENC 直接编码 → 服务端 WS 协议）
 //
 // 2026-11-17（阶段 3 / 两路）：重构为**一次采集、两路编码**。
 //   - 为什么必须在一个进程里：DXGI Desktop Duplication 是**单消费者**，第二个进程再抓同一块桌面会
@@ -2014,10 +2014,16 @@ float4 ps_main(VToP i) : SV_Target
         // 否则从 30 升到 120 时会被固定成 30fps 的旧节拍卡住。
         int baseInterval = Math.Max(1, 1000 / Math.Max(1, encs[0].fps));
         var statsOn = Environment.GetEnvironmentVariable("NVENC_STATS") == "1";
+        // 2026-11-22 深夜（D：延迟分段埋点）：grab（抓帧完成）/enc（编码+发送）的 EMA，每 120 帧打一行。
+        // 目的：把"采集→编码"这一段从端到端 80ms 里拆出来（客户端已上报 到达→上屏 3~6ms、RTT 14ms）。
+        double[] latGrabEma = new double[4];
+        double[] latEncEma = new double[4];
+        long[] latN = new long[4];
 
         while (sw.Elapsed.TotalSeconds < seconds)
         {
             long loopStart = sw.ElapsedMilliseconds;
+            long loopStartTicks = sw.Elapsed.Ticks;
             // 两路 fps 可能不同：取**最快那一路**的间隔当采集节拍（多醒几次不花钱，少醒了会掉帧）
             {
                 int bi = int.MaxValue;
@@ -2064,6 +2070,7 @@ float4 ps_main(VToP i) : SV_Target
                 else Console.Error.WriteLine("grab err: " + sx.Message);
             }
             catch (Exception ex) { Console.Error.WriteLine("grab err: " + ex.Message); }
+            long latGrabTicks = sw.Elapsed.Ticks;
 
             // 2026-11-20【无帧看门狗】：显示器休眠 / 锁屏 / 独占全屏 / 换显卡时，
             // TryAcquireNextFrame 会永远返回 WAIT_TIMEOUT（不是 ACCESS_LOST），于是我们一直重编上一帧：
@@ -2132,8 +2139,20 @@ float4 ps_main(VToP i) : SV_Target
                         // 是"又顺又卡"和"小范围花屏"的主因。按需关键帧（forceKeyNext）不变。
                         bool forceIdr = e.forceKeyNext || (e.frames % Math.Max(1, e.fps * GOP_SEC) == 0);
                         if (e.forceKeyNext) e.forceKeyNext = false;
+                        long latE0 = sw.Elapsed.Ticks;
                         byte[] annexb = e.Encode(forceIdr, ts);
                         if (annexb != null) EmitFrame(e, annexb, ts);
+                        long latE1 = sw.Elapsed.Ticks;
+                        int latIdx = Math.Min(3, Math.Max(0, e.idx));
+                        double latGrabMs = (latGrabTicks - loopStartTicks) / 10000.0;   // loopStart→抓帧完成
+                        double latEncMs = (latE1 - latE0) / 10000.0;                     // 编码+发送
+                        latN[latIdx]++;
+                        latGrabEma[latIdx] = latGrabEma[latIdx] * 0.95 + latGrabMs * 0.05;
+                        latEncEma[latIdx] = latEncEma[latIdx] * 0.95 + latEncMs * 0.05;
+                        if (latN[latIdx] % 120 == 0)
+                        {
+                            Console.Error.WriteLine("[lat] s" + e.idx + " grab=" + latGrabEma[latIdx].ToString("F1") + "ms enc=" + latEncEma[latIdx].ToString("F1") + "ms");
+                        }
                     }
                     // 双路：两条流都拿到参数集后，发一次合并 init。
                     // 2026-11-19：H.264 没有 VPS（参数集只有 SPS/PPS），不能再要求 vps != null，
