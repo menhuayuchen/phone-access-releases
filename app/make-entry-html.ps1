@@ -2,8 +2,13 @@
 #
 # 背景（2026-11-09 用户反馈）：安装完成后安装器会
 #   ① 打开图片查看器看二维码  ② 打开记事本看网址  ③ 兜底打开资源管理器
-# 客户一次看到好几个窗口，乱且不好看。这里把它们合并成一个本地 HTML 页面，
+#   客户一次看到好几个窗口，乱且不好看。这里把它们合并成一个本地 HTML 页面，
 # 用默认浏览器打开一次就够了：二维码、网址、机器码、接下来要做的三步都在同一页里。
+#
+# 2026-11-22 用户要求：
+#   · 把「开 HTTPS 的方法」写进这一页（很重要：http 只能 5fps 低频画面），
+#     后台地址给清楚、可复制、醒目；
+#   · 带密钥的入口网址也加「复制」按钮。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File make-entry-html.ps1 `
@@ -67,6 +72,8 @@ try {
 
 if (-not $OutPath) { $OutPath = Join-Path $InstallRoot '手机入口.html' }
 
+$tsAdminUrl = 'https://login.tailscale.com/admin/dns'
+
 $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine('<!DOCTYPE html>')
 [void]$sb.AppendLine('<html lang="zh-CN"><head><meta charset="utf-8">')
@@ -89,6 +96,18 @@ h1{font-size:22px;margin:0 0 4px}
 .url{display:block;background:#0f1116;border:1px solid var(--line);border-radius:8px;padding:9px 11px;
      margin-bottom:8px;font:12.5px/1.5 ui-monospace,Consolas,monospace;color:#cfe9e4;word-break:break-all;text-decoration:none}
 .url:hover{border-color:var(--accent)}
+.urlrow{display:flex;gap:8px;align-items:stretch;margin-bottom:8px}
+.urlrow .url{flex:1;margin-bottom:0}
+.copy{flex:0 0 auto;background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:0 14px;
+      font:600 12.5px/2.4 "Microsoft YaHei UI",system-ui,sans-serif;cursor:pointer}
+.copy:hover{filter:brightness(1.12)}
+.copy:active{transform:translateY(1px)}
+.hot{border-color:#7a5a12;background:linear-gradient(180deg,rgba(255,180,84,.10),rgba(255,180,84,.03));
+     box-shadow:0 0 0 1px rgba(255,180,84,.25),0 10px 30px -18px rgba(255,180,84,.55)}
+.hot h2{color:#ffc061}
+.hot .imp{color:#ffd9a0;font-weight:700}
+.step{margin:0 0 10px}
+.step b{color:#fff}
 ol{margin:0;padding-left:20px}
 ol li{margin-bottom:9px}
 .badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;border:1px solid}
@@ -115,23 +134,40 @@ if ($qrB64) {
 [void]$sb.AppendLine('<div class="urlbox">')
 if ($urls.Count -gt 0) {
     foreach ($u in $urls) {
-        [void]$sb.AppendLine('<a class="url" href="' + (HtmlEnc $u) + '" target="_blank" rel="noreferrer">' + (HtmlEnc $u) + '</a>')
+        [void]$sb.AppendLine('<div class="urlrow"><a class="url" href="' + (HtmlEnc $u) + '" target="_blank" rel="noreferrer">' +
+            (HtmlEnc $u) + '</a><button class="copy" data-copy="' + (HtmlEnc $u) + '" onclick="cp(this)">复制</button></div>')
     }
-    [void]$sb.AppendLine('<div class="tip">点上面的地址也能打开（电脑上先试试，能打开说明服务正常）。地址里带密钥，别截图发给别人。</div>')
+    [void]$sb.AppendLine('<div class="tip">点地址可以直接打开（电脑上先试，能打开说明服务正常）。<b>地址里带密钥，别截图发给别人。</b></div>')
 } else {
     [void]$sb.AppendLine('<div class="tip">入口文件还没生成。等几秒，或双击桌面「轻屏」文件夹里的「手机入口」重新生成。</div>')
 }
 [void]$sb.AppendLine('</div></div></div>')
 
-# --- 卡片 2：接下来要做的三步 ---
-[void]$sb.AppendLine('<div class="card"><h2>② 还要做这三件事</h2><ol>')
+# --- 卡片 2：先开 HTTPS（很重要；http 只有低频画面）---
+[void]$sb.AppendLine('<div class="card hot"><h2>② 先开 HTTPS（很重要，不做只有低频画面）</h2>')
+[void]$sb.AppendLine('<div class="step"><span class="imp">为什么必须开：</span>手机用 <b>http</b> 地址打开时，浏览器不给 WebCodecs，' +
+    '只能走 <b>5 帧/秒的低频画面</b>（声音也只能用兼容模式）；只有 <b>https</b> 地址才有高清、流畅、能开声音。' +
+    '这台电脑已经装好 Tailscale，HTTPS 只差在后台点一下（每个账号一次）。</div>')
+[void]$sb.AppendLine('<div class="step"><b>第 1 步</b>：复制下面这个后台地址，在浏览器打开；用<b>和电脑同一个 Tailscale 账号</b>登录 →' +
+    ' 左侧 <b>DNS</b> → 找到 <b>HTTPS Certificates</b> → 点 <b>Enable HTTPS</b>。</div>')
+[void]$sb.AppendLine('<div class="urlrow"><a class="url" href="' + $tsAdminUrl + '" target="_blank" rel="noreferrer">' +
+    $tsAdminUrl + '</a><button class="copy" data-copy="' + $tsAdminUrl + '" onclick="cp(this)">复制</button></div>')
+[void]$sb.AppendLine('<div class="step"><b>第 2 步</b>：回到本机打开轻屏网页 →「设置」→「网络」→ 点 <b>「一键开启远程 HTTPS」</b>，等十几秒。' +
+    '（若提示证书还没就绪，等 1~2 分钟再点一次。）</div>')
+[void]$sb.AppendLine('<div class="step"><b>第 3 步</b>：把上面第①张卡片里 <b>https://…ts.net</b> 开头的地址复制到手机打开，' +
+    '确认顶栏显示「高清」而不是「低频画面」。</div>')
+[void]$sb.AppendLine('<div class="tip">证书由 Tailscale 自动签发，<b>手机不用装任何证书</b>；' +
+    '以后换电脑/换账号才需要重做一次。</div></div>')
+
+# --- 卡片 3：接下来要做的三步 ---
+[void]$sb.AppendLine('<div class="card"><h2>③ 还要做这三件事</h2><ol>')
 [void]$sb.AppendLine('<li>手机上装 <b>Tailscale</b> 并登录<b>同一个账号</b>（不装的话手机连不上这台电脑）。</li>')
 [void]$sb.AppendLine('<li>关掉电脑自动睡眠：<b>设置 → 系统 → 电源 → 屏幕和睡眠</b>，两个都选「从不」。否则电脑睡了手机就连不上。</li>')
-[void]$sb.AppendLine('<li>用手机扫上面的二维码，确认<b>能看到画面、点得动、能打字</b>。然后<b>重启一次电脑</b>，再连一次——重启后还能连，才算真的装好。</li>')
+[void]$sb.AppendLine('<li>用手机扫上面的二维码（或复制 https 地址），确认<b>能看到画面、点得动、能打字</b>；再把它<b>「添加到主屏幕」</b>，以后像 App 一样点开。然后<b>重启一次电脑</b>，再连一次——重启后还能连，才算真的装好。</li>')
 [void]$sb.AppendLine('</ol></div>')
 
-# --- 卡片 3：许可证 ---
-[void]$sb.AppendLine('<div class="card"><h2>③ 授权</h2>')
+# --- 卡片 4：许可证 ---
+[void]$sb.AppendLine('<div class="card"><h2>④ 授权</h2>')
 if ($licenseOk) {
     $who = if ($licenseName) { '（' + (HtmlEnc $licenseName) + '）' } else { '' }
     [void]$sb.AppendLine('<span class="badge ok">已授权' + $who + '</span>')
@@ -150,11 +186,31 @@ if ($licenseOk) {
 }
 [void]$sb.AppendLine('</div>')
 
-# --- 卡片 4：出问题怎么办 ---
+# --- 卡片 5：出问题怎么办 ---
 [void]$sb.AppendLine('<div class="card"><h2>出问题怎么办</h2><div class="tip">双击桌面「轻屏」文件夹里的「<b>自查</b>」，' +
     '它会生成一份报告，把这个报告文件发给卖家即可。桌面「轻屏」文件夹里还有：启动 / 停止 / 手机入口 / 离线模式。</div></div>')
 
 [void]$sb.AppendLine('<div class="foot">本页面可以直接关掉。以后要再看一遍：双击桌面「轻屏」文件夹里的「手机入口」。</div>')
+
+# 复制按钮（本地文件打开时 navigator.clipboard 常不可用 → 必须留 execCommand 兜底）
+[void]$sb.AppendLine('<script>')
+[void]$sb.AppendLine('function cp(btn){')
+[void]$sb.AppendLine('  var t = btn.getAttribute("data-copy") || "";')
+[void]$sb.AppendLine('  var old = btn.textContent;')
+[void]$sb.AppendLine('  function done(){ btn.textContent = "已复制"; setTimeout(function(){ btn.textContent = old; }, 1200); }')
+[void]$sb.AppendLine('  function fallback(){')
+[void]$sb.AppendLine('    var ta = document.createElement("textarea");')
+[void]$sb.AppendLine('    ta.value = t; ta.style.position = "fixed"; ta.style.top = "0"; ta.style.left = "0"; ta.style.opacity = "0";')
+[void]$sb.AppendLine('    document.body.appendChild(ta); ta.focus(); ta.select();')
+[void]$sb.AppendLine('    try { document.execCommand("copy"); done(); } catch(e) { alert("复制失败，请手动选中文本复制"); }')
+[void]$sb.AppendLine('    document.body.removeChild(ta);')
+[void]$sb.AppendLine('  }')
+[void]$sb.AppendLine('  if (!t) return;')
+[void]$sb.AppendLine('  try { if (navigator.clipboard) { navigator.clipboard.writeText(t).then(done, fallback); return; } } catch(e) { }')
+[void]$sb.AppendLine('  fallback();')
+[void]$sb.AppendLine('}')
+[void]$sb.AppendLine('</script>')
+
 [void]$sb.AppendLine('</div></body></html>')
 
 try {

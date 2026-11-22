@@ -608,7 +608,7 @@ body.ha-right #paHandle {
   <div class="paGrid">
     <button id="mCrisp">清晰</button>
     <button id="mSmooth">流畅</button>
-    <button id="srcBtn" title="选择显示来源">全部屏幕</button>
+    <button id="srcBtn" title="播放来源：全部屏幕（点这里切换屏幕/窗口）">播放来源</button>
     <button id="deskBtn" title="最小化所有窗口，露出桌面">桌面</button>
     <button id="cmdBtn">命令</button>
     <!-- 2026-11-21：游戏适配 —— 相对鼠标（3D 视角）。开启后拖动=转动视角（走真光标的相对位移），
@@ -1328,7 +1328,10 @@ function syncSrcBtn() {
   let t = o ? o.textContent : '全部屏幕';
   t = String(t).replace(/^窗口：/, '');
   if (t.length > 12) t = t.slice(0, 11) + '…';
-  srcBtn.textContent = t;
+  // 2026-11-22 用户要求：菜单里这一项统一叫「播放来源」（它是个入口，不是当前状态）。
+  // 当前在播什么放进 title，并保留原来的省略长度（手机菜单一行放不下长名字）。
+  srcBtn.textContent = '播放来源';
+  try { srcBtn.title = '播放来源：' + t + '（点这里切换屏幕/窗口）'; } catch (e) { }
 }
 
 async function loadSources(force) {
