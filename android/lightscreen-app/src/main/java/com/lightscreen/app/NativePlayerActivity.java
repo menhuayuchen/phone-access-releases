@@ -1,6 +1,8 @@
 package com.lightscreen.app;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -36,6 +38,7 @@ import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import android.util.Base64;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
@@ -91,6 +94,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile long cursorAt = 0;
     private volatile boolean cursorRunning = false;
     private volatile boolean cursorLogged = false;
+    // 2026-11-22（P0·真光标同源移植）：/ws-exp 推 {t:"cur",x,y,s,img(base64 PNG)}，与网页版同图。
+    private WsClient expWs;
+    private final java.util.Map<String, Bitmap> cursorImgs = new java.util.HashMap<String, Bitmap>();
+    private volatile String cursorShape = "arrow";
     private LinearLayout bar;
     private TextView hud;
     private TextView handle;   // 2026-11-18：边缘把手（点它才弹出工具排，平时几乎不挡画面）
@@ -310,7 +317,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         buildSheet(root);   // 2026-11-18：更多抽屉（网页版 #paSheet 的移植）
         applyImmersive();
         startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
-        startCursorPoll();   // 2026-11-22（P0）：真光标轮询（/cursor）
+        startCursorStream();   // 2026-11-22（P0）：真光标走 /ws-exp（与网页版同一图源）
         fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
 
         // 触摸 → 服务端输入通道
@@ -2039,6 +2046,36 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         return "{\"t\":\"move\",\"x\":" + mapX(vx) + ",\"y\":" + mapY(vy) + "}";
     }
 
+    // 2026-11-22（P0·真光标同源移植）：订阅 /ws-exp 的 {t:"cur"}，图片与网页版完全一致（含形状切换）。
+    private void startCursorStream() {
+        try {
+            String url = joinWs(base, "/ws-exp") + "?k=" + enc(key) + "&client=" + enc(client);
+            expWs = new WsClient(url, new WsClient.Listener() {
+                @Override public void onOpen() { try { Log.i(TAG, "exp ws open"); } catch (Throwable ignored) { } }
+                @Override public void onText(String s) {
+                    try {
+                        org.json.JSONObject j = new org.json.JSONObject(s);
+                        if (!"cur".equals(j.optString("t"))) return;
+                        double x = j.optDouble("x", -1), y = j.optDouble("y", -1);
+                        if (x < 0 || y < 0) return;
+                        cursorCx = (float) x; cursorCy = (float) y; cursorAt = System.currentTimeMillis();
+                        String sh = j.optString("s", "arrow");
+                        if (sh != null && sh.length() > 0) cursorShape = sh;
+                        String img = j.optString("img", "");
+                        if (img != null && img.length() > 64 && !cursorImgs.containsKey(cursorShape)) {
+                            byte[] b = Base64.decode(img, Base64.DEFAULT);
+                            Bitmap bm = BitmapFactory.decodeByteArray(b, 0, b.length);
+                            if (bm != null) cursorImgs.put(cursorShape, bm);
+                        }
+                    } catch (Throwable ignored) { }
+                }
+                @Override public void onBinary(byte[] p) { }
+                @Override public void onClose(String why) { try { Log.i(TAG, "exp ws close: " + why); } catch (Throwable ignored) { } }
+            });
+            expWs.start();
+        } catch (Throwable e) { try { Log.e(TAG, "exp ws fail: " + e); } catch (Throwable ignored) { } }
+    }
+
     // 2026-11-22（P0·真光标）：每 100ms 问一次服务端光标位置（采集坐标），交给 CursorOverlay 画。
     private void startCursorPoll() {
         if (cursorRunning) return;
@@ -2102,18 +2139,17 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 float offX = svLoc[0] - ovLoc[0], offY = svLoc[1] - ovLoc[1];
                 float x = (cx - px) * viewScale + px + viewTx + offX;
                 float y = (cy - py) * viewScale + py + viewTy + offY;
-                float s = dp(9);
-                path.reset();
-                path.moveTo(x, y);
-                path.lineTo(x, y + s * 1.6f);
-                path.lineTo(x + s * 0.42f, y + s * 1.22f);
-                path.lineTo(x + s * 0.95f, y + s * 1.5f);
-                path.lineTo(x + s * 1.2f, y + s * 1.28f);
-                path.lineTo(x + s * 0.66f, y + s * 0.98f);
-                path.lineTo(x + s * 1.15f, y + s * 0.9f);
-                path.close();
-                canvas.drawPath(path, pStroke);
-                canvas.drawPath(path, pFill);
+                Bitmap bm = cursorImgs.get(cursorShape);
+                if (bm == null) bm = cursorImgs.get("arrow");
+                if (bm != null) {
+                    // 图片是 Windows 真实光标（与网页版同源）；左上角对准位置
+                    canvas.drawBitmap(bm, x, y, null);
+                } else {
+                    // 图还没到：画一个小圆点兜底（不再手绘箭头）
+                    pFill.setColor(0xFFFFFFFF);
+                    canvas.drawCircle(x, y, dp(3), pStroke);
+                    canvas.drawCircle(x, y, dp(3), pFill);
+                }
             } catch (Throwable ignored) { }
             postInvalidateOnAnimation();
         }
