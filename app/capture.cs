@@ -1004,6 +1004,15 @@ static string intervalFile;          // server-written fps cap, so the link can 
             RunPipelineDxgi(screen, outW, outH);
             return;
         }
+        // 2026-11-22 深夜（用户批准）：GDI 兜底时的成本主要是"整屏 BitBlt"（4K 约 30ms/帧），
+        // 输出再大只会多花 JPEG 时间。所以 GDI 路径下把输出宽度封顶 1920（源 ≥3200 时才动），
+        // 保证兜底期间帧率不崩；DXGI 恢复后自动回到正常宽度。
+        if (screen.Width >= 3200 && outW > 1920)
+        {
+            int newH = Math.Max(2, (int)Math.Round((double)outH * 1920 / outW));
+            Log("GDI 兜底：源 " + screen.Width + "x" + screen.Height + " 太大，输出封顶 1920x" + newH);
+            outW = 1920; outH = newH;
+        }
         Bitmap[] src = new Bitmap[2];
         Graphics[] gsrc = new Graphics[2];
         for (int i = 0; i < 2; i++)
