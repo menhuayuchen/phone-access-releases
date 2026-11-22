@@ -5830,7 +5830,8 @@ function attachH264Ws(server, key) {
         if (s.indexOf('"in"') < 0) return;
         const m = JSON.parse(s);
         if (!m || m.t !== 'in') return;
-        const evs = Array.isArray(m.ev) ? m.ev : [];        const __bw = ++INPUT_BATCH;
+        const evs = Array.isArray(m.ev) ? m.ev : [];
+        const __bw = ++INPUT_BATCH;
         touchProbeMark();
         for (const ev of evs) { try { input.send(ev); } catch (e) { } inputNote(ev, 'ws', __bw); try { if (ev && ev.t === 'key') INPUT_STATS.key++; else if (ev && ev.t === 'mm') INPUT_STATS.mm++; else if (ev && ev.t === 'move') INPUT_STATS.move++; } catch (e2) { } }
         INPUT_STATS.ws += evs.length;
@@ -7440,7 +7441,16 @@ async function tailscaleSummary() {
     hint: '',
     error: String(t.error || '')
   };
-  if (!t.installed) {
+  // 2026-11-22：服务端巡检（autostart.ps1 每 2 分钟跑一次）发现的 Tailscale 问题并进来，
+  // 手机上的「网络 / Tailscale」面板就能看到服务端判断，而不只是页面实时探测。
+  try {
+    const af = join(HERE, 'tailscale-alert.json');
+    const txt = readFileSync(af, 'utf8').replace(/^\uFEFF/, '');
+    const aj = JSON.parse(txt);
+    if (aj && aj.code) {
+      out.gateAlert = { code: String(aj.code), msg: String(aj.msg || ''), at: String(aj.at || '') };
+    }
+  } catch { }  if (!t.installed) {
     out.hint = '这台电脑还没装 Tailscale。点下面的「安装 Tailscale」，装完用手机同一个账号登录。';
     return out;
   }
@@ -7492,6 +7502,10 @@ async function tailscaleSummary() {
   out.onlinePeers = peers.filter((p) => p.online).length;
   out.peers = peers.slice(0, 8);
   out.health = (Array.isArray(j.Health) ? j.Health : []).map(String).filter(Boolean).slice(0, 3);
+  // 2026-11-22：巡检告警必须放在这次赋值**之后**（上面的赋值会覆盖 out.health）
+  if (out.gateAlert && out.gateAlert.code) {
+    out.health.push('服务端巡检（每 2 分钟）：' + (out.gateAlert.msg || out.gateAlert.code) + '（' + String(out.gateAlert.at || '').replace('T', ' ').slice(0, 19) + '）');
+  }
   if (out.backendState === 'NeedsLogin') out.hint = 'Tailscale 已安装但还没登录。打开 Tailscale 点「Log in」，用手机同一个账号。';
   else if (out.backendState === 'Stopped') out.hint = 'Tailscale 服务已停止。打开 Tailscale 让它恢复运行。';
   else if (!out.running) out.hint = 'Tailscale 状态异常（' + (out.backendState || '未知') + '）。打开 Tailscale 看看，或重启一次。';
@@ -8450,7 +8464,15 @@ async function handler(req, res) {
         + ' mode=' + sourceState.mode + ' raw=' + (rawStamp ? ((Date.now() - rawStamp) / 1000).toFixed(1) : -1)
         + ' blk=' + st.blocked + ' blkage=' + st.ageMs + ' uq=' + uqField + fgField
         + ' rtc=' + JSON.stringify(rtc.stats()) + ' input=' + JSON.stringify(inForOut)
-        + ' pv=' + PAGE_VER + ' pid=' + process.pid);
+        + ' pv=' + PAGE_VER + ' pid=' + process.pid
+      // 2026-11-22：Tailscale 巡检状态（ok / 具体问题码），诊断时一眼看到
+      + ' ts=' + (function () {
+        try {
+          const txt = readFileSync(join(HERE, 'tailscale-alert.json'), 'utf8').replace(/^\uFEFF/, '');
+          const j = JSON.parse(txt);
+          return String((j && j.code) || 'ok');
+        } catch (e) { return 'ok'; }
+      })());
     return;
   }
 
