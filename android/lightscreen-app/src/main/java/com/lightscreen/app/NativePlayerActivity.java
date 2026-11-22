@@ -1713,7 +1713,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             } catch (Throwable ignored) { }
             if (sw < 200) return out;
             int hz = panelMaxHz();
-            int fps = tierFpsForHz(hz);
+            // 2026-11-23（实测约束 · 别急着放开成 120）：本机 2354x1470@**120** 只能稳 ~90 秒，
+            // 之后视频 WS 会断一次（present=0、wsDrops 只有 15、编码器 enc=2.1ms 正常、客户端 backlog 2~3 干净），
+            // 服务端随即连降两档（1920→1600）。同一台机器 2354x1470@**60** 压了 10 分钟：
+            // 上屏最低 56.9 / 平均 60.6fps、**drop 恒 0**、0 重建 0 冻结 0 换档。
+            // 所以先按 90 档走（比 60 顺、带宽只要 0.12bpp×90 = 37M 上限，还有余量）；
+            // 等查清 120 断流根因（上游编码器重启？发送队列 96KB？Tailscale 吞吐？）再放开。
+            int fps = Math.min(tierFpsForHz(hz), 90);
             if (cap[1] > 0 && fps > cap[1]) fps = cap[1];                  // 服务端上限
             int kbps = cap[2] > 0 ? Math.min(cap[2], 50000) : 50000;       // AGENTS R1：客户端码率上限 50M
             String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
