@@ -995,6 +995,58 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) { }
     }
 
+    /** 2026-11-22 深夜（真机实测结论）：轻屏 App 的 WebView 会把鼠标滚轮（ACTION_SCROLL）**吞掉** ——
+     *  内核层能抓到 1616 条 REL_WHEEL，页面里的 DOM wheel 事件却恒为 0；
+     *  同一个页面用手机 Chrome 打开则完全正常（wh.ev 11→14）。
+     *  所以在这里（Activity.dispatchGenericMotionEvent，早于 View 树）先截住 ACTION_SCROLL，
+     *  直接通过 JS 桥交给页面走它自己的滚轮通路。只对 SOURCE_MOUSE 生效，其它指针/触控不受影响。 */
+    /** 2026-11-22 深夜（真机定案）：App 的 WebView 会吞掉 ACTION_SCROLL ——
+     *  内核层 1616 条 REL_WHEEL，页面 DOM wheel 恒为 0；同一页面用手机 Chrome 打开则正常（wh.ev 11→14）。
+     *  Activity.dispatchGenericMotionEvent 也收不到（事件先到 View 树、被 WebView 消费），
+     *  所以必须继承 WebView，在它自己的 onGenericMotionEvent 里截住再经 JS 桥转给页面。 */
+    static class PaWebView extends android.webkit.WebView {
+        interface WheelSink { void onWheel(int d); }
+        private WheelSink sink;
+        private float acc = 0;
+        PaWebView(android.content.Context c) { super(c); }
+        void setWheelSink(WheelSink s) { sink = s; }
+        @Override
+        public boolean onGenericMotionEvent(android.view.MotionEvent ev) {
+            try {
+                android.util.Log.d("LSIN", "gm act=" + (ev == null ? -1 : ev.getAction()) + " src=" + (ev == null ? -1 : ev.getSource()));
+            } catch (Throwable ignored) { }
+            try {
+                if (ev != null && (ev.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                        && ev.getAction() == android.view.MotionEvent.ACTION_SCROLL) {
+                    float v = ev.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
+                    if (v != 0f) {
+                        acc += v;                        // 安卓：正 = 向下
+                        int steps = (int) acc;           // 一格 = 1.0
+                        if (steps != 0) {
+                            acc -= steps;
+                            if (sink != null) sink.onWheel(-steps);   // 页面/后端约定：d>0 = 向上
+                            android.util.Log.d("LSIN", "wheel v=" + v + " steps=" + steps);
+                        }
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) { }
+            return super.onGenericMotionEvent(ev);
+        }
+    }
+
+    private void injectWheel(int d) {
+        try {
+            if (web == null) return;
+            String js = "(function(){try{if(window.__paWheelFromApp)window.__paWheelFromApp(" + d + ");}catch(e){}})()";
+            web.evaluateJavascript(js, null);
+        } catch (Throwable ignored) { }
+    }
+
+    private float apkWheelAcc = 0;
+    private float capWheelAcc = 0;
+
+
     /** 只在游戏鼠标开着时才吃鼠标事件；关闭时完全交回系统（不影响正常点击/悬停）。 */
     @Override
     public boolean onGenericMotionEvent(android.view.MotionEvent ev) {
@@ -1130,7 +1182,12 @@ public class MainActivity extends Activity {
     private void attachWebView() {
         if (web != null) return;
         try {
-            web = new WebView(this);
+            web = new PaWebView(this);
+            try {
+                ((PaWebView) web).setWheelSink(new PaWebView.WheelSink() {
+                    @Override public void onWheel(int d) { injectWheel(d); }
+                });
+            } catch (Throwable ignored) { }
             web.setBackgroundColor(Color.BLACK);
             web.addJavascriptInterface(new AppBridge(), "paAppBridge");
             // 2026-11-21（用户实测：**安卓指针到屏幕边缘就卡住不再产生移动事件** → 游戏里也跟着停）：
@@ -1142,6 +1199,23 @@ public class MainActivity extends Activity {
                         try {
                             if (!rawMouseOn) return false;
                             int act = ev.getAction();
+                            // 2026-11-22 深夜（真机定案）：游戏模式开了**原生指针捕获**后，
+                            // 所有鼠标事件都改走这个回调（Activity/WebView 的 generic motion 一次都不触发，
+                            // logcat 里 0 条），而这里原来只处理移动/按键 → **滚轮被静默丢弃**。
+                            // 这就是"手机上滚轮不生效"的真正原因（同一页面用 Chrome 打开正常）。
+                            if (act == android.view.MotionEvent.ACTION_SCROLL) {
+                                float sv = ev.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
+                                if (sv != 0f) {
+                                    capWheelAcc += sv;                 // 安卓：正 = 向下
+                                    int stp = (int) capWheelAcc;
+                                    if (stp != 0) {
+                                        capWheelAcc -= stp;
+                                        injectWheel(-stp);             // 页面/后端约定：d>0 = 向上
+                                        android.util.Log.d("LSIN", "capWheel v=" + sv + " steps=" + stp);
+                                    }
+                                    return true;
+                                }
+                            }
                             if (act == android.view.MotionEvent.ACTION_MOVE
                                     || act == android.view.MotionEvent.ACTION_HOVER_MOVE) {
                                 float dx = ev.getAxisValue(android.view.MotionEvent.AXIS_RELATIVE_X);

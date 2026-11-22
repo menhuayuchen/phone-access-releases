@@ -718,7 +718,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-22.04';
+  const PA_PAGE_VER = '2026-11-22.07';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5693,6 +5693,15 @@ function ws264Diag() {
           return o;
         } catch (e) { return null; }
       })(),
+      // 2026-11-22 深夜：滚轮诊断（收到几次 / 发出几次 / 最后一次 deltaY+deltaMode / 因控制关而丢弃的次数）
+      wh: (function () {
+        try {
+          var w = window.__paWheelStat || {};
+          var o = { ev: w.ev | 0, sent: w.sent | 0, dy: w.dy | 0, dm: w.dm | 0, noc: w.noc | 0, ctl: (state.control ? 1 : 0) };
+          window.__paWheelStat = { ev: 0, sent: 0, dy: 0, dm: 0, noc: 0, ctl: 0, t: 0 };
+          return o;
+        } catch (e) { return null; }
+      })(),
       ua: navigator.userAgent
     });
     fetch('/wc264-diag?k=' + encodeURIComponent(KEY), { method: 'POST', headers: { 'content-type': 'application/json' }, body: body, cache: 'no-store' })
@@ -8201,10 +8210,27 @@ let wheelAcc = 0;
 // 游戏模式会 requestPointerLock()，指针锁定后 wheel 事件派发到 document、不再冒泡到 overlay，
 // 于是"游戏里滚轮没反应"。改成 document 捕获阶段监听：锁定/非锁定都能收到，
 // 且 preventDefault 依然能挡住页面自身滚动/下拉刷新。
+window.__paWheelStat = { ev: 0, sent: 0, dy: 0, dm: 0, noc: 0, t: 0 };
 function onWheelAny(e) {
   if (e && e.__paWheelHandled) return;      // 同一事件被多条监听拿到时只处理一次
   try { e.__paWheelHandled = true; } catch (e0) { }
-  if (!state.control) return;
+  try {
+    var W = window.__paWheelStat;
+    W.ev++; W.dy = Math.round(Number(e.deltaY) || 0); W.dm = e.deltaMode || 0; W.t = Date.now();
+    if (!state.control) W.noc++;
+  } catch (e1) { }
+  if (!state.control) {
+    // 2026-11-22 深夜：滚轮被"控制未开启"吞掉时，给一次提示（3 秒内只提示一次），
+    // 否则用户只会觉得"滚轮坏了"，根本不知道是控制没开。
+    try {
+      var _now = Date.now();
+      if (!window.__paWheelHintAt || _now - window.__paWheelHintAt > 3000) {
+        window.__paWheelHintAt = _now;
+        if (typeof keyBlockedHint === 'function') keyBlockedHint();
+      }
+    } catch (e0) { }
+    return;
+  }
   e.preventDefault();
   // 电脑浏览器：Ctrl+滚轮 = 系统缩放（与 Windows 一致）
   if (IS_DESKTOP && e.ctrlKey) {
@@ -8223,12 +8249,33 @@ function onWheelAny(e) {
   if (!steps && Math.abs(wheelAcc) >= 50) { steps = wheelAcc > 0 ? 1 : -1; }
   if (steps) {
     wheelAcc -= steps * unit;
+    try { window.__paWheelStat.sent++; } catch (e2) { }
     queue({ t: 'wheel', d: -steps });
   }
 }
 document.addEventListener('wheel', onWheelAny, { passive: false, capture: true });
 try { window.addEventListener('wheel', onWheelAny, { passive: false, capture: true }); } catch (e) { }
 try { overlay.addEventListener('wheel', onWheelAny, { passive: false, capture: true }); } catch (e) { }
+// 2026-11-22 深夜（真机实测）：App 的 WebView 会吞掉 ACTION_SCROLL（DOM wheel 恒为 0），
+// 壳在 Activity.dispatchGenericMotionEvent 里截住后用这个入口转给页面。
+// d > 0 = 向上滚（与后端约定一致，壳已经做了一次符号翻转）。
+window.__paWheelFromApp = function (d) {
+  d = Math.trunc(Number(d) || 0);
+  if (!d) return;
+  try { var W = window.__paWheelStat; W.ev++; W.src = 1; W.t = Date.now(); } catch (e0) { }
+  if (!state.control) {
+    try {
+      var _n = Date.now();
+      if (!window.__paWheelHintAt || _n - window.__paWheelHintAt > 3000) {
+        window.__paWheelHintAt = _n;
+        if (typeof keyBlockedHint === 'function') keyBlockedHint();
+      }
+    } catch (e1) { }
+    return;
+  }
+  try { window.__paWheelStat.sent++; } catch (e2) { }
+  queue({ t: 'wheel', d: d });
+};
 
 // 焦点/模式切换时清掉累积量，避免残留导致下一次滚动"跳一下"
 overlay.addEventListener('pointerdown', () => { wheelAcc = 0; }, { passive: true });
@@ -13699,7 +13746,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-22.04';
+export const PAGE_VER = '2026-11-22.07';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

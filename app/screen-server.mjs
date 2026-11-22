@@ -11516,6 +11516,8 @@ async function handler(req, res) {
           + ' disp=' + (Math.round((Number(m.dispFps) || 0) * 10) / 10)
           + ' ' + (m.useTrack ? 'track' : 'canvas') + ' gap=' + n(m.gapN) + ' pv=' + String(m.pv || '-')
           + ' mmj=' + JSON.stringify(m.mmj || null)
+          // 2026-11-22 深夜：滚轮诊断（页面收到几次/发出几次/最后一次 deltaY+deltaMode/控制关丢弃次数/控制状态）
+          + ' wh=' + JSON.stringify(m.wh || null)
           + ' lt=' + JSON.stringify(m.lt || null)
           // 2026-11-17（延迟测量）：lat=帧到达→上屏（解码+合成）；rtt=输入通道 ping/pong 往返。
           + ' lat=' + (m.lat ? ((Math.round(m.lat.p50 * 10) / 10) + '/' + (Math.round(m.lat.p90 * 10) / 10) + 'ms') : '-')
