@@ -819,11 +819,26 @@ static string intervalFile;          // server-written fps cap, so the link can 
         DateTime lastFrame = DateTime.Now;
         DateTime lastFreshAt = DateTime.Now;   // 2026-11-20：无新帧看门狗
         DateTime lastNoFrameLog = DateTime.Now; // 2026-11-22：无帧心跳的日志节流
+        DateTime lastNoPayloadLog = DateTime.Now; // 2026-11-22：从未出帧时的日志节流
 
         try
         {
             while (true)
             {
+                // 2026-11-22 深夜（UU 会话实测）：**桌面尺寸会中途变**（UU/GameViewer 把桌面切到
+                // 3840x2160 虚拟屏时）。以前只认 mode/window/width 文件变化，分辨率一变就再也
+                // 不重建，表现为日志停在旧尺寸、fps=0.0、画面不更新。这里每轮比一次。
+                try
+                {
+                    Rectangle curS = GetSourceRect();
+                    if (curS.Width != screen.Width || curS.Height != screen.Height)
+                    {
+                        Log("screen size changed " + screen.Width + "x" + screen.Height + " -> " + curS.Width + "x" + curS.Height + "；重建管线");
+                        dxgiOk = false; dxgiTried = false; DxgiRelease();
+                        break;
+                    }
+                }
+                catch { }
                 if (ReadControl()) break;                 // 模式/窗口/显示器变了 → 外层重启
                 if (ReadViewers() == 0) { Thread.Sleep(300); continue; }
                 if (!dxgiOk) break;                       // 运行中失效 → 退回 GDI
@@ -912,7 +927,16 @@ static string intervalFile;          // server-written fps cap, so the link can 
                     lastFrame = DateTime.Now;
                 }
 
-                if (lastPayload == null) { Thread.Sleep(Math.Max(1, intervalMs)); continue; }
+                if (lastPayload == null)
+                {
+                    if ((DateTime.Now - lastNoPayloadLog).TotalSeconds >= 10)
+                    {
+                        lastNoPayloadLog = DateTime.Now;
+                        Log("no frame yet (" + (int)(DateTime.Now - lastFreshAt).TotalSeconds + "s，等新帧)");
+                    }
+                    Thread.Sleep(Math.Max(1, intervalMs));
+                    continue;
+                }
 
                 // 发布：raw 走 pipe 的 I420；mjpeg 每次重打时间戳（复用同一份画面时不重编码）
                 if (ctlMode == "raw")
