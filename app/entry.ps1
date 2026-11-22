@@ -55,24 +55,42 @@ function Get-Key {
 #      但服务没重启，服务仍在用旧密钥。
 # 所以这里做两件事：显示时**永远用 screen.key 里的当前密钥**重建网址；
 # 并判断服务进程是不是比密钥文件更早启动（更早 = 它还拿着旧密钥）。
+# 2026-11-22 深夜（客户实测踩到）：**判活方式有缺陷，会误报"画面服务现在没在运行"**。
+# 旧实现靠读 node.exe 的**命令行**里有没有 screen-server.mjs 来判断服务在不在，
+# 但客户机上的画面服务是**提权运行**的，普通权限的入口脚本读不到提权进程的命令行
+# （CIM 返回空 CommandLine）→ 被当成"没有这个进程" → 明明自检 16 项全绿、端口 8660 在听，
+# 入口窗口却让用户去"双击启动"，把用户和我们排查都带偏。
+#
+# 现在改成**只看两个不需要高权限的事实**：
+#   ① 端口 8660 在不在监听（Get-NetTCPConnection，普通权限可读）；
+#   ② 用当前密钥请求一次 /health（能答 = 服务活着且用的是这把新密钥）。
+# 返回值语义保持兼容：
+#   ok       服务在跑、且当前密钥有效
+#   stale    端口在听，但当前密钥被拒（换了密钥但服务没重启 → 需要重启让它生效）
+#   hung     端口在听，但 2 秒内没响应（事件循环卡死/正在重启）
+#   down     端口没人监听
+#   nokey    没有 screen.key
+#   unknown  读不到密钥文件之类的异常
 function Test-ServerUsesCurrentKey {
     $keyFile = Join-Path $here 'screen.key'
     if (-not (Test-Path -LiteralPath $keyFile)) { return 'nokey' }
-    try { $keyMtime = (Get-Item -LiteralPath $keyFile).LastWriteTime } catch { return 'unknown' }
-    $procs = @()
+    try { $key = (Get-Content -LiteralPath $keyFile -Raw).Trim() } catch { return 'unknown' }
+    if (-not $key) { return 'unknown' }
+    $listen = $false
     try {
-        $procs = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match 'screen-server\.mjs' })
-    } catch { return 'unknown' }
-    if ($procs.Count -eq 0) { return 'down' }
-    $newest = $null
-    foreach ($p in $procs) {
-        try { if ($p.CreationDate -and (-not $newest -or $p.CreationDate -gt $newest)) { $newest = $p.CreationDate } } catch { }
+        $listen = [bool](Get-NetTCPConnection -State Listen -LocalPort $portScreen -ErrorAction SilentlyContinue)
+    } catch { }
+    if (-not $listen) { return 'down' }
+    try {
+        $r = Invoke-WebRequest ("http://127.0.0.1:" + $portScreen + "/health?k=" + $key) -UseBasicParsing -TimeoutSec 2
+        if ($r -and $r.StatusCode -eq 200 -and $r.Content) { return 'ok' }
+        return 'hung'
+    } catch {
+        $code = 0
+        try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+        if ($code -eq 401 -or $code -eq 403) { return 'stale' }   # 端口在听但当前密钥被拒 = 服务还在用旧密钥
+        return 'hung'
     }
-    if (-not $newest) { return 'unknown' }
-    # 给 2 秒容差：同时启动时文件时间和进程时间可能挨得很近
-    if ($newest -lt $keyMtime.AddSeconds(-2)) { return 'stale' }
-    return 'ok'
 }
 
 # 用当前密钥重建网址：保留原网址的协议和主机，只把 k= 换成最新的
@@ -181,7 +199,22 @@ function Show-Entries {
 
     # ★ 服务是不是真在用这把新密钥（换了密钥但服务没重启 = 链接仍然打不开）
     $svcState = Test-ServerUsesCurrentKey
-    if ($svcState -eq 'stale') {
+    if ($svcState -eq 'hung') {
+        # 2026-11-22：端口在听但没响应（正在重启/事件循环卡死）。自动拉起一次，等它回来。
+        Say ''
+        Say '  [!] 画面服务在监听但暂时没响应（多半正在重启）。正在尝试拉起…' 'Yellow'
+        $starterH = Join-Path $here 'start-phone-access.cmd'
+        if (Test-Path -LiteralPath $starterH) {
+            try { & "$env:SystemRoot\System32\cmd.exe" /c "`"$starterH`"" *> $null } catch { }
+            for ($j = 0; $j -lt 15; $j++) {
+                Start-Sleep -Seconds 2
+                if ((Test-ServerUsesCurrentKey) -eq 'ok') { break }
+            }
+        }
+        $svcState = Test-ServerUsesCurrentKey
+        if ($svcState -eq 'ok') { Say '  [OK] 服务已恢复，下面的网址可以用。' 'Green' }
+        else { Say '  [!] 服务还没回来。双击桌面「启动」，等 10 秒再打开「手机入口」。' 'Yellow' }
+    } elseif ($svcState -eq 'stale') {
         Say ''
         Say '  [!] 检测到画面服务还在用旧密钥。正在自动重启让它生效…' 'Yellow'
         $starter = Join-Path $here 'start-phone-access.cmd'
@@ -198,7 +231,7 @@ function Show-Entries {
         else { Say '  [!] 服务还没起来。请双击桌面「启动」，然后再打开「手机入口」一次。' 'Yellow' }
     } elseif ($svcState -eq 'down') {
         Say ''
-        Say '  [!] 画面服务现在没在运行。下面的网址要等它起来才能用（双击桌面「启动」）。' 'Yellow'
+        Say '  [!] 画面服务没有在监听。下面的网址要等它起来才能用（双击桌面「启动」，等 10 秒再打开本窗口）。' 'Yellow'
     }
 
     $primaryIsHttps = ($primary -match '^https://')
