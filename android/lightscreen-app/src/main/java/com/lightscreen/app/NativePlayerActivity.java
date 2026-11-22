@@ -121,6 +121,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private TextView handle;   // 2026-11-18：边缘把手（点它才弹出工具排，平时几乎不挡画面）
     private volatile Decoder decoder;
     private WsClient videoWs;
+    // 2026-11-23：视频连接"代次"。旧代次的 onClose **不许**自动重连（僵尸连接会让服务端看到 2 个观众）。
+    private volatile long videoConnId = 0;
+    // 2026-11-23：请求帧率上限（默认 90；测试用 `--es maxfps 120` 可覆盖，见 askAutoQuality 的注释）
+    private volatile int maxFpsCap = 90;
     private InputClient inputWs;
     private volatile AudioPlayer audio;
 
@@ -249,6 +253,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             client = str(getIntent().getStringExtra(EX_CLIENT));
             String c = str(getIntent().getStringExtra(EX_CODEC));
             if (c.length() > 0) wantCodec = c.toLowerCase();
+            // 2026-11-23：测试口 —— 请求帧率上限（默认 90，排查 120 断流时用 120）
+            try {
+                String mf = str(getIntent().getStringExtra("maxfps"));
+                if (mf.length() > 0) { int v = Integer.parseInt(mf.trim()); if (v >= 30 && v <= 240) maxFpsCap = v; }
+            } catch (Throwable ignored) { }
         } catch (Throwable ignored) { }
         if (base.length() == 0) {
             Log.e(TAG, "缺少 base 参数，直接退出");
@@ -1719,7 +1728,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             // 上屏最低 56.9 / 平均 60.6fps、**drop 恒 0**、0 重建 0 冻结 0 换档。
             // 所以先按 90 档走（比 60 顺、带宽只要 0.12bpp×90 = 37M 上限，还有余量）；
             // 等查清 120 断流根因（上游编码器重启？发送队列 96KB？Tailscale 吞吐？）再放开。
-            int fps = Math.min(tierFpsForHz(hz), 90);
+            // 测试用：`adb shell am start … --es maxfps 120` 可临时放开（maxFpsCap 默认 90）。
+            int fps = Math.min(tierFpsForHz(hz), maxFpsCap > 0 ? maxFpsCap : 90);
             if (cap[1] > 0 && fps > cap[1]) fps = cap[1];                  // 服务端上限
             int kbps = cap[2] > 0 ? Math.min(cap[2], 50000) : 50000;       // AGENTS R1：客户端码率上限 50M
             String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
@@ -1816,15 +1826,22 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     /** 真正建立视频 WS。stream=1 主路 / stream=2 第二路（默认 H.264）。 */
     private synchronized void connectVideo(Surface surface, final int stream, final String codec) {
+        // 2026-11-23（排查 120fps 断流时抓到的真 bug）：旧连接的 onClose 会**无条件**在 3 秒后再连一次。
+        // 于是只要主动重连/换档一次（stopStream 关掉旧 socket → 旧连接走 onClose），3 秒后就多出一条
+        // **僵尸连接**：服务端看到 2 个观众、档位被反复 replan、bwcap 判不了（maxSess>1）。
+        // 现在每次建连都带一个"代次"，旧代次的 onClose 一律不再自动重连。
+        videoConnId++;
         stopStream();
         streamStartNs = System.nanoTime();
         decoder = new Decoder(surface);
+        final long myConn = videoConnId;
         String url = joinWs(base, "/ws-h264")
                 + "?k=" + enc(key) + "&client=" + enc(client)
                 + "&codec=" + enc(codec) + "&stream=" + (stream == 2 ? 2 : 1);
-        Log.i(TAG, "视频连接 stream=" + stream + " codec=" + codec);
+        Log.i(TAG, "视频连接 stream=" + stream + " codec=" + codec + " conn=" + myConn);
         videoWs = new WsClient(url, new WsClient.Listener() {
             @Override public void onOpen() {
+                Log.i(TAG, "视频 WS 已连上 conn=" + myConn);
                 setHud("已连接（" + (stream == 2 ? "第二路" : "主路") + "），等待首帧…");
             }
             @Override public void onText(String t) {
@@ -1834,10 +1851,28 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 handleFrame(p);
             }
             @Override public void onClose(String why) {
+                // 2026-11-23（120fps 断流排查）：断开原因必须进 logcat —— 以前只写 HUD，
+                // 所以"为什么断"永远看不到。同时带上断开瞬间的健康快照（谁在排队、谁在丢帧）。
+                Decoder dd = decoder;
+                long ageMs = lastArriveNs > 0 ? (System.nanoTime() - lastArriveNs) / 1000000L : -1;
+                String snap = "why=" + why + " conn=" + myConn
+                        + " size=" + streamW + "x" + streamH
+                        + " present=" + (dd == null ? -1 : dd.lastPresentFps)
+                        + " decode=" + (dd == null ? -1 : dd.lastDecodeFps)
+                        + " dropFps=" + (dd == null ? -1 : dd.lastDropFps)
+                        + " backlog=" + (dd == null ? -1 : dd.pendingOut)
+                        + " lastFrameAgeMs=" + ageMs
+                        + " 已播=" + (streamStartNs > 0 ? (System.nanoTime() - streamStartNs) / 1000000000L : 0) + "s";
+                if (myConn != videoConnId) {
+                    Log.i(TAG, "视频 WS 关闭（旧连接，不重连）：" + snap);
+                    return;
+                }
+                Log.w(TAG, "视频 WS 断开：" + snap);
                 setHud("连接断开：" + why);
                 // 简单重连（3 秒后一次，避免风暴）
                 ui.postDelayed(new Runnable() {
                     @Override public void run() {
+                        if (myConn != videoConnId) return;   // 期间已经建立过新连接/主动停过 → 不要叠加
                         if (!isFinishing() && surfaceView != null && surfaceView.getHolder().getSurface() != null) {
                             Surface s2 = surfaceView.getHolder().getSurface();
                             if (s2 != null && s2.isValid()) connectVideo(s2, stream, codec);
@@ -1859,6 +1894,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private synchronized void stopStream() {
+        // 2026-11-23：先作废"代次"，这样下面关 socket 引发的 onClose 不会再去自动重连（僵尸连接源）
+        videoConnId++;
         try { if (videoWs != null) videoWs.stop(); } catch (Throwable ignored) { }
         // 输入/音频是常驻通道，不随视频重连关闭（见 startAux 的注释）
         videoWs = null;
@@ -2412,10 +2449,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         // 只看前两条会把它误判成"解码器解不动"→ 白重建一次、还白降了一档设备档案。
                         // 加了 backlog/drop 证据后：卡死时 backlog 会顶到 12、drop≈输入帧率；纯传输停顿时两者都小。
                         boolean stuck = started && arriving && d.lastDecodeFps < 10
-                                && (d.pendingOut >= 6 || d.lastDropFps > 20);
-                        if (stuck) freezeTicks++; else freezeTicks = 0;
+                                && (d.pendingOut >= 6 || d.lastDropFps > 20);                        if (stuck) freezeTicks++; else freezeTicks = 0;
                         if (!arriving && started) noFrameTicks++; else noFrameTicks = 0;
-                        if (freezeTicks >= 2) {
+                        // 2026-11-23（实测教训 · 阈值从 2 秒放宽到 4 秒）：2354x1470@90 的实际表现是
+                        // **每几分钟来一次 1~3 秒的抽停，然后自己恢复**（帧一直在到、decoder 输出停、backlog 顶满）。
+                        // 2 秒就判"解不动"会把这种瞬时抽停当成"这一档太大"→ 报 decodeFail + 降档 + 换到第二路，
+                        // 10 分钟压测里就这样从 2354x1470@90 一路掉到 1920x1198@90（画面白糊一档）。
+                        // 现在：必须连续 4 秒解不出来（且真的在丢帧）才算，抽停只会触发重建/等待，不会降档。
+                        if (freezeTicks >= 4) {
                             freezeTicks = 0;
                             final long __t = System.currentTimeMillis();
                             if (__t - lastFreezeFixAt > 20000L) {
