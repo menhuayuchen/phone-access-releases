@@ -1923,6 +1923,87 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
     } catch { }
   }
 setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
+
+// 2026-11-22【弱后端自动降档 · 混合显卡真机实测】核显（mf）和 ffmpeg 兜底路的瓶颈**不是 CPU**，
+// 而是"等 GPU/回读"：AMD 610M + HDR 实测 2304×1440 只能 25~54fps（map 10~25ms/帧），1280×800 能到 59。
+// 这类机器光靠"客户端报解码失败"收敛太慢（用户先卡好几秒），所以这里直接看**编码器实际出帧**：
+// 连续两个 5 秒窗口低于目标 70% → 自动降一档（内部请求：不落盘、也不受"共享主路不许降宽"的限制）。
+// 恢复（升档）不在这里做：等页面自己请求，或用户手动选。
+let _fpsProbeAt = 0, _fpsProbeFrames = 0, _fpsLowWin = 0, _fpsCoolUntil = 0;
+// 2026-11-22（真机补）：核显上"分辨率越低越快"并不成立 —— HDR tonemap 是**每帧固定开销**
+// （AMD 610M 实测：2304 时 29fps、1440 时 47~51fps、1080 时只有 32~39fps）。
+// 所以降档要像爬山：记住"最好的一档"，降下去如果反而更差就退回去并锁一段时间，别一路走到 1280。
+let _autoBest = { w: 0, fps: 0, at: 0 };
+// 上一次是「自动降档」改的宽度：只有这种情况才允许退回去。客户端自己选的档位不抢。
+let _autoLastW = 0;
+const AUTO_TIER_STEPS = [2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280];
+setInterval(() => {
+  try {
+    if (!h264.proc || !h264AnyViewer()) {
+      _fpsProbeAt = 0; _fpsLowWin = 0;
+      _autoBest = { w: 0, fps: 0, at: 0 }; _autoLastW = 0;   // 没人看了：下次会话重新爬山
+      return;
+    }
+    let backend = '';
+    try { backend = h264EncBackend(); } catch (e) { backend = ''; }
+    if (backend === 'nvenc') { _fpsProbeAt = 0; _fpsLowWin = 0; return; }   // NVENC 不是这个瓶颈
+    const now = Date.now();
+    const frames = Number(h264.frames) || 0;
+    if (!_fpsProbeAt) { _fpsProbeAt = now; _fpsProbeFrames = frames; _fpsLowWin = 0; return; }
+    const dt = (now - _fpsProbeAt) / 1000;
+    if (dt < 4.5) return;
+    // 计数器在"编码器重建/切换后端"时会归零或跳变 → 只接受合理区间，避免算出负 fps 或天文数字。
+    if (frames < _fpsProbeFrames) { _fpsProbeFrames = frames; return; }
+    const fps = (frames - _fpsProbeFrames) / dt;
+    _fpsProbeAt = now; _fpsProbeFrames = frames;
+    const target = Number(H264_FPS) || 60;
+    if (!(fps >= 0) || fps > target * 1.6) { _fpsLowWin = 0; return; }
+    // 爬起来：哪一档跑得最顺就记下来（后面降过头可以用来退回去）
+    if (fps > _autoBest.fps) { _autoBest = { w: H264_W, fps: fps, at: now }; }
+    if (fps >= target * 0.7) { _fpsLowWin = 0; return; }
+    _fpsLowWin++;
+    try {
+      console.log('h264: [autotier] 实际出帧 ' + Math.round(fps) + 'fps（目标 ' + target
+        + '，后端 ' + backend + '，' + H264_W + 'px）→ 连续低 ' + _fpsLowWin + ' 个窗口'
+        + (_autoBest.w ? ('；最佳 ' + _autoBest.w + 'px/' + Math.round(_autoBest.fps) + 'fps') : ''));
+    } catch (e) { }
+    if (_fpsLowWin < 2 || now < _fpsCoolUntil) return;
+    // 降过头了：当前这档比"最佳档"差 >10% → 退回最佳档，并锁 10 分钟不再折腾
+    if (_autoBest.w > H264_W && _autoLastW === H264_W && _autoBest.fps > fps * 1.1 && (now - _autoBest.at) < 300000) {
+      _fpsCoolUntil = now + 600000;
+      _fpsLowWin = 0;
+      try {
+        console.log('h264: [autotier] 现在 ' + H264_W + 'px/' + Math.round(fps) + 'fps 比之前 '
+          + _autoBest.w + 'px/' + Math.round(_autoBest.fps) + 'fps 更差 → 退回 ' + _autoBest.w + 'px 并锁 10 分钟');
+      } catch (e) { }
+      try {
+        fetch('http://127.0.0.1:' + port + '/h264-quality?k=' + encodeURIComponent(KEY), {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ width: _autoBest.w, auto: true, internal: true, persist: false }),
+        }).catch(() => { });
+      } catch (e) { }
+      return;
+    }
+    let next = 0;
+    for (let i = 0; i < AUTO_TIER_STEPS.length; i++) {
+      if (AUTO_TIER_STEPS[i] < H264_W) { next = AUTO_TIER_STEPS[i]; break; }
+    }
+    if (!next) { _fpsLowWin = 0; return; }
+    _fpsCoolUntil = now + 20000;
+    _fpsLowWin = 0;
+    _autoLastW = next;
+    try {
+      console.log('h264: [autotier] ' + H264_W + 'px → ' + next + 'px（后端 ' + backend
+        + ' 撑不住，自动降一档；不写配置）');
+    } catch (e) { }
+    try {
+      fetch('http://127.0.0.1:' + port + '/h264-quality?k=' + encodeURIComponent(KEY), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ width: next, auto: true, internal: true, persist: false }),
+      }).catch(() => { });
+    } catch (e) { }
+  } catch (e) { }
+}, 5000).unref?.();
 setInterval(() => { try { h264Abr2Tick(); } catch { } }, 2000);
 
   // ---- 2026-11-17（配置热重载）：改 product.config.json 不用重启就生效 ----
@@ -10639,7 +10720,8 @@ async function handler(req, res) {
       //   · 匿名请求**只能往上调或不变**；想降低必须先带上 client（便于定位），或显式 forceW。
       try {
         // 只拦「自动档」的匿名降档（防后台脚本/旧标签循环乱改）；手动档一律放行 —— 不能锁死用户的显式操作。
-        if (!_dpcid && m.auto === true && !Number(m.forceW)) {
+        // 2026-11-22：**服务端自己发的**（m.internal === true，例如 autotier 弱后端自动降档）不拦。
+        if (!_dpcid && m.auto === true && !Number(m.forceW) && m.internal !== true) {
           const _lw = Number(m.width) > 0 && Number(m.width) < Number(H264_W);
           const _lf = Number(m.fps) > 0 && Number(m.fps) < Number(H264_FPS);
           const _lk = Number(m.kbps) > 0 && Number(m.kbps) < Number(H264_KBPS);
@@ -10941,6 +11023,9 @@ async function handler(req, res) {
           _qDeny = true;
         }
       }
+      // 2026-11-22：服务端自己发的改档（m.internal，如 autotier 在弱后端上自动降档）不受
+      // "必须是主路主人"限制 —— 它不是某台设备在抢档位，而是服务端在给共享主路找能跑满的档。
+      if (m.internal === true) { _qDeny = false; }
       if (_qDeny) {
         // 2026-11-11：这条拒绝原来只回 JSON、不写日志，导致用户报"两台画质被强制成同一个"时，
         // 日志里看不出到底是"开关没开"还是"这台设备被分到了共享主路"。现在留一条痕。
@@ -11053,7 +11138,7 @@ async function handler(req, res) {
               + (rtc264Status.sessions || 0)
               + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
           } catch (e) { __consumers = 0; }
-          const __explicit = (m.explicitDown === true) || (m.persist === true);
+          const __explicit = (m.explicitDown === true) || (m.persist === true) || (m.internal === true);
           if (!__explicit && __consumers > 1) {
             try {
               console.log('h264: 保留共享主路 ' + H264_W + 'px（' + __consumers + ' 台在看），忽略自动降宽请求 '
