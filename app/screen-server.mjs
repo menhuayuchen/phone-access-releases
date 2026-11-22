@@ -1649,7 +1649,15 @@ function h264ClientHealthNote(cid, m) {
       upSec: Math.max(0, Math.min(86400, Number(m.upSec) || 0)),
       arrJank: Math.max(0, Math.min(1000, Number(m.arrJank) || 0)),
       presentFps: Math.max(0, Math.min(1000, Number(m.presentFps) || 0)),
-      dropFps: Math.max(0, Math.min(10000, Number(m.dropFps) || 0))
+      dropFps: Math.max(0, Math.min(10000, Number(m.dropFps) || 0)),
+      // 2026-11-22（协议 v2）：延迟分段 + 客户端类型/流号。旧客户端不报这些字段，值为 0。
+      arriveMs: Math.max(0, Math.min(5000, Number(m.arriveMs) || 0)),
+      decMs: Math.max(0, Math.min(2000, Number(m.decMs) || 0)),
+      presentMs: Math.max(0, Math.min(2000, Number(m.presentMs) || 0)),
+      decFps: Math.max(0, Math.min(1000, Number(m.decFps) || 0)),
+      dispFps: Math.max(0, Math.min(1000, Number(m.dispFps) || 0)),
+      mode: String(m.mode || '').slice(0, 8),
+      stream: Number(m.stream) === 2 ? 2 : 1
     });
     if (CLIENT_HEALTH.size > 64) {
       const cut = Date.now() - 60000;
@@ -10641,6 +10649,22 @@ async function handler(req, res) {
       let m = {};
       try { m = JSON.parse(_hb || '{}'); } catch { }
       try { h264ClientHealthNote(m.client || (url.searchParams.get('client') || ''), m); } catch { }
+      // 2026-11-22（D/协议 v2 可观测性）：带延迟分段的客户端每 10 秒打一行，便于和 nvenc [lat]、rtt 对齐。
+      try {
+        const _pv = [Number(m.arriveMs), Number(m.decMs), Number(m.presentMs)].some((x) => x > 0);
+        if (_pv) {
+          globalThis.__paCliHealthLogAt = globalThis.__paCliHealthLogAt || {};
+          const _c2 = String(m.client || '').slice(0, 12) || '?';
+          const _now2 = Date.now();
+          if (!globalThis.__paCliHealthLogAt[_c2] || _now2 - globalThis.__paCliHealthLogAt[_c2] > 10000) {
+            globalThis.__paCliHealthLogAt[_c2] = _now2;
+            console.log('[cli-health] ' + _c2 + ' mode=' + String(m.mode || '-') + ' stream=' + (Number(m.stream) === 2 ? 2 : 1)
+              + ' arrive=' + Math.round(Number(m.arriveMs) || 0) + ' dec=' + Math.round(Number(m.decMs) || 0)
+              + ' present=' + Math.round(Number(m.presentMs) || 0) + 'ms decFps=' + Math.round(Number(m.decFps) || 0)
+              + ' disp=' + Math.round(Number(m.dispFps) || 0));
+          }
+        }
+      } catch { }
       try {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
         res.end(JSON.stringify({ ok: true, abrKbps: Number(ABR.kbps) || 0, ceiling: Number(H264_KBPS) || 0 }));
@@ -11785,6 +11809,18 @@ async function handler(req, res) {
       abr2: { kbps: ABR2.kbps | 0, target: ABR2.target | 0, calm: ABR2.calm | 0 },
       // 2026-11-19：gap 按流分开，排障时能看出是主路还是第二路在掉队
       wsGaps1: h264WsGap1, wsGaps2: h264WsGap2, wsPaused: h264WsPausedCount, wsPausedNow: h264WsPausedNow,
+      // 2026-11-22（协议 v2）：最近活跃客户端上报的延迟分段（没有则 null）
+      cliHealth: (function () {
+        try {
+          let best = null;
+          for (const [cid, v] of CLIENT_HEALTH) {
+            if (Date.now() - v.at > 15000) continue;
+            if (!(v.presentMs > 0 || v.decMs > 0 || v.arriveMs > 0)) continue;
+            if (!best || v.at > best.at) best = { cid, arriveMs: v.arriveMs, decMs: v.decMs, presentMs: v.presentMs, decFps: v.decFps, dispFps: v.dispFps, mode: v.mode, stream: v.stream, at: v.at };
+          }
+          return best;
+        } catch { return null; }
+      })(),
       inKey: INPUT_STATS.key, inMm: INPUT_STATS.mm, inMove: INPUT_STATS.move,
       // 2026-11-19：被推迟的第二路换档（主路有观众时不动主路，等他们走）
       dualPending: h264.dualPending ? { w: h264.dualPending.w, h: h264.dualPending.h, fps: h264.dualPending.fps } : null,
