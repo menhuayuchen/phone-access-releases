@@ -563,13 +563,65 @@ public class MainActivity extends Activity {
             it.putExtra("key", key);
             it.putExtra("client", "native-" + String.valueOf(android.os.Build.MODEL).replaceAll("\\s+", ""));
             it.putExtra("codec", codec);
+            // 2026-11-23（交接文档 §二·七 第 2 项）：先让网页版**真的断流**，再拉原生。
+            // 只靠 MainActivity.onPause() 里的 web.onPause() 不够 —— 那只停 JS 定时器，
+            // 页面已经建好的 /ws-h264 + /ws-audio 还开着，服务端就看到 2 个观众、
+            // 主路主人仍是页面那一档（实测 1728x1080@60），原生请求的自动档会被直接回绝。
+            // resume 交给 onResume（从原生返回时）去做，避免页面永远停在黑屏。
+            pendingPageResume = suspendPageForNative();
             // 2026-11-18：用 startActivityForResult —— 原生播放器里的「设置」按钮要把用户送回
             // 页面的设置面板（画质/码率都在那儿），靠结果码区分"只是返回"和"返回并开设置"。
-            startActivityForResult(it, REQ_NATIVE);
+            try {
+                startActivityForResult(it, REQ_NATIVE);
+            } catch (Throwable e2) {
+                // 起不来就必须把页面接回来，否则用户看到一片黑（onResume 不会触发，没人负责恢复）
+                if (pendingPageResume) { pendingPageResume = false; resumePageFromNative(); }
+                throw e2;
+            }
         } catch (Throwable e) {
             toastShort("启动原生播放器失败：" + e.getMessage());
         }
     }
+
+    /**
+     * 2026-11-23：把网页版暂停 + 断流（调用页面的 window.__paSuspendForNative）。
+     * 返回 true = 页面还活着、需要回来时恢复（about:blank/没加载过页面则 false）。
+     */
+    private boolean suspendPageForNative() {
+        try {
+            if (web == null) return false;
+            final String u = web.getUrl();
+            if (u == null || u.length() == 0 || u.startsWith("about:")) return false;
+            web.evaluateJavascript(
+                    "(function(){try{return window.__paSuspendForNative?window.__paSuspendForNative():'no-api';}catch(e){return 'err';}})()",
+                    new android.webkit.ValueCallback<String>() {
+                        @Override public void onReceiveValue(String v) {
+                            try { android.util.Log.i("LightScreen", "页面交接给原生：" + v); } catch (Throwable ignored) { }
+                        }
+                    });
+            return true;
+        } catch (Throwable e) {
+            try { android.util.Log.w("LightScreen", "页面交接失败（继续拉原生）：" + e); } catch (Throwable ignored) { }
+            return false;
+        }
+    }
+
+    /** 与 {@link #suspendPageForNative()} 成对：让页面重新接流（window.__paResumeFromNative）。 */
+    private void resumePageFromNative() {
+        try {
+            if (web == null) return;
+            web.evaluateJavascript(
+                    "(function(){try{return window.__paResumeFromNative?window.__paResumeFromNative():'no-api';}catch(e){return 'err';}})()",
+                    new android.webkit.ValueCallback<String>() {
+                        @Override public void onReceiveValue(String v) {
+                            try { android.util.Log.i("LightScreen", "页面从原生返回：" + v); } catch (Throwable ignored) { }
+                        }
+                    });
+        } catch (Throwable ignored) { }
+    }
+
+    /** 2026-11-23：页面是否正被"交接"给原生播放器（进原生时置位，回前台时恢复一次）。 */
+    private volatile boolean pendingPageResume = false;
 
     private void toastShort(String m) {
         try {
@@ -2368,6 +2420,13 @@ public class MainActivity extends Activity {
             if (web != null) web.evaluateJavascript("(window.__paBgResume&&window.__paBgResume())", null);
         } catch (Throwable ignored) { }
         if (web != null) web.onResume();
+        // 2026-11-23（交接文档 §二·七 第 2 项）：从原生播放器回来 → 把网页版接回流。
+        // 进原生之前调过 __paSuspendForNative（页面断流，把主路主人让给原生），
+        // 这里必须成对恢复，否则用户看到的是"回到网页版一片黑、要手动重连"。
+        if (pendingPageResume) {
+            pendingPageResume = false;
+            resumePageFromNative();
+        }
         maybeResumeNative();
     }
 

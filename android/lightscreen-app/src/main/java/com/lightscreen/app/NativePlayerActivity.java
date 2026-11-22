@@ -123,8 +123,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private WsClient videoWs;
     // 2026-11-23：视频连接"代次"。旧代次的 onClose **不许**自动重连（僵尸连接会让服务端看到 2 个观众）。
     private volatile long videoConnId = 0;
-    // 2026-11-23：请求帧率上限（默认 90；测试用 `--es maxfps 120` 可覆盖，见 askAutoQuality 的注释）
-    private volatile int maxFpsCap = 90;
+    // 2026-11-23：请求帧率的**硬上限**（不是目标值）。
+    // 真正的选档判据是**像素率预算** DEC_PIXEL_BUDGET —— 2354x1470 会自己落到 90，
+    // 1920x1200 才会给 120。原来写 90 是为了躲"2354x1470@120 抽停"，现在由预算统一管，
+    // 所以这里放开成 120（面板 60Hz 的手机仍然只会要 60；测试口 --es maxfps 可覆盖）。
+    private volatile int maxFpsCap = 120;
     private InputClient inputWs;
     private volatile AudioPlayer audio;
 
@@ -1694,6 +1697,73 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     /**
+     * 2026-11-23（真机实测的像素率预算 · **这是 120 档能不能用的唯一判据**）
+     *
+     * 同一台手机（RMX8899，c2.qti.hevc.decoder）三组背靠背实测：
+     *   · 2354x1470@**90**（311 Mpix/s）：6 分钟 0 抽停、drop 恒 0、上屏 84~92fps —— 稳
+     *   · 1920x1200@**120**（230 Mpix/s）：60 秒 present 110~125、**drop 恒 0**、backlog 2~3 —— 稳
+     *   · 2354x1470@**120**（415 Mpix/s）：`backlog=12 drop≈117/s present=0`，每 4~5 秒一次的
+     *     2 秒抽停（`arrgap` 只有 15~80ms，帧一直在到 = **是解码/上屏自己吃不下**，不是网络）
+     * 结论：能不能跑不是"多少帧"，而是**宽×高×帧**。所以帧率按像素率预算挑，不按面板 Hz 硬顶。
+     *
+     * 预算取值 330M：2354x1470 → 90（95 的下一档）、1920x1200 → 120（143）、2560x1600 → 60。
+     * 宁可保守：算大了还有 `stuck → rebuild → decodeFail` 三级处置兜底；算小了只是少几帧。
+     */
+    private static final long DEC_PIXEL_BUDGET = 330_000_000L;
+    private static final int[] FPS_STEPS = { 30, 60, 90, 120, 240 };
+
+    /** 这个分辨率下"能跑稳"的最高标准帧率档（不含面板上限/测试口上限的夹取）。 */
+    private int fpsForPixels(int w, int h) {
+        try {
+            long px = (long) w * (long) h;
+            if (px <= 0) return 0;
+            long raw = DEC_PIXEL_BUDGET / px;
+            int pick = 0;
+            for (int s : FPS_STEPS) { if (s <= raw) pick = s; }
+            return pick;
+        } catch (Throwable e) { return 0; }
+    }
+
+    /** 首次连上后：实际到的档如果和"这个尺寸的预算"不一致，补提/补降一次帧率（宽度不动）。 */
+    private void maybeRaiseFpsForResolution() {
+        try {
+            if (chosenStream == 2) return;      // 第二路是兜底路（H.264 小档），不折腾
+            if (fpsRaiseTried) return;
+            if (streamW <= 0 || streamH <= 0) return;
+            // 只纠正"我自己要的档"：服务端/用户给的值一律不动（手动选择永远优先）
+            if (lastAskedFps > 0 && streamFps != lastAskedFps) {
+                Log.i(TAG, "实际档 " + streamW + "x" + streamH + "@" + streamFps
+                        + " 不是我请求的（要 " + lastAskedFps + "）→ 按服务端/用户的决定，不补提帧率");
+                return;
+            }
+            int want = fpsForPixels(streamW, streamH);
+            int hzTier = tierFpsForHz(panelMaxHz());
+            if (hzTier > 0 && want > hzTier) want = hzTier;      // 面板跑不了那么多
+            if (maxFpsCap > 0 && want > maxFpsCap) want = maxFpsCap;
+            if (want <= 0 || Math.abs(want - streamFps) <= 2) return;   // 已经匹配
+            fpsRaiseTried = true;
+            final int f = want;
+            Log.i(TAG, "实际档 " + streamW + "x" + streamH + "@" + streamFps
+                    + "（" + ((long) streamW * streamH * Math.max(1, streamFps) / 1000000L) + " Mpix/s，预算内可 "
+                    + want + "fps）→ 补一次自动档请求 " + f + "fps（宽度不动）");
+            // 必须走后台线程：HTTP POST 在主线程会抛 NetworkOnMainThread（表现为 okhttp 内部 NPE）
+            Thread th = new Thread(new Runnable() {
+                @Override public void run() {
+                    try { Thread.sleep(1500); } catch (Throwable ignored) { }
+                    try { postAutoQuality(streamW, f); } catch (Throwable ignored) { }
+                }
+            }, "fps-reconcile");
+            th.setDaemon(true);
+            th.start();
+        } catch (Throwable ignored) { }
+    }
+
+    /** 每次连上只对齐一次（用户手动改档/服务端降档后不反复顶回去）。 */
+    private volatile boolean fpsRaiseTried = false;
+    /** 我最近一次**主动请求**的帧率 —— 用来区分"这是我算错的"还是"服务端/用户定的"。 */
+    private volatile int lastAskedFps = 0;
+
+    /**
      * 2026-11-23（P0：自动档对齐 · 四路径方案 §2「自动档改为吃服务端参数」）
      *
      * 实测事故（改前）：原生启动时把请求写死成 `width=1920, fps=60, kbps=20000`，
@@ -1722,19 +1792,70 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             } catch (Throwable ignored) { }
             if (sw < 200) return out;
             int hz = panelMaxHz();
-            // 2026-11-23（实测约束 · 别急着放开成 120）：本机 2354x1470@**120** 只能稳 ~90 秒，
-            // 之后视频 WS 会断一次（present=0、wsDrops 只有 15、编码器 enc=2.1ms 正常、客户端 backlog 2~3 干净），
-            // 服务端随即连降两档（1920→1600）。同一台机器 2354x1470@**60** 压了 10 分钟：
-            // 上屏最低 56.9 / 平均 60.6fps、**drop 恒 0**、0 重建 0 冻结 0 换档。
-            // 所以先按 90 档走（比 60 顺、带宽只要 0.12bpp×90 = 37M 上限，还有余量）；
-            // 等查清 120 断流根因（上游编码器重启？发送队列 96KB？Tailscale 吞吐？）再放开。
-            // 测试用：`adb shell am start … --es maxfps 120` 可临时放开（maxFpsCap 默认 90）。
-            int fps = Math.min(tierFpsForHz(hz), maxFpsCap > 0 ? maxFpsCap : 90);
+            // 2026-11-23（实测修正）：帧率不再"面板多少要多少"。2354x1470@120 实测是**解码器吃不下**
+            // （backlog=12、drop≈117/s、arrgap 只有 15~80ms → 每 4~5 秒一次 2 秒抽停），
+            // 而同机器 1920x1200@120 稳如磐石。所以按 **像素率预算**（见 DEC_PIXEL_BUDGET）挑帧率档：
+            // 2354x1470 → 90；1920x1200 → 120；2560x1600 → 60。
+            int capHz = tierFpsForHz(hz);
+            // 估这个宽对应的流高度。**不能用手机屏幕比例**（18:9 会严重低估像素率）：
+            // 有上次的采集宽就用它的宽高比，否则按 16:10（桌面最常见，偏"高"=更保守）。
+            int estH;
+            try {
+                if (capW > 0 && capH > 0) estH = Math.max(1, Math.round((float) sw * capH / capW));
+                else estH = Math.max(1, Math.round(sw * 0.625f));
+            } catch (Throwable e) { estH = Math.max(1, Math.round(sw * 0.625f)); }
+            int budgetFps = fpsForPixels(sw, estH);
+            int fps = capHz;
+            if (budgetFps > 0 && fps > budgetFps) fps = budgetFps;
+            if (maxFpsCap > 0 && fps > maxFpsCap) fps = maxFpsCap;         // 测试口/硬上限
             if (cap[1] > 0 && fps > cap[1]) fps = cap[1];                  // 服务端上限
+            return postAutoQuality(sw, fps);
+        } catch (Throwable e) {
+            Log.w(TAG, "auto-quality 失败（沿用当前档）：" + e);
+        }
+        return out;
+    }
+
+    /**
+     * 真正发 /h264-quality（auto:true、不落盘）。宽度/帧率由调用方给：
+     * 首次连上是"屏幕长边 + 预算帧率"，补提帧率时是"服务端已给的宽度 + 更高的帧率"。
+     *
+     * @return [服务端最终宽度, 服务端最终帧率]，失败 {0,0}
+     */
+    private int[] postAutoQuality(int width, int fps) {
+        int[] out = new int[] { 0, 0 };
+        try {
+            if (width < 200 || fps <= 0) return out;
+            int[] cap = fetchQualityCaps();     // [maxWidth, maxFps, maxKbps, curW, curF, curK]
+            int hz = panelMaxHz();
+            if (cap[1] > 0 && fps > cap[1]) fps = cap[1];
+            // 2026-11-23（唯一的收口）：**任何**自动请求都不许超这台设备的解码像素预算。
+            // 放在这里是因为踩过一次：首次请求被"非主人"回绝后，实际到的是网页版那档 1728x1080，
+            // 补提逻辑按 1728x1080 算"能给 120"，但请求宽度用的是屏幕 2354 → 变成 2354x1470@120
+            // （415 Mpix/s，正是会每 4~5 秒抽停的那一档）。所以按**这次要请求的宽度**再夹一次。
+            try {
+                int hEst = (streamH > 0 && width == streamW) ? streamH : 0;
+                if (!(hEst > 0)) {
+                    if (capW > 0 && capH > 0) hEst = Math.max(1, Math.round((float) width * capH / capW));
+                    else hEst = Math.max(1, Math.round(width * 0.625f));
+                }
+                int capFps = fpsForPixels(width, hEst);
+                if (capFps > 0 && fps > capFps) {
+                    Log.i(TAG, "按解码预算夹帧率 " + fps + " → " + capFps + "fps（" + width + "x" + hEst
+                            + " = " + ((long) width * hEst * fps / 1000000L) + " Mpix/s 超出 " + DEC_PIXEL_BUDGET + "）");
+                    fps = capFps;
+                }
+            } catch (Throwable ignored) { }
+            lastAskedFps = fps;
             int kbps = cap[2] > 0 ? Math.min(cap[2], 50000) : 50000;       // AGENTS R1：客户端码率上限 50M
             String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+            // 2026-11-23（协议 v2 · 客户端只上报能力）：把**本机的解码像素率预算**报上去。
+            // 服务端"自动升档"（[auto-up]）原来只看"当前档跑得稳"就 ×1.25 往上顶 ——
+            // 实测把她从 2354x1470@90 顶到 @113（391 Mpix/s）之后就每 4~5 秒抽停一次。
+            // 报上这个数，服务端就知道"升到多少这台机器还能吃"。
             String body = "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false"
-                    + ",\"width\":" + sw + ",\"fps\":" + fps + ",\"kbps\":" + kbps
+                    + ",\"width\":" + width + ",\"fps\":" + fps + ",\"kbps\":" + kbps
+                    + ",\"decPix\":" + DEC_PIXEL_BUDGET
                     + screenCapJson() + screenAspectJson() + "}";
             String resp = httpPostForBody(url, body);
             if (resp != null) {
@@ -1744,7 +1865,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 if (k > 0) lastReqKbps = k;
                 if (w > 0) out[0] = w;
                 if (f > 0) out[1] = f;
-                Log.i(TAG, "auto-quality 请求 " + sw + "x" + sh + "@" + fps + "/" + kbps
+                Log.i(TAG, "auto-quality 请求 " + width + "@" + fps + "/" + kbps
                         + "（面板 " + hz + "Hz）→ 服务端给 " + w + "x" + h2 + "@" + f + " " + k + "kbps");
             } else {
                 Log.w(TAG, "auto-quality 空回包（沿用当前档）");
@@ -1896,6 +2017,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private synchronized void stopStream() {
         // 2026-11-23：先作废"代次"，这样下面关 socket 引发的 onClose 不会再去自动重连（僵尸连接源）
         videoConnId++;
+        fpsRaiseTried = false;      // 新一次连接可以重新评估"这个尺寸还能不能提帧率"
         try { if (videoWs != null) videoWs.stop(); } catch (Throwable ignored) { }
         // 输入/音频是常驻通道，不随视频重连关闭（见 startAux 的注释）
         videoWs = null;
@@ -1996,6 +2118,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             // 2026-11-23（高刷才是原生播放器存在的意义）：按流帧率请求面板刷新率。
             // 以前从来没请求过 → 面板一直停在自己的当前档（这台手机默认 60Hz），120fps 的流被 60Hz 吃掉。
             try { applyRefreshRate(streamFps > 0 ? streamFps : 60); } catch (Throwable ignored) { }
+            // 2026-11-23（像素率预算）：服务端给的宽度比屏幕小时（用户手选 1920 / 带宽上限压宽），
+            // 这个尺寸下还能跑更高帧率 → 补提一次。宽度不动，只提帧率。
+            try { maybeRaiseFpsForResolution(); } catch (Throwable ignored) { }
         } catch (Throwable e) {
             Log.w(TAG, "handleInit: " + e);
         }

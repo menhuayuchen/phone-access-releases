@@ -5430,9 +5430,16 @@ function h264ReplanMain(why) {
     // 现场：平板每 8 秒请求 1920x1200@60（它能解的上限），replan 每次观众变化都用档案里的 2560x1600@90
     // 把它顶掉 → 解不动 → 掉线 → 重连 → 又 replan（反复重连的真凶）。
     const _live = (h264.liveReq && h264.liveReq[String(owner).slice(0, 40)]) || null;
-    if (_live && _live.at && (now - _live.at) < 15000) {
+    // 2026-11-23：被"非主人"回绝过的请求（refused）= **从来没生效过**，不能拿它当"已经按你设了"。
+    // 现场（网页版点进原生）：原生请求被拒 → 网页版断开 → replan 跳过（以那条被拒的 liveReq 为准）
+    // → 原生永远停在网页版那一档。所以 refused 的 liveReq 必须让 replan 真的按它重设一次。
+    const _liveRefused = !!(_live && _live.refused === true);
+    if (_live && _live.at && (now - _live.at) < 15000 && !_liveRefused) {
       try { if (!h264.__replanSkipAt || now - h264.__replanSkipAt > 300000) { h264.__replanSkipAt = now; console.log('h264: [replan] 跳过：主人 ' + String(owner).slice(0, 12) + ' 刚在 ' + Math.round((now - _live.at) / 1000) + ' 秒前实时请求过（以它为准）'); } } catch { }
       return;
+    }
+    if (_liveRefused) {
+      try { console.log('h264: [replan] 主人 ' + String(owner).slice(0, 12) + ' 上次请求被拒过（未生效）→ 这次按它重设：' + (Number(_live.w) || 0) + 'x@' + (Number(_live.fps) || 0)); } catch { }
     }
     const curW = Number(H264_W) || 0, curF = Number(H264_FPS) || 0;
     // 2026-11-21（实测纠正）：**不能拿纸面 devCap 当目标**。刚刚实测 replan 把主路从 1920x@60 推到
@@ -5446,6 +5453,12 @@ function h264ReplanMain(why) {
       if (_lc && Number(_lc.w) > 0) { _wantW = Number(_lc.w); _wantF = Number(_lc.fps) || 0; }
     } catch { }
     if (!(_wantW > 0)) { _wantW = Number(lim.w); _wantF = Number(lim.fps) || 0; }
+    // 2026-11-23：被拒过的那条 liveReq 就是"这台设备**这次**真正要的档"，直接采用它
+    // （否则会被 lastCap 里的旧值压住 → 1728 还是 1728 → "已在位：不重建" → 白跑一趟）。
+    if (_liveRefused && Number(_live.w) > 0) {
+      _wantW = Number(_live.w);
+      if (Number(_live.fps) > 0) _wantF = Number(_live.fps);
+    }
     // 2026-11-21：设备实时请求过的值 = 它的真实能力上限，replan 不得越过
     if (_live) {
       if (Number(_live.w) > 0 && _wantW > Number(_live.w)) _wantW = Number(_live.w);
@@ -10798,6 +10811,15 @@ async function handler(req, res) {
             h264.__nonOwnerLogAt = Date.now();
             try { console.log('h264: 忽略非主人的自动改档（' + _dpcid.slice(0, 12) + '，主人 ' + String(PRIMARY_OWNER.client).slice(0, 12) + '）：请求 ' + (Number(m.width) || 0) + 'x@' + (Number(m.fps) || 0)); } catch { }
           }
+          // 2026-11-23（网页版→原生交接的真 bug）：**这次请求没有生效**，必须留个记号。
+          // 现场：网页版（主人）还握着主路时原生来要 2354@90 → 被这里回绝；网页版 1 秒后断开，
+          // replan 把主人换成原生，却因为"主人刚实时请求过（以它为准）"直接跳过 →
+          // 原生永远停在网页版那一档 1728x1080@60，而它自己再也不会重新请求。
+          // 记号让 replan 知道：这条 liveReq 是**被拒的**，没生效，该按它重设一次。
+          try {
+            const _rq = h264.liveReq && h264.liveReq[String(_dpcid).slice(0, 40)];
+            if (_rq) _rq.refused = true;
+          } catch { }
           try {
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
             res.end(JSON.stringify({ ok: true, skipped: 'not-primary-owner', width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, owner: String(PRIMARY_OWNER.client || '') }));
@@ -10968,7 +10990,34 @@ async function handler(req, res) {
                 const gap = Number(h.arrGapMs) || 0;
                 const backlogOk = !(Number(h.backlog) > 0);
                 if (present >= H264_FPS * 0.95 && drop <= 2 && gap <= 250 && backlogOk) {
-                  const step = Math.min(cfgF0, Math.max(fpsWant + 15, Math.round(H264_FPS * 1.25)));
+                  // 2026-11-23（两个真机 bug 一起修）：
+                  // ① **只升到标准档**。原来是 `max(fpsWant+15, H264_FPS*1.25)` 直接算 → 实测 90 升到 **113**，
+                  //    而页面/原生/下拉框的档位表只有 30/60/90/120/240 —— 113 既不是档位（降档时还得再对齐一次），
+                  //    也会让"像素率"算错。
+                  // ② **不得越过这台设备自己上报的解码像素预算**（`decPix`）。这是 11-23 真机定案的：
+                  //    2354x1470@90（311 Mpix/s）6 分钟 0 抽停；同一台机器被升到 @120（415 Mpix/s）后
+                  //    每 4~5 秒就 `backlog=12 / present=0` 抽一次 —— 而"上屏帧率 ≥95%、丢 0、空档 72ms"
+                  //    这些健康指标**在升档前完全看不出来**（它只能证明当前档跑得好）。
+                  const STEPS_F = [30, 60, 90, 120, 240];
+                  let step = fpsWant;
+                  for (const s of STEPS_F) { if (s > fpsWant && s <= cfgF0) { step = s; break; } }
+                  // ⚠ 像素率必须按**这次请求的宽高**算，不能用 H264_W/H264_H：
+                  // 实测踩到 —— 客户端请求 2354（当前流还是 1920）时，H264_W 仍是 1920，
+                  // 于是 120fps 算出来只有 276 Mpix/s「在预算内」，放行之后变成 2354x1470@120 = 415 Mpix/s。
+                  const _reqW = Number(m.width) > 0 ? Number(m.width) : (Number(H264_W) || 1920);
+                  let _reqH = Number(m.height) > 0 ? Number(m.height) : 0;
+                  if (!(_reqH > 0)) { try { _reqH = Math.max(1, evenDown(Math.round(_reqW * CAP_H / CAP_W))); } catch { _reqH = Math.round(_reqW * 0.625); } }
+                  const _px = Math.max(1, _reqW * _reqH);
+                  const _decPix = Number(m.decPix) > 0 ? Number(m.decPix) : 0;
+                  if (_decPix > 0 && step * _px > _decPix) {
+                    const fitMax = Math.floor(_decPix / _px);
+                    let fit = fpsWant;
+                    for (const s of STEPS_F) { if (s <= fitMax) fit = s; }
+                    if (fit !== step) {
+                      try { console.log('[auto-up] ' + String(m.client || _dpcid).slice(0, 24) + ' 稳定，但 ' + step + 'fps 会超这台设备的解码预算（' + _reqW + 'x' + _reqH + 'x' + step + ' > ' + _decPix + '）→ 只到 ' + Math.max(fpsWant, fit) + 'fps'); } catch { }
+                      step = Math.max(fpsWant, fit);
+                    }
+                  }
                   if (step > fpsWant) {
                     try { console.log('[auto-up] ' + String(m.client || _dpcid).slice(0, 24) + ' 稳定（上屏 ' + present.toFixed(1) + 'fps/丢 ' + drop + '/空档 ' + gap + 'ms）→ 帧率 ' + fpsWant + ' 升到 ' + step); } catch { }
                     fpsWant = step;

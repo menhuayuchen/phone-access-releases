@@ -3028,6 +3028,7 @@ function stopRtc264(why) {
   }
 }
 async function startRtc264() {
+  if (window.__paNativeSusp) return;                  // 2026-11-23：交接给原生期间不开 WebRTC 会话（见 __paSuspendForNative）
   stopRtc264('restart');
   const R = RTC264;
   // 2026-11-16：每次新会话都可以再报一次"没画面"（服务端那边有 60 秒的去重）
@@ -5031,6 +5032,49 @@ window.__paBgResume = function () {
     return 'resumed';
   } catch (e) { return 'err:' + String(e && e.message || e); }
 };
+// ============================================================================
+// 2026-11-23（交接文档 §二·七 第 2 项）：把画面**交接**给壳层原生播放器。
+//
+// 症状：用户在网页版点「原生播放器（实验）」，原生那边先吃到页面那一档（实测 1728x1080@60），
+// 之后再怎么自动请求都升不上去。
+// 真因：App 拉原生时只调了 web.onPause() —— 那只停 JS 定时器，**已经建立的 /ws-h264、
+// /ws-audio 连接还开着**（浏览器继续收帧、继续缓冲）。服务端因此看到 2 个观众，
+// 主路主人仍是页面那一档；原生发的 auto 档请求被判"非主人"直接回绝。
+// 所以：拉原生之前必须让页面**真的断流**，回来再**真的接上**。
+//
+// 闸门 __paNativeSusp：悬浮期间任何 start* 一律直接返回 —— 页面自己那条看门狗/兜底定时器
+// 可能会在后台把连接又建起来（那就白断了），这一层是防它自己抢回去。
+window.__paNativeSusp = 0;
+window.__paSuspendForNative = function () {
+  try {
+    window.__paNativeSusp = Date.now();
+    try { stopLowBw(); } catch (e) { }                     // 低频轮询 /frame.jpg
+    try { stopRtc264('native-handoff'); } catch (e) { }     // WebRTC 路（含它的音频轨）
+    try { stopH264(); } catch (e) { }                       // WS+WebCodecs 路（/ws-h264）
+    try { stopPcmAudio(); } catch (e) { }                   // PCM 音频通道（/ws-audio）
+    try { paBgNotify(1); } catch (e) { }                    // 顺手告诉服务端"我不看了"
+    try { console.log('[native-handoff] 页面已断流 mode=' + state.mode); } catch (e) { }
+    return 'susp:' + state.mode;
+  } catch (e) { return 'err:' + String(e && e.message || e); }
+};
+window.__paResumeFromNative = function () {
+  if (!window.__paNativeSusp) return 'noop';
+  window.__paNativeSusp = 0;
+  try { paBgNotify(0); } catch (e) { }
+  // 回到网页版时重新接上。异步 + 先看页面自己的恢复路径有没有接好：
+  // RTC 路重复 start 会两个 offer（already answered）→ 只补"还是没连"的那种。
+  setTimeout(function () {
+    try {
+      if (window.__paNativeSusp) return;      // 期间又被拉进原生
+      if (document.hidden) return;            // 还在后台：交给 visibilitychange 那条路
+      if (rtc264Wanted()) { if (!RTC264.pc) startRtc264(); return; }
+      if (state.mode === 'h264') { if (!h264.ws) restartH264(); return; }
+      if (state.mode === 'mjpeg') startMjpeg('native-resume');
+    } catch (e) { }
+  }, 1200);
+  try { console.log('[native-handoff] 页面恢复接流 mode=' + state.mode); } catch (e) { }
+  return 'resume:' + state.mode;
+};
 document.addEventListener('visibilitychange', function () {
   if (document.hidden) { paBgArmStop(); return; }
   if (paBgMaybeResume()) return;            // 后台停流后的恢复交由 restartH264() 单次完成
@@ -5071,6 +5115,7 @@ function updateWsHud() {
   } catch (e) { }
 }
 async function startH264() {
+  if (window.__paNativeSusp) return;                  // 2026-11-23：已交接给原生播放器，页面不许再建流（见 __paSuspendForNative）
   stopRtc264('switch-to-h264');                       // 从 WebRTC264 切回来时先收掉 RTC 会话，避免两路同时解码
   // 2026-11-17（调试）：?nohevc=1 时直接走 WebRTC 的 H.264 路线。
   // 为什么必须绕这一下：WS 通道的 init 是服务端给什么就解什么，这台平板自己 HEVC 解得了，
@@ -5805,6 +5850,7 @@ function ws264Diag() {
   } catch (e) { }
 }
 function startMjpeg(why) {
+  if (window.__paNativeSusp) return;                  // 2026-11-23：交接给原生期间不拉低频画面（见 __paSuspendForNative）
   stopRtc264('switch-to-mjpeg');                       // 降级到低频画面时不要留着 WebRTC264 会话
   try { setNote('已切到低频画面(诊断)', 6000); } catch (e) { }
   try { setNote('已切到低频画面', 4000); } catch (e) { }
@@ -6095,6 +6141,7 @@ function stopPcmAudio() {
 }
 
 async function startPcmAudio() {
+  if (window.__paNativeSusp) return;                  // 2026-11-23：交接给原生期间不开音频通道（见 __paSuspendForNative）
   // 2026-11-21（实测纠正）：视频重连会再次调到这里。如果音频 socket 还好着、worklet 也在跑，
   // **什么都不做** —— 原来会关掉再建，导致 AudioContext 反复 suspend/resume、缓冲被清空，
   // 听感就是"恢复后几秒严重变调"。音频断了由 /ws-audio 自己的 onclose 去重连。
