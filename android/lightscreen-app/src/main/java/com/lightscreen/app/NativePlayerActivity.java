@@ -94,6 +94,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile long cursorAt = 0;
     private volatile boolean cursorRunning = false;
     private volatile boolean cursorLogged = false;
+    private volatile int curMsgN = 0;
     // 2026-11-22（P0·真光标同源移植）：/ws-exp 推 {t:"cur",x,y,s,img(base64 PNG)}，与网页版同图。
     private WsClient expWs;
     private final java.util.Map<String, Bitmap> cursorImgs = new java.util.HashMap<String, Bitmap>();
@@ -225,6 +226,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Log.e(TAG, "ENTRY onCreate");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         try {
             base = str(getIntent().getStringExtra(EX_BASE));
@@ -319,8 +321,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable ignored) { }
         buildSheet(root);   // 2026-11-18：更多抽屉（网页版 #paSheet 的移植）
         applyImmersive();
+        Log.e(TAG, "ENTRY before startAux");
         startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
+        Log.e(TAG, "ENTRY after startAux");
+        Log.e(TAG, "ENTRY before startCursorStream");
         startCursorStream();   // 2026-11-22（P0）：真光标走 /ws-exp（与网页版同一图源）
+        Log.e(TAG, "ENTRY after startCursorStream");
         fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
 
         // 触摸 → 服务端输入通道
@@ -1589,7 +1595,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 inputWs.start();
             }
         } catch (Throwable e) { Log.w(TAG, "input start: " + e); }
-        startAudio();
+        try { startAudio(); } catch (Throwable e) { Log.w(TAG, "audio start: " + e); }
     }
 
     // 2026-11-19（真机实测）：音频要能单独关。切后台时视频会随 Surface 销毁停掉，
@@ -1795,7 +1801,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     @Override protected void onResume() {
         super.onResume();
-        startAudio();
+        try { startAudio(); } catch (Throwable e) { Log.w(TAG, "audio start: " + e); }
         try {
             SurfaceHolder h = surfaceView == null ? null : surfaceView.getHolder();
             Surface s = h == null ? null : h.getSurface();
@@ -2051,12 +2057,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     // 2026-11-22（P0·真光标同源移植）：订阅 /ws-exp 的 {t:"cur"}，图片与网页版完全一致（含形状切换）。
     private void startCursorStream() {
-        try { Log.i(TAG, "exp ws connecting: " + joinWs(base, "/ws-exp")); } catch (Throwable ignored) { }
+        Log.e(TAG, "ENTRY startCursorStream");
         try {
             String url = joinWs(base, "/ws-exp") + "?k=" + enc(key) + "&client=" + enc(client);
             expWs = new WsClient(url, new WsClient.Listener() {
                 @Override public void onOpen() { try { Log.i(TAG, "exp ws open"); } catch (Throwable ignored) { } }
                 @Override public void onText(String s) {
+                    if (curMsgN < 2) { curMsgN++; try { Log.i(TAG, "exp msg: " + (s == null ? "null" : s.substring(0, Math.min(200, s.length())))); } catch (Throwable ignored) { } }
                     try {
                         org.json.JSONObject j = new org.json.JSONObject(s);
                         if (!"cur".equals(j.optString("t"))) return;
@@ -2129,7 +2136,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             super.onDraw(canvas);
             try {
 
-                if (cursorCx < 0 || cursorCy < 0 || System.currentTimeMillis() - cursorAt > 4000) { postInvalidateOnAnimation(); return; }
+                if (cursorCx < 0 || cursorCy < 0 || System.currentTimeMillis() - cursorAt > 600000) { postInvalidateOnAnimation(); return; }
                 if (surfaceView == null || surfaceView.getWidth() <= 0) return;
                 int capw = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
                 int caph = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
