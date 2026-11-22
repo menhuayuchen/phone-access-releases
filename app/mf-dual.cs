@@ -436,6 +436,19 @@ internal static class MfDual
     private static long mapStall;                             // Map 阻塞 >2ms 的帧数（双槽生效后应≈0）
     private static long mapTicksMax;                          // 单帧 Map 最长耗时
     private static SharpDX.Direct3D11.VideoProcessorOutputView outView;
+    // 2026-11-22【HDR 硬件通路】：让 VideoProcessor 直接吃 FP16（scRGB）→ 输出 NV12，
+    // 由硬件做 HDR→SDR（色彩/伽马/映射），省掉"像素着色器 tonemap + BGRA8 中间纹理"那一趟。
+    // 建不起来就自动回退到老的着色器路径（hdrVpHdrBroken）。
+    private static SharpDX.Direct3D11.VideoContext1 vctx1;
+    private static SharpDX.Direct3D11.VideoProcessorEnumerator venumF;   // FP16 输入的枚举器
+    private static SharpDX.Direct3D11.VideoProcessor vprocF;             // FP16 输入的处理器
+    private static SharpDX.Direct3D11.VideoProcessorOutputView outViewF; // FP16 处理器的输出视图
+    private static bool vpHdrReady;
+    private static bool vpHdrBroken;
+    // 2026-11-22 实测（AMD Radeon 610M，2304×1440 + HDR）：这条路**比着色器 tonemap 慢约 12%**
+    // （21.6fps vs 24.7fps，map 42ms vs 36ms）—— 这台核显的硬件 VP 处理 FP16→NV12 并不便宜。
+    // 所以默认关闭，只留实验开关 PA_MF_HDR_VP=1（换 Intel/NVIDIA 或新驱动可以再验一次）。
+    private static readonly bool vpHdrWanted = Environment.GetEnvironmentVariable("PA_MF_HDR_VP") == "1";
     private static int srcW, srcH;
     private static string vpNote = "否";
 
@@ -1134,12 +1147,74 @@ float4 ps_main(VToP i) : SV_Target
 
             vpNote = "是（D3D11 VideoProcessor，GPU 缩放 + BGRA→NV12）";
             L("VideoProcessor ok: " + srcW + "x" + srcH + " BGRA -> " + outW + "x" + outH + " NV12（GPU 内完成）");
+            // VideoContext1 只在"HDR 硬件通路"里用；拿不到就让 EnsureVpHdr 回退，不影响主流程。
+            try { vctx1 = dev.ImmediateContext.QueryInterface<SharpDX.Direct3D11.VideoContext1>(); }
+            catch { vctx1 = null; }
             return true;
         }
         catch (Exception ex)
         {
             L("!! VideoProcessor 初始化失败(step " + step + " " + VpStepName[Math.Min(step, 9)] + "): "
               + ex.GetType().Name + ": " + ex.Message);
+            return false;
+        }
+    }
+
+    // 2026-11-22【HDR 硬件通路】：FP16(scRGB) → VideoProcessor → NV12。
+    // 老路径是 FP16 →(像素着色器 软肩+sRGB)→ BGRA8 →(VP)→ NV12，多一趟全屏渲染 + 一张 BGRA8 中间纹理；
+    // 核显上这两趟很贵（实测 map 等 GPU 10~25ms/帧）。这条路让硬件视频处理器一步做完色彩/伽马/缩放。
+    private static bool EnsureVpHdr()
+    {
+        if (vpHdrReady) return true;
+        if (vpHdrBroken || !vpHdrWanted) return false;
+        try
+        {
+            if (vctx1 == null) { vpHdrBroken = true; L("[hdr] 没有 VideoContext1（需 Win10+）→ 保持着色器 tonemap"); return false; }
+            var cd = new SharpDX.Direct3D11.VideoProcessorContentDescription
+            {
+                InputFrameFormat = SharpDX.Direct3D11.VideoFrameFormat.Progressive,
+                InputWidth = srcW,
+                InputHeight = srcH,
+                OutputWidth = outW,
+                OutputHeight = outH,
+                Usage = SharpDX.Direct3D11.VideoUsage.PlaybackNormal
+            };
+            vdev.CreateVideoProcessorEnumerator(ref cd, out venumF);
+            // 这个版本的 SharpDX 没有 InputFormat 字段（格式由"输入视图"决定），
+            // 所以先问一句硬件支不支持 FP16 输入，不支持就老实回退着色器路径。
+            {
+                int sup = 0;
+                venumF.CheckVideoProcessorFormat(SharpDX.DXGI.Format.R16G16B16A16_Float, out sup);
+                if ((sup & (int)SharpDX.Direct3D11.VideoProcessorFormatSupport.Input) == 0)
+                {
+                    vpHdrBroken = true;
+                    try { venumF.Dispose(); venumF = null; } catch { }
+                    L("[hdr] 这台机器的 VideoProcessor 不支持 FP16 输入 → 回退着色器 tonemap");
+                    return false;
+                }
+            }
+            vdev.CreateVideoProcessor(venumF, 0, out vprocF);
+            var outDesc = new SharpDX.Direct3D11.VideoProcessorOutputViewDescription
+            {
+                Dimension = SharpDX.Direct3D11.VpovDimension.Texture2D,
+                Texture2D = new SharpDX.Direct3D11.Texture2DVpov { MipSlice = 0 }
+            };
+            vdev.CreateVideoProcessorOutputView(nv12Tex, venumF, outDesc, out outViewF);
+            // 输入声明成 scRGB 线性（DuplicateOutput1 给的 FP16 就是线性 scRGB），
+            // 输出声明成 NV12 有限范围 BT.709 —— 中间的 HDR→SDR 转换交给硬件视频处理器。
+            vctx1.VideoProcessorSetStreamColorSpace1(vprocF, 0, SharpDX.DXGI.ColorSpaceType.RgbFullG10NoneP709);
+            vctx1.VideoProcessorSetOutputColorSpace1(vprocF, SharpDX.DXGI.ColorSpaceType.YcbcrStudioG22LeftP709);
+            vpHdrReady = true;
+            L("[hdr] 硬件通路启用：VideoProcessor 直接 FP16 scRGB → NV12（省掉着色器 tonemap + BGRA8 中间纹理）");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            vpHdrBroken = true;
+            try { if (vprocF != null) { vprocF.Dispose(); vprocF = null; } } catch { }
+            try { if (venumF != null) { venumF.Dispose(); venumF = null; } } catch { }
+            try { if (outViewF != null) { outViewF.Dispose(); outViewF = null; } } catch { }
+            L("[hdr] 硬件通路建不起来（" + ex.GetType().Name + ": " + ex.Message + "）→ 回退着色器 tonemap");
             return false;
         }
     }
@@ -1390,11 +1465,22 @@ float4 ps_main(VToP i) : SV_Target
             // ⚠ 用 useTex 而不是改写 tex：tex 是 duplication 的 surface（必须 Dispose），
             //   色调映射的产物是**常驻** tmTex（绝不能 Dispose，否则下一帧就没目标了）。
             SharpDX.Direct3D11.Texture2D useTex = tex;
+            SharpDX.Direct3D11.VideoProcessor useVp = vproc;
+            SharpDX.Direct3D11.VideoProcessorEnumerator useNum = venum;
+            SharpDX.Direct3D11.VideoProcessorOutputView useOut = outView;
             if (srcHdr)
             {
-                var tm = TonemapToSdr(tex);
-                if (tm == null) { hdrBroken = true; HdrRebuild(); return false; }
-                useTex = tm;
+                // 2026-11-22：优先走硬件通路（FP16 直接进 VideoProcessor）；建不起来才用着色器 tonemap。
+                if (EnsureVpHdr())
+                {
+                    useVp = vprocF; useNum = venumF; useOut = outViewF;
+                }
+                else
+                {
+                    var tm = TonemapToSdr(tex);
+                    if (tm == null) { hdrBroken = true; HdrRebuild(); return false; }
+                    useTex = tm;
+                }
             }
             var inDesc = new SharpDX.Direct3D11.VideoProcessorInputViewDescription
             {
@@ -1402,7 +1488,7 @@ float4 ps_main(VToP i) : SV_Target
                 Dimension = SharpDX.Direct3D11.VpivDimension.Texture2D,
                 Texture2D = new SharpDX.Direct3D11.Texture2DVpiv { MipSlice = 0, ArraySlice = 0 }
             };
-            vdev.CreateVideoProcessorInputView(useTex, venum, inDesc, out iv);
+            vdev.CreateVideoProcessorInputView(useTex, useNum, inDesc, out iv);
             var stream = new SharpDX.Direct3D11.VideoProcessorStream
             {
                 Enable = true,
@@ -1412,7 +1498,7 @@ float4 ps_main(VToP i) : SV_Target
                 FutureFrames = 0,
                 PInputSurface = iv
             };
-            vctx.VideoProcessorBlt(vproc, outView, 0, 1, new SharpDX.Direct3D11.VideoProcessorStream[] { stream });
+            vctx.VideoProcessorBlt(useVp, useOut, 0, 1, new SharpDX.Direct3D11.VideoProcessorStream[] { stream });
             return true;
         }
         catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; return false; }
