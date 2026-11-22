@@ -3805,10 +3805,15 @@ function h264Ensure(wantCodec, force) {
       } catch { __others = 0; }
       // 注意：offer 这一侧"正要开始看"的那台设备还没被算进任何计数里，所以这里的 __others
       // 就是**其他观众**的人数。必须是 0 才允许切（哪怕只剩 1 个 WS 观众，也不能拉着它一起降级）。
-      if (__others === 0) {
+      // 2026-11-22【策略更新】：以前"还有别人在看就绝不切 H.264"，是因为当年切过去等于让所有人
+      // 落到 ffmpeg（2.7 核、延迟更差）。现在 H.264 也能跑原生零拷贝（nvenc/mf），代价只是
+      // 一次 1~2 秒的编码器重建 —— 比让这台设备掉到 5fps MJPEG 低频好得多。
+      // 因此：**只要切过去仍然是原生编码器**，有人在看也允许切；ffmpeg-only 的机器维持老规矩。
+      const __h264NativeOk = (wantCodec === 'h264') && (function () { try { return h264NativeWanted(); } catch (e) { return false; } })();
+      if (__others === 0 || __h264NativeOk) {
         if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
           h264.__lockWarnedAt = Date.now();
-          console.log('h264: 只有 1 个观众且它要 H.264 → 主路切 H.264（原生编码器/ffmpeg 都会是硬编；原生帧也会喂 RTC 侧车）');
+          console.log('h264: 切 H.264（其他观众 ' + __others + ' 个，切后仍是原生零拷贝 → 允许；他们会经历一次重建）');
         }
       } else {
         if (!h264.__lockWarnedAt || Date.now() - h264.__lockWarnedAt > 60000) {
@@ -3919,7 +3924,15 @@ async function offerSessionCodec(desired) {
     const __locked2 = (H264_CODEC_CFG === 'hevc') && !!(cfgH264 && cfgH264.nativeEncoder === true) && fileExists(NATIVE_ENC_EXE);
     if (__locked2 && String(desired) === 'h264') {
       const __others2 = Math.max(0, liveSessions) + ((h264.clients && h264.clients.size) || 0);
-      if (__others2 === 0) {
+      // 2026-11-22【逻辑修补】：主路**本来就是 h264** 时，再拒 h264 设备毫无意义 ——
+      // 切无可切（H264_CODEC===desired），也不会让任何 HEVC 观众降级。原来的判据只看
+      // "有没有别的观众"，于是典型坏场景：一台 http/RTC 手机把主路切到 h264 之后自己重连，
+      // 侧车还会短暂把它自己的旧会话算进 readers → others>0 → 409 → 掉 MJPEG 低频。
+      // 2026-11-22：主路已是 h264 → 切无可切，放行；否则只要切过去仍是原生零拷贝（h264NativeWanted）
+      // 也放行 —— 其他观众最多经历一次 1~2 秒重建，远好过这台掉 5fps MJPEG。ffmpeg-only 机器维持老规矩。
+      let __h264NativeOk2 = false;
+      try { __h264NativeOk2 = h264NativeWanted(); } catch (e) { }
+      if (__others2 === 0 || H264_CODEC === 'h264' || __h264NativeOk2) {
         __allowH264Switch = true;
         try { h264.__h264Temporary = 1; } catch (e) { }   // 编码器一停就回 HEVC（见 h264Stop）
         console.log('[rtc264-offer] 客户端要 h264，且没有其他观众 → 主路切 H.264（2026-11-22 起原生编码器也支持 H.264，且原生帧已喂 RTC 侧车 → 零拷贝不再让位给 ffmpeg）');
