@@ -98,6 +98,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private WsClient expWs;
     private final java.util.Map<String, Bitmap> cursorImgs = new java.util.HashMap<String, Bitmap>();
     private volatile String cursorShape = "arrow";
+    // 2026-11-22（稳定性）：缓存 Surface 屏幕偏移（不再每帧 IPC）+ 客户端看门狗计数
+    private volatile int surfOffX = 0, surfOffY = 0, zeroPresentTicks = 0;
     private LinearLayout bar;
     private TextView hud;
     private TextView handle;   // 2026-11-18：边缘把手（点它才弹出工具排，平时几乎不挡画面）
@@ -2133,10 +2135,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 float cy = cursorCy / (float) caph * vh;
                 float px = vw / 2f, py = vh / 2f;
                 // 用屏幕绝对坐标对齐（避免 CursorOverlay 与 SurfaceView 原点不同带来的偏移）
-                int[] svLoc = new int[2], ovLoc = new int[2];
-                surfaceView.getLocationOnScreen(svLoc);
-                getLocationOnScreen(ovLoc);
-                float offX = svLoc[0] - ovLoc[0], offY = svLoc[1] - ovLoc[1];
+                float offX = surfOffX, offY = surfOffY;
                 float x = (cx - px) * viewScale + px + viewTx + offX;
                 float y = (cy - py) * viewScale + py + viewTy + offY;
                 Bitmap bm = cursorImgs.get(cursorShape);
@@ -2243,6 +2242,22 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     // arrgap/arrjank = 帧**到达**的缺口（网络+服务端），gapmax/jank = 帧**呈现**的缺口（客户端）。
                     // 两者差不多 → 锅在上游；只有呈现有缺口 → 锅在解码/上屏。
                     long thisSecGap = arrGapMaxNs;
+                    // 2026-11-22（稳定性）：每秒刷新 Surface 偏移（供光标叠加层用，避免每帧 IPC）
+                    try {
+                        int[] p2 = new int[2];
+                        if (surfaceView != null) { surfaceView.getLocationOnScreen(p2); surfOffX = p2[0]; surfOffY = p2[1]; }
+                    } catch (Throwable ignored3) { }
+                    // 2026-11-22（客户端看门狗）：连续 3 秒上屏为 0 且流还在 → 认为解码/上屏卡死，重连视频
+                    try {
+                        if (decoder != null && streamW > 0 && decoder.lastPresentFps < 1) {
+                            zeroPresentTicks++;
+                            if (zeroPresentTicks >= 3) {
+                                Log.w(TAG, "看门狗：连续 " + zeroPresentTicks + "s 无上屏 → 重建视频连接");
+                                zeroPresentTicks = 0;
+                                try { reconnectNow(); } catch (Throwable ignored4) { }
+                            }
+                        } else { zeroPresentTicks = 0; }
+                    } catch (Throwable ignored5) { }
                     Log.i(TAG, String.format(java.util.Locale.US,
                             "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d rebuild=%d sz=%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
