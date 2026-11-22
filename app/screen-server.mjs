@@ -10738,6 +10738,24 @@ async function handler(req, res) {
       if (m.decodeFail === true && _dpcid) {
         try { devProfNoteDecodeFail(_dpcid, Number(m.failW) || 0); } catch { }
       }
+      // 2026-11-22 夜（wsDrops 调查时发现的真 bug）：一个弱设备的一次 auto 请求把共享主路
+      // 钉死在 6000kbps（`码率目标 6000kbps client=cdptazv auto=true`）→ 主人换回手机后，
+      // 手机的 auto 请求没带 kbps，谁也不把上限抬回来，ABR 只能在 6000 以下爬 → 画面一直糊。
+      // 规则：auto 请求且**没带 kbps**（页面不关心码率）时，把主路码率上限恢复到
+      //      min(配置码率, 这台设备档案能力)；只升不降，手动档不受影响。
+      try {
+        if (m.auto === true && _dpcid && !(Number(m.kbps) > 0)) {
+          const _cfgK = Number(cfgH264 && cfgH264.kbps) || 0;
+          let _pK = 0;
+          try { const _pp = DEVPROF[String(_dpcid).slice(0, 40)]; if (_pp && _pp.cap) _pK = Number(_pp.cap.kbps) || 0; } catch { }
+          let _wantK = _cfgK > 0 ? _cfgK : _pK;
+          if (_pK > 0) _wantK = _wantK > 0 ? Math.min(_wantK, _pK) : _pK;
+          if (_wantK > 0 && Number(H264_KBPS) < _wantK * 0.98) {
+            try { console.log('h264: [q] 主人 ' + String(_dpcid).slice(0, 12) + ' 的 auto 请求未带码率 → 主路码率上限 ' + H264_KBPS + ' → ' + _wantK + 'kbps'); } catch { }
+            m.kbps = _wantK;
+          }
+        }
+      } catch { }
       // 2026-11-17（用户反馈：码率像被锁死）：手动档要能压住 ABR。
       // 以前：手动把码率改成 20000 后，ABR 若还记着之前降到的 9800，下一轮又把编码器写回 9800，
       // 用户看到的就是「我明明调上去了，过一会儿自己又掉回来」。
