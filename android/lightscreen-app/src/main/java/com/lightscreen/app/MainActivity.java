@@ -1024,8 +1024,8 @@ public class MainActivity extends Activity {
                         int steps = (int) acc;           // 一格 = 1.0
                         if (steps != 0) {
                             acc -= steps;
-                            if (sink != null) sink.onWheel(-steps);   // 页面/后端约定：d>0 = 向上
-                            android.util.Log.d("LSIN", "wheel v=" + v + " steps=" + steps);
+                            if (sink != null) sink.onWheel(steps);    // 实测：AXIS_VSCROLL 正 = 向上，页面约定 d>0 = 向上，直接透传
+                            android.util.Log.d("LSIN", "wheel v=" + v + " steps=" + steps + " (v>0=up)");
                         }
                         return true;
                     }
@@ -1210,7 +1210,7 @@ public class MainActivity extends Activity {
                                     int stp = (int) capWheelAcc;
                                     if (stp != 0) {
                                         capWheelAcc -= stp;
-                                        injectWheel(-stp);             // 页面/后端约定：d>0 = 向上
+                                        injectWheel(stp);              // 实测：AXIS_VSCROLL 正 = 向上，直接透传 d>0=向上
                                         android.util.Log.d("LSIN", "capWheel v=" + sv + " steps=" + stp);
                                     }
                                     return true;
