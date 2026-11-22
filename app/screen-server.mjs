@@ -1498,6 +1498,16 @@ function h264WsNeedKey(ws) {
     // ffmpeg 路径没有 stdin 关键帧请求（它的 GOP/irMs 自己管）：不做，靠原生编码器的按需 IDR。
   } catch { }
 }
+// 2026-11-22 深夜：高水位自适应。固定 96KB 在 2560×1600@120 / 50M 下只够放 ~1.8 帧，
+// 一有突发就 gap + 等关键帧（实测 wsDrops 涨到 2.6 万）。按"3 帧的字节数"取，夹在 96~320KB。
+function h264WsHighNow() {
+  try {
+    const fps = Math.max(15, Number(H264_FPS) || 60);
+    const kbps = Math.max(2000, Number(ABR && ABR.kbps ? ABR.kbps : H264_KBPS) || 20000);
+    const per = (kbps * 1000 / 8) / fps;        // 平均每帧字节
+    return Math.min(320 * 1024, Math.max(96 * 1024, Math.round(per * 3)));
+  } catch { return 96 * 1024; }
+}
 function h264SendFrame(ws, tsUs, key, data) {
   // 2026-11-21：**暂停的观众不许拖垮自适应**。
   // 缓冲退到低水位 → 解除暂停，请求一个 IDR 再放行（避免花屏）。
@@ -1514,10 +1524,38 @@ function h264SendFrame(ws, tsUs, key, data) {
       return;   // 暂停期间：不发、不计数（关键：不喂 ABR 的 gap 信号）
     }
   }
+  // 2026-11-22 深夜（实测抓到）：暂停判定原来放在下面的 else-if 里，一旦进入 __gap（等关键帧）
+  // 就永远执行不到 → 客户端不读时 buffer 会一路涨到 19MB、丢 2.6 万帧，ABR 也被拖死。
+  // 现在**先**检查"缓冲持续超阈值"，不论是否在等关键帧。
+  if (!ws.__paused && ws.bufferedAmount > h264WsHighNow()) {
+    if (!ws.__gapAt) ws.__gapAt = Date.now();
+    if (Date.now() - ws.__gapAt > 1500) {
+      ws.__paused = true;
+      h264WsPausedNow++;
+      h264WsPausedCount++;
+      try {
+        console.log('h264: 判定客户端暂停（缓冲 ' + Math.round(ws.bufferedAmount / 1024) + 'KB 持续 '
+          + (Date.now() - ws.__gapAt) + 'ms，client=' + String(ws.__cid || '-').slice(0, 12) + '）'
+          + ' → 停止发送、冻结自适应');
+      } catch { }
+      return;
+    }
+  }
+  // 2026-11-22：死客户端硬保护：缓冲 >8MB 持续 5 秒 → 踢掉，让客户端重连（避免 19MB 堆积）
+  try {
+    if (ws.bufferedAmount > 8 * 1024 * 1024) {
+      if (!ws.__kickAt) ws.__kickAt = Date.now();
+      else if (Date.now() - ws.__kickAt > 5000) {
+        console.log('h264: 客户端缓冲 ' + Math.round(ws.bufferedAmount / 1024) + 'KB 持续 5s → 断开重连（client=' + String(ws.__cid || '-').slice(0, 12) + '）');
+        try { ws.terminate(); } catch { }
+        return;
+      }
+    } else { ws.__kickAt = 0; }
+  } catch { }
   if (ws.__gap) {
     // 等关键帧期间：delta 帧一律不发（发了就是花屏）
     if (!key) { h264WsDropCount++; ws.__dropN = (ws.__dropN | 0) + 1; return; }
-  } else if (ws.bufferedAmount > H264_WS_HIGH) {
+  } else if (ws.bufferedAmount > h264WsHighNow()) {
     // 连续塞满超过 1.5 秒 → 不是"网络抖一下"，是客户端根本不在读（退后台/被节流）→ 判暂停
     if (ws.__gapAt && (Date.now() - ws.__gapAt) > 1500 && !ws.__paused) {
       ws.__paused = true;
