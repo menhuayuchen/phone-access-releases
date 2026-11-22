@@ -475,6 +475,20 @@ static string intervalFile;          // server-written fps cap, so the link can 
     {
         if (dxgiTried) return dxgiOk;
         dxgiTried = true;
+        // 2026-11-22 深夜（客户端应急开关）：exe 同目录放一个空文件 capture.nodxgi → 强制走 GDI。
+        // 用途：某些机器上 UU/GameViewer 虚拟显示器会把 DXGI 抓到错误的桌面（客户 3192x1368 事故），
+        // 换新 capture 之前/之后都可以用它一键验证"换成 GDI 是否恢复正常"，**不需要禁用虚拟显示器**。
+        try
+        {
+            string mx = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "capture.nodxgi");
+            if (File.Exists(mx))
+            {
+                Log("capture.nodxgi 存在 -> 强制 GDI（不用 DXGI，画面正确但帧率较低）");
+                dxgiOk = false;
+                return false;
+            }
+        }
+        catch { }
         try
         {
             // 2026-11-22 深夜（客户现场定案）：**不能再"默认适配器 + 输出 0"了**。
