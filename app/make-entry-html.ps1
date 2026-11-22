@@ -6,7 +6,8 @@
 # 用默认浏览器打开一次就够了：二维码、网址、机器码、接下来要做的三步都在同一页里。
 #
 # 2026-11-22 用户要求：
-#   · 把「开 HTTPS 的方法」写进这一页（很重要：http 只能 5fps 低频画面），
+#   · 把「开 HTTPS 的方法」写进这一页（口径：开了之后画质/延迟/声音更好；
+#     http 也能看 —— 走 WebRTC H.264，实测同样 60fps，别写成"http 只有低频画面"），
 #     后台地址给清楚、可复制、醒目；
 #   · 带密钥的入口网址也加「复制」按钮。
 #
@@ -143,11 +144,19 @@ if ($urls.Count -gt 0) {
 }
 [void]$sb.AppendLine('</div></div></div>')
 
-# --- 卡片 2：先开 HTTPS（很重要；http 只有低频画面）---
-[void]$sb.AppendLine('<div class="card hot"><h2>② 先开 HTTPS（很重要，不做只有低频画面）</h2>')
-[void]$sb.AppendLine('<div class="step"><span class="imp">为什么必须开：</span>手机用 <b>http</b> 地址打开时，浏览器不给 WebCodecs，' +
-    '只能走 <b>5 帧/秒的低频画面</b>（声音也只能用兼容模式）；只有 <b>https</b> 地址才有高清、流畅、能开声音。' +
-    '这台电脑已经装好 Tailscale，HTTPS 只差在后台点一下（每个账号一次）。</div>')
+# --- 卡片 2：建议开 HTTPS（开了画质/延迟/声音更好）---
+# 2026-11-22 用户更正：不能写成"http 就是低频画面" —— http 走 WebRTC H.264，实测也能 60fps。
+# 正确口径是"开了之后更好"：高清通道（HEVC/WebCodecs）、更跟手、声音完整、能装成 App。
+[void]$sb.AppendLine('<div class="card hot"><h2>② 建议开启 HTTPS（开启后画质、延迟、声音都更好）</h2>')
+[void]$sb.AppendLine('<div class="step"><span class="imp">开了有什么区别：</span>' +
+    '手机用 <b>http</b> 地址也能看、也能点（走 WebRTC H.264，实测同样 60fps），' +
+    '但浏览器在 http 下只给一部分能力；换成 <b>https</b> 之后是<b>完整通道</b>：</div>')
+[void]$sb.AppendLine('<div class="step" style="margin-left:2px">' +
+    '· <b>更高清</b>：可用 HEVC 硬解与 WebCodecs 直解，同码率下画面更清楚；<br>' +
+    '· <b>更跟手</b>：少一层中转，触屏反馈更快；<br>' +
+    '· <b>声音完整</b>：可用 AudioWorklet 播放，弱网下不容易"变怪"；<br>' +
+    '· <b>能装成 App</b>：可添加到主屏幕，像 App 一样点开。</div>')
+[void]$sb.AppendLine('<div class="step">这台电脑已经装好 Tailscale，HTTPS 只差在后台点一下（每个账号一次）。</div>')
 [void]$sb.AppendLine('<div class="step"><b>第 1 步</b>：复制下面这个后台地址，在浏览器打开；用<b>和电脑同一个 Tailscale 账号</b>登录 →' +
     ' 左侧 <b>DNS</b> → 找到 <b>HTTPS Certificates</b> → 点 <b>Enable HTTPS</b>。</div>')
 [void]$sb.AppendLine('<div class="urlrow"><a class="url" href="' + $tsAdminUrl + '" target="_blank" rel="noreferrer">' +
@@ -155,7 +164,7 @@ if ($urls.Count -gt 0) {
 [void]$sb.AppendLine('<div class="step"><b>第 2 步</b>：回到本机打开轻屏网页 →「设置」→「网络」→ 点 <b>「一键开启远程 HTTPS」</b>，等十几秒。' +
     '（若提示证书还没就绪，等 1~2 分钟再点一次。）</div>')
 [void]$sb.AppendLine('<div class="step"><b>第 3 步</b>：把上面第①张卡片里 <b>https://…ts.net</b> 开头的地址复制到手机打开，' +
-    '确认顶栏显示「高清」而不是「低频画面」。</div>')
+    '顶栏会显示「高清」（走的是完整通道）。</div>')
 [void]$sb.AppendLine('<div class="tip">证书由 Tailscale 自动签发，<b>手机不用装任何证书</b>；' +
     '以后换电脑/换账号才需要重做一次。</div></div>')
 
