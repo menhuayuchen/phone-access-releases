@@ -98,6 +98,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private WsClient expWs;
     private final java.util.Map<String, Bitmap> cursorImgs = new java.util.HashMap<String, Bitmap>();
     private volatile String cursorShape = "arrow";
+    private volatile float curHx = 0, curHy = 0;   // 光标热点（PC 物理像素）
     // 2026-11-22（稳定性）：缓存 Surface 屏幕偏移（不再每帧 IPC）+ 客户端看门狗计数
     private volatile int surfOffX = 0, surfOffY = 0, zeroPresentTicks = 0;
     private LinearLayout bar;
@@ -2050,6 +2051,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     // 2026-11-22（P0·真光标同源移植）：订阅 /ws-exp 的 {t:"cur"}，图片与网页版完全一致（含形状切换）。
     private void startCursorStream() {
+        try { Log.i(TAG, "exp ws connecting: " + joinWs(base, "/ws-exp")); } catch (Throwable ignored) { }
         try {
             String url = joinWs(base, "/ws-exp") + "?k=" + enc(key) + "&client=" + enc(client);
             expWs = new WsClient(url, new WsClient.Listener() {
@@ -2061,6 +2063,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         double x = j.optDouble("x", -1), y = j.optDouble("y", -1);
                         if (x < 0 || y < 0) return;
                         cursorCx = (float) x; cursorCy = (float) y; cursorAt = System.currentTimeMillis();
+                        try { curHx = (float) j.optDouble("hx", 0); curHy = (float) j.optDouble("hy", 0); } catch (Throwable ignored) { }
                         String sh = j.optString("s", "arrow");
                         if (sh != null && sh.length() > 0) cursorShape = sh;
                         String img = j.optString("img", "");
@@ -2141,8 +2144,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 Bitmap bm = cursorImgs.get(cursorShape);
                 if (bm == null) bm = cursorImgs.get("arrow");
                 if (bm != null) {
-                    // 图片是 Windows 真实光标（与网页版同源）；左上角对准位置
-                    canvas.drawBitmap(bm, x, y, null);
+                    // 与网页版同源：按"PC像素→视口像素"缩放，并用热点(hx,hy)对齐触摸点
+                    float k = (capw > 0 ? (vw / (float) capw) : 1f) * Math.max(0.01f, viewScale);
+                    android.graphics.Rect dst = new android.graphics.Rect(
+                            Math.round(x - curHx * k), Math.round(y - curHy * k),
+                            Math.round(x - curHx * k + bm.getWidth() * k),
+                            Math.round(y - curHy * k + bm.getHeight() * k));
+                    canvas.drawBitmap(bm, null, dst, null);
                 } else {
                     // 图还没到：画一个小圆点兜底（不再手绘箭头）
                     pFill.setColor(0xFFFFFFFF);
@@ -2252,9 +2260,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         if (decoder != null && streamW > 0 && decoder.lastPresentFps < 1) {
                             zeroPresentTicks++;
                             if (zeroPresentTicks >= 3) {
-                                Log.w(TAG, "看门狗：连续 " + zeroPresentTicks + "s 无上屏 → 重建视频连接");
+                                Log.w(TAG, "看门狗：连续 " + zeroPresentTicks + "s 无上屏 → 重建 Activity（解码器/WS 全重置）");
                                 zeroPresentTicks = 0;
-                                try { reconnectNow(); } catch (Throwable ignored4) { }
+                                // 2026-11-22：卡死时 backlog=12 不会随 WS 重连恢复（解码器输出缓冲没释放），
+                                // 直接 recreate 是最可靠的硬重置（代价是无画面 ~1s，但好过永久冻结）。
+                                try { ui.post(new Runnable() { @Override public void run() { try { recreate(); } catch (Throwable ignored6) { } } }); } catch (Throwable ignored4) { }
                             }
                         } else { zeroPresentTicks = 0; }
                     } catch (Throwable ignored5) { }
