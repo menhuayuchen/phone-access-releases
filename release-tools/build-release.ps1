@@ -67,10 +67,17 @@ $drop = @(
   'supervisor.heartbeat','supervisor.lock','viewers.count','maintenance.flag','plugin-sync.stamp','plugin-sync.pending',
   'capture.mode','capture.interval','screen-latest.jpg','ultra-usage.json','PARAMETERIZATION.md','check-health.ps1',
   'rotate-key.ps1','maintenance.ps1','harden-firewall.ps1','sync-profile.ps1','sync-profile.cmd','sync-profile-plugins.ps1',
-  'plugin-sync-exclude.txt','win-scan.ps1','pack.ps1.bak','product-config.ps1.bak','start-phone-access.ps1.bak'
+  'plugin-sync-exclude.txt','win-scan.ps1','pack.ps1.bak','product-config.ps1.bak','start-phone-access.ps1.bak',
+  # 2026-11-22：开发探针 / 旧二进制备份 / 测试结果，不该进发布包
+  'upgrade-rc3.result.txt','bin\enc-probe.exe','bin\enc-probe2.exe','bin\mf-enc-test.exe','bin\mf-probe.exe',
+  'bin\nvpreset-spike.exe','bin\xadapter-probe.exe'
 )
 $n = 0
 foreach ($f in $drop) { $p = Join-Path $stg $f; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force; $n++ } }
+# 2026-11-22：bin 下的 *.bak-*（旧二进制备份）也一律不清进包
+foreach ($f in Get-ChildItem -LiteralPath (Join-Path $stg 'bin') -File -Filter '*.bak*' -ErrorAction SilentlyContinue) {
+  Remove-Item -LiteralPath $f.FullName -Force; $n++
+}
 foreach ($f in Get-ChildItem -LiteralPath $stg -Filter *.log) { Remove-Item -LiteralPath $f.FullName -Force; $n++ }
 foreach ($f in Get-ChildItem -LiteralPath $stg -Filter *.cs) { Remove-Item -LiteralPath $f.FullName -Force; $n++ }
 foreach ($f in Get-ChildItem -LiteralPath $stg -Filter 'qr-cache-*.png') { Remove-Item -LiteralPath $f.FullName -Force; $n++ }
