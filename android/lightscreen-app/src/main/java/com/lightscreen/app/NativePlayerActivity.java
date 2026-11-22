@@ -1,7 +1,10 @@
 package com.lightscreen.app;
 
 import android.app.Activity;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
@@ -82,6 +85,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private String wantCodec = "hevc";
 
     private VideoSurface surfaceView;
+    // 2026-11-22（P0·真光标）：客户端自己画一个光标叠加层（服务端 /cursor 给采集坐标）。
+    private CursorOverlay cursorView;
+    private volatile float cursorCx = -1, cursorCy = -1;
+    private volatile long cursorAt = 0;
+    private volatile boolean cursorRunning = false;
+    private volatile boolean cursorLogged = false;
     private LinearLayout bar;
     private TextView hud;
     private TextView handle;   // 2026-11-18：边缘把手（点它才弹出工具排，平时几乎不挡画面）
@@ -242,6 +251,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         sp.gravity = Gravity.CENTER;
         root.addView(surfaceView, sp);
+        // 2026-11-22（P0·真光标）：光标层放在视频之上、HUD/按钮之下。
+        cursorView = new CursorOverlay(this);
+        cursorView.setClickable(false);
+        cursorView.setFocusable(false);
+        root.addView(cursorView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         hud = new TextView(this);
         hud.setTextColor(Color.parseColor("#B9F6CA"));
@@ -295,6 +310,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         buildSheet(root);   // 2026-11-18：更多抽屉（网页版 #paSheet 的移植）
         applyImmersive();
         startAux();   // 输入 + 音频：只建一次（与视频的 Surface 无关）
+        startCursorPoll();   // 2026-11-22（P0）：真光标轮询（/cursor）
         fetchCaptureSpace();   // 后台问一次"采集分辨率"，异步回来，不阻塞首帧
 
         // 触摸 → 服务端输入通道
@@ -1721,6 +1737,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     @Override protected void onDestroy() {
+        cursorRunning = false;
         try { ui.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
         stopStream();
         stopAux();
@@ -2020,6 +2037,86 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private String moveJson(float vx, float vy) {
         return "{\"t\":\"move\",\"x\":" + mapX(vx) + ",\"y\":" + mapY(vy) + "}";
+    }
+
+    // 2026-11-22（P0·真光标）：每 100ms 问一次服务端光标位置（采集坐标），交给 CursorOverlay 画。
+    private void startCursorPoll() {
+        if (cursorRunning) return;
+        cursorRunning = true;
+        Thread th = new Thread(new Runnable() {
+            @Override public void run() {
+                while (cursorRunning) {
+                    try {
+                        String url = joinHttp(base, "/cursor") + "?k=" + enc(key);
+                        String s;
+                        try { s = httpGet(url, false); }
+                        catch (Exception e1) {
+                            if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) s = httpGet(url, true);
+                            else throw e1;
+                        }
+                        int x = jInt(s, "x"), y = jInt(s, "y");
+                        if (x >= 0 && y >= 0) {
+                            cursorCx = x; cursorCy = y; cursorAt = System.currentTimeMillis();
+                            if (!cursorLogged) { cursorLogged = true; Log.i(TAG, "cursor poll ok: " + x + "," + y); }
+                        } else if (!cursorLogged) { cursorLogged = true; Log.i(TAG, "cursor poll: x<0 (" + s + ")"); }
+                    } catch (Throwable e) {
+                        if (!cursorLogged) { cursorLogged = true; Log.e(TAG, "cursor poll fail: " + e); }
+                    }
+                    try { Thread.sleep(100); } catch (Throwable ignored) { break; }
+                }
+            }
+        });
+        th.setDaemon(true);
+        th.start();
+    }
+
+    /** 真光标叠加层：采集坐标 → 视口坐标（含缩放/平移逆映射的**正向**）。 */
+    private final class CursorOverlay extends View {
+        private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        CursorOverlay(android.content.Context c) {
+            super(c);
+            pFill.setStyle(Paint.Style.FILL);
+            pFill.setColor(0xFFFFFFFF);
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(dp(1));
+            pStroke.setColor(0xCC000000);
+        }
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            try {
+
+                if (cursorCx < 0 || cursorCy < 0 || System.currentTimeMillis() - cursorAt > 4000) { postInvalidateOnAnimation(); return; }
+                if (surfaceView == null || surfaceView.getWidth() <= 0) return;
+                int capw = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
+                int caph = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
+                float vw = surfaceView.getWidth(), vh = surfaceView.getHeight();
+                float cx = cursorCx / (float) capw * vw;
+                float cy = cursorCy / (float) caph * vh;
+                float px = vw / 2f, py = vh / 2f;
+                // 用屏幕绝对坐标对齐（避免 CursorOverlay 与 SurfaceView 原点不同带来的偏移）
+                int[] svLoc = new int[2], ovLoc = new int[2];
+                surfaceView.getLocationOnScreen(svLoc);
+                getLocationOnScreen(ovLoc);
+                float offX = svLoc[0] - ovLoc[0], offY = svLoc[1] - ovLoc[1];
+                float x = (cx - px) * viewScale + px + viewTx + offX;
+                float y = (cy - py) * viewScale + py + viewTy + offY;
+                float s = dp(9);
+                path.reset();
+                path.moveTo(x, y);
+                path.lineTo(x, y + s * 1.6f);
+                path.lineTo(x + s * 0.42f, y + s * 1.22f);
+                path.lineTo(x + s * 0.95f, y + s * 1.5f);
+                path.lineTo(x + s * 1.2f, y + s * 1.28f);
+                path.lineTo(x + s * 0.66f, y + s * 0.98f);
+                path.lineTo(x + s * 1.15f, y + s * 0.9f);
+                path.close();
+                canvas.drawPath(path, pStroke);
+                canvas.drawPath(path, pFill);
+            } catch (Throwable ignored) { }
+            postInvalidateOnAnimation();
+        }
     }
 
     // 视图坐标 → **采集（远程桌面）坐标**。参照系必须是采集分辨率，不是流分辨率（见 fetchCaptureSpace）。
