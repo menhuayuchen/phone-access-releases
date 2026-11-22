@@ -718,7 +718,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-22.08';
+  const PA_PAGE_VER = '2026-11-22.09';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5242,6 +5242,17 @@ async function startH264() {
                 h264.latBuf = h264.latBuf || [];
                 h264.latBuf.push(Math.round(_lat * 10) / 10);
                 if (h264.latBuf.length > 20) h264.latBuf.shift();
+                // 2026-11-22（协议 v2）：上屏耗时 = rVFC − 解码输出（只算本帧，>1s 视为过期）
+                try {
+                  if (h264.decAt) {
+                    var _pres = performance.now() - h264.decAt;
+                    if (_pres >= 0 && _pres < 1000) {
+                      if (!h264.v2) h264.v2 = { last: 0, gapMax: 0, badSec: 0, decBuf: [], presBuf: [], upAt: Date.now() };
+                      h264.v2.presBuf.push(Math.round(_pres * 10) / 10);
+                      if (h264.v2.presBuf.length > 30) h264.v2.presBuf.shift();
+                    }
+                  }
+                } catch (e3) { }
               }
             }
           } catch (e0) { }
@@ -5283,6 +5294,15 @@ async function startH264() {
           if (p && p.catch) p.catch(function () { try { frame.close(); } catch (e) { } });
           h264.frames++;
           h264.lastFrameAt = Date.now();   // 2026-11-21：WS 保活判定用（见僵尸连接看门狗）
+          // 2026-11-22（协议 v2）：解码耗时 = 输出回调 − 该帧到达时刻
+          try {
+            h264.decAt = performance.now();
+            if (h264.arrAt && h264.decAt >= h264.arrAt) {
+              if (!h264.v2) h264.v2 = { last: 0, gapMax: 0, badSec: 0, decBuf: [], presBuf: [], upAt: Date.now() };
+              h264.v2.decBuf.push(Math.round((h264.decAt - h264.arrAt) * 10) / 10);
+              if (h264.v2.decBuf.length > 30) h264.v2.decBuf.shift();
+            }
+          } catch (e2) { }
           h264.fpsN++;
           const now = Date.now();
           if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; try { updateWsHud(); } catch (e) { } }
@@ -5312,6 +5332,15 @@ async function startH264() {
           h264.ctx.drawImage(f, 0, 0, _cv.width, _cv.height);
           h264.frames++;
           h264.lastFrameAt = Date.now();   // 2026-11-21：WS 保活判定用（见僵尸连接看门狗）
+          // 2026-11-22（协议 v2）：解码耗时 = 输出回调 − 该帧到达时刻
+          try {
+            h264.decAt = performance.now();
+            if (h264.arrAt && h264.decAt >= h264.arrAt) {
+              if (!h264.v2) h264.v2 = { last: 0, gapMax: 0, badSec: 0, decBuf: [], presBuf: [], upAt: Date.now() };
+              h264.v2.decBuf.push(Math.round((h264.decAt - h264.arrAt) * 10) / 10);
+              if (h264.v2.decBuf.length > 30) h264.v2.decBuf.shift();
+            }
+          } catch (e2) { }
           h264.fpsN++;
           const now = Date.now();
           if (now - h264.fpsAt >= 1000) { h264.fps = h264.fpsN * 1000 / (now - h264.fpsAt); h264.fpsAt = now; h264.fpsN = 0; try { updateWsHud(); } catch (e) { } }
@@ -5486,7 +5515,18 @@ async function startH264() {
     const buf = new Uint8Array(ev.data);
     if (buf.length < 9) return;
     // 2026-11-17（延迟测量）：这一帧到达手机的时刻。rVFC 上屏时会减掉它算出"解码+合成"延迟。
-    try { h264.arrAt = performance.now(); } catch (e0) { }
+    try {
+      h264.arrAt = performance.now();
+      // 2026-11-22（协议 v2）：到达间隔统计（给 /h264-client-health 的 arrGapMs/badSec）
+      if (!h264.v2) h264.v2 = { last: 0, gapMax: 0, badSec: 0, decBuf: [], presBuf: [], upAt: Date.now() };
+      var _v2 = h264.v2;
+      if (_v2.last) {
+        var _gap = h264.arrAt - _v2.last;
+        if (_gap > _v2.gapMax) _v2.gapMax = _gap;
+        if (_gap >= 120) _v2.badSec++;
+      }
+      _v2.last = h264.arrAt;
+    } catch (e0) { }
     if (!h264.configured) return;
     // 2026-11-17（平板实测踩到的竞态）：解码器可能已被关（切档/回落/重建），但旧 socket 还在喂帧，
     // 结果是一串 "Cannot call 'decode' on a closed codec" —— 被误判成"HEVC 解不了"再回落一次。
@@ -5623,6 +5663,40 @@ try {
 } catch (e) { }
 // 2026-11-17（WS+HEVC 诊断）：WebSocket 通道的周期自报。字段与 [wc264-diag] 对齐，
 // 服务端只多一个 ws=1 和 codec=；mbps 用 wsBytes 的增量算（这是**实际收到**的码率）。
+// 2026-11-22（协议 v2）：每 5 秒上报延迟分段与健康（ABR/排障与原生播放器共用同一口径）
+function paHealthV2() {
+  try {
+    if (state.mode !== 'h264' || !h264.ws || !h264.v2) return;
+    var v = h264.v2;
+    function _p50(a) {
+      if (!a || !a.length) return 0;
+      var s = a.slice().sort(function (x, y) { return x - y; });
+      return Math.round(s[Math.floor(s.length / 2)] * 10) / 10;
+    }
+    var _client = '';
+    try { _client = (typeof paClientId === 'function') ? paClientId() : ''; } catch (e) { }
+    var body = JSON.stringify({
+      client: _client,
+      mode: 'web',
+      stream: 1,
+      upSec: Math.round((Date.now() - v.upAt) / 1000),
+      arrGapMs: Math.round(v.gapMax || 0),
+      badSec: v.badSec || 0,
+      presentFps: Math.round((h264.useTrack ? h264.dispFps : h264.fps) || 0),
+      dropFps: 0,
+      decMs: _p50(v.decBuf),
+      presentMs: _p50(v.presBuf),
+      decFps: Math.round(h264.fps || 0),
+      dispFps: Math.round((h264.useTrack ? h264.dispFps : h264.fps) || 0)
+    });
+    v.gapMax = 0;
+    v.badSec = 0;
+    fetch('/h264-client-health?k=' + encodeURIComponent(KEY), {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: body, cache: 'no-store'
+    }).catch(function () { });
+  } catch (e) { }
+}
+try { setInterval(paHealthV2, 5000); } catch (e) { }
 function ws264Diag() {
   try {
     if (state.mode !== 'h264' || !h264.ws) return;
@@ -13768,7 +13842,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-22.08';
+export const PAGE_VER = '2026-11-22.09';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
