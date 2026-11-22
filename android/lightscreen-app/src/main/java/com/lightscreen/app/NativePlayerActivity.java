@@ -2176,7 +2176,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 + ",\"upSec\":" + upSec
                 + ",\"arrJank\":" + jankAll
                 + ",\"presentFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastPresentFps)
-                + ",\"dropFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastDropFps) + "}";
+                + ",\"dropFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastDropFps)
+                // 2026-11-22（协议 v2）：和网页端同一口径 —— 解码/上屏耗时 + 模式/流号
+                + ",\"decMs\":" + String.format(java.util.Locale.US, "%.1f", d.decEmaMs)
+                + ",\"presentMs\":" + String.format(java.util.Locale.US, "%.1f", d.presEmaMs)
+                + ",\"decFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastDecodeFps)
+                + ",\"dispFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastPresentFps)
+                + ",\"mode\":\"native\",\"stream\":" + (chosenStream == 2 ? 2 : 1) + "}";
         final String url = joinHttp(base, "/h264-client-health") + "?k=" + enc(key) + "&client=" + enc(client);
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
@@ -2677,6 +2683,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private volatile long gapMaxNs = 0;   // 本窗口内最长的一次呈现间隔
         private volatile int gapJank = 0;     // 本窗口内 >33ms（掉到 30Hz 以下）的次数
         private volatile long lastPresentNs = 0;
+        // 2026-11-22（协议 v2）：解码/上屏耗时 EMA（dec=提交→release，present=release→OnFrameRendered）
+        private volatile long lastInNs = 0;
+        private volatile long lastOutNs = 0;
+        private volatile double decEmaMs = 0, presEmaMs = 0;
         private volatile int rebuilds = 0;    // 解码器重建次数（换档/换 codec 会重建，期间无帧）
         // 最近一次 stats() 算出的数字，给 statsTick 打一行 ASCII 日志用
         // （logcat 里中文/换行都不好解析，机器读的那行必须只有 ASCII）。
@@ -2746,6 +2756,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         @Override public void onFrameRendered(MediaCodec c, long ptsUs, long nanoTime) {
                             rendered++;
                             long now = System.nanoTime();
+                            try {
+                                if (lastOutNs > 0) {
+                                    double __pres = (now - lastOutNs) / 1000000.0;
+                                    if (__pres >= 0 && __pres < 2000) presEmaMs = presEmaMs * 0.9 + __pres * 0.1;
+                                }
+                            } catch (Throwable ignored2) { }
                             long prev = lastPresentNs;
                             lastPresentNs = now;
                             if (prev > 0) {
@@ -2800,6 +2816,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 if (payload.length > in.capacity()) { drops++; return; }
                 in.put(payload);
                 c.queueInputBuffer(idx, 0, payload.length, ptsUs, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                lastInNs = System.nanoTime();
                 frames++;
                 pendingOut++;
                 if (pendingOut < BACKLOG_LIMIT) backlogOn = false;
@@ -2821,6 +2838,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         pumped++;
                         if (pendingOut > 0) pendingOut--;
                         if (pendingOut < BACKLOG_LIMIT) backlogOn = false;
+                        long __outNs = System.nanoTime();
+                        if (lastInNs > 0) {
+                            double __dec = (__outNs - lastInNs) / 1000000.0;
+                            if (__dec >= 0 && __dec < 2000) decEmaMs = decEmaMs * 0.9 + __dec * 0.1;
+                        }
+                        lastOutNs = __outNs;
                         c.releaseOutputBuffer(out, true);
                         continue;
                     }
