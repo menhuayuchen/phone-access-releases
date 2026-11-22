@@ -2034,6 +2034,7 @@ setInterval(() => { try { h264Abr2Tick(); } catch { } }, 2000);
       try { st = statSync(CFG_FILE); } catch { return; }
       if (st.mtimeMs === cfgMtime) return;
       cfgMtime = st.mtimeMs;
+      paPhase('config:reload');
       let j = null; try { j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch (e) { console.log('h264: 配置热重载失败（JSON 解析错误）: ' + String(e && e.message || e)); return; }
       const h = (j && j.screen && j.screen.h264) || {};
       // 2026-11-20：mf 开关也参与热重载（省一次重启就能验/回滚）。
@@ -3621,6 +3622,7 @@ function h264Start() {
   try {
     // 2026-11-13：spawn 在 Windows 上是同步的（libuv CreateProcess），冷启动/杀软扫描时
     // 可能把事件循环卡住几百毫秒到 1 秒多；这里专门计时，方便和 [lag] 对照。
+    paPhase('encoder:spawn');
     const _spawnT0 = Date.now();
     if (preOn) {
       // 先起预处理器，再把它的 stdout 接到 ffmpeg 的 stdin（与 GDI 兜底那条路同一个套路）
@@ -3680,6 +3682,7 @@ function h264Start() {
     return;
   }
   h264.proc = proc;
+  paPhase('encoder:running');
     h264.startedAt = Date.now();
   h264AttachEncoder(proc);
 }
@@ -3833,6 +3836,7 @@ function h264StartWindow() {
 }
 
 function h264Stop() {
+  paPhase('encoder:stop');
   if (h264.stopTimer) { clearTimeout(h264.stopTimer); h264.stopTimer = null; }
   // 2026-11-17（非 HEVC 设备的临时切档）：为了给"吃不动 HEVC 的设备"临时切到 ffmpeg H.264 之后，
   // 编码器一停就把 codec 愿望**恢复成配置默认（HEVC）** —— 否则下一次启动还会是 H.264，
@@ -4390,6 +4394,7 @@ function start264() {
     let outFd = -1;
     try { outFd = openSync(logPath, 'a'); } catch { outFd = -1; }
     try {
+      paPhase('sidecar:spawn');
       side264 = spawn(RTC264_EXE, args, { stdio: ['ignore', outFd >= 0 ? outFd : 'ignore', outFd >= 0 ? outFd : 'ignore'], windowsHide: true });
       console.log('rtc264: 侧车已拉起 pid=' + side264.pid + ' port=' + RTC264_PORT + ' turn=' + RTC264_TURN_PORT);
     } catch (e) {
@@ -8415,7 +8420,7 @@ async function handler(req, res) {
         + ' mode=' + sourceState.mode + ' raw=' + (rawStamp ? ((Date.now() - rawStamp) / 1000).toFixed(1) : -1)
         + ' blk=' + st.blocked + ' blkage=' + st.ageMs + ' uq=' + uqField + fgField
         + ' rtc=' + JSON.stringify(rtc.stats()) + ' input=' + JSON.stringify(inForOut)
-        + ' pv=' + PAGE_VER);
+        + ' pv=' + PAGE_VER + ' pid=' + process.pid);
     return;
   }
 
@@ -12842,6 +12847,9 @@ setTimeout(() => {
 // 从日志里根本看不出来 —— 只有 audio.exe 的 write timeout 是间接证据，且它还会
 // 丢 PCM（听感发糊/断续）+ 让侧车把音频时间戳贴回真实时间（音画跳几秒）。
 // 这里直接量：每 500ms 看一次实际间隔，超 300ms 就记一条（限流 5 秒，避免刷屏）。
+// 2026-11-22：卡顿归因 —— 记下卡住那一刻正在干什么，随 [lag] 一起打印。
+let _lagPhase = 'idle';
+function paPhase(s) { _lagPhase = s; }
 let _loopLagTickAt = Date.now();
 let _loopLagLastLog = 0;
 let _loopLagMax = 0;
@@ -12861,7 +12869,7 @@ setInterval(() => {
   if (lag > _loopLagMax) _loopLagMax = lag;
   if (lag > 300 && now - _loopLagLastLog > 5000) {
     _loopLagLastLog = now;
-    console.log('[lag] 事件循环卡了 ' + lag + 'ms（音频管道/视频 feed 会跟着停；本轮最大 ' + _loopLagMax + 'ms）');
+    console.log('[lag] 事件循环卡了 ' + lag + 'ms（音频管道/视频 feed 会跟着停；本轮最大 ' + _loopLagMax + 'ms；当时阶段=' + _lagPhase + '）');
     _loopLagMax = lag;
   }
 }, 500).unref?.();

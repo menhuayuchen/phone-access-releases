@@ -187,19 +187,27 @@ foreach ($pair in $checked) {
 if ($Restart) {
   Write-Host ''
   Write-Host '── 重启 screen-server ──'
-  $oldPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-    Where-Object { $_.CommandLine -match 'screen-server' } | ForEach-Object { [int]$_.ProcessId })
+  # 2026-11-22（两次假报踩出来的）：服务是**提权**启动的，普通权限 Stop-Process 会失败；
+  # 而且提权进程的 CommandLine 在 CIM 里读不到（拿不到 pid 列表）。所以判据改成：
+  #   ① 先按 8660 的端口 owner 找旧 pid（这个一定能拿到）；
+  #   ② 杀不掉就 POST /restart-service 让服务自己退出；
+  #   ③ 必须看到 **8660 的 owner 变了、且 /health 里的 pid == 新 owner** 才算成功。
+  $oldOwner = 0
+  try { $oldOwner = [int]((Get-NetTCPConnection -State Listen -LocalPort 8660 -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess) } catch { }
+  $oldPids = @()
+  if ($oldOwner -gt 0) { $oldPids += $oldOwner }
+  foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -match 'screen-server' } | ForEach-Object { [int]$_.ProcessId })) {
+    if ($oldPids -notcontains $p) { $oldPids += $p }
+  }
   foreach ($op in $oldPids) {
     try { Stop-Process -Id $op -Force -ErrorAction Stop; Write-Host "  已停 pid=$op" } catch { Write-Host "  [!] 停不掉 pid=$op（$($_.Exception.Message)）" }
   }
   Start-Sleep -Seconds 2
-  $still = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-  if ($still.Count -gt 0) {
-    # 2026-11-22（实测踩到：部署报"服务已恢复"但根本没重启）：
-    # 服务若是提权启动的，普通权限 Stop-Process 会失败，而 /health 由**旧进程**照常返回 200
-    # → 旧逻辑就把"没重启"当成成功。现在改成：杀不掉就走服务自己的 /restart-service（它能自杀），
-    # 最后必须看到**新 pid** 才算成功。
-    Write-Host ("  [i] 还有 {0} 个旧进程杀不掉（多半是提权启动的）→ 走 /restart-service" -f $still.Count)
+  $curOwner = 0
+  try { $curOwner = [int]((Get-NetTCPConnection -State Listen -LocalPort 8660 -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess) } catch { }
+  if ($curOwner -gt 0 -and ($curOwner -eq $oldOwner)) {
+    Write-Host ("  [i] 端口仍被旧进程 {0} 占着（多半是提权启动）→ 走 /restart-service" -f $curOwner)
     $keyPath = Join-Path $env:LOCALAPPDATA 'PhoneAccess\screen.key'
     if (Test-Path $keyPath) {
       $rk = (Get-Content $keyPath -Raw).Trim()
@@ -209,15 +217,16 @@ if ($Restart) {
   $ok = $false
   for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Seconds 2
-    $now = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-      Where-Object { $_.CommandLine -match 'screen-server' } | ForEach-Object { [int]$_.ProcessId })
-    $newPids = @($now | Where-Object { $oldPids -notcontains $_ })
-    if ($newPids.Count -gt 0) {
-      try {
-        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8660/health' -TimeoutSec 2 -UseBasicParsing
-        if ($r.StatusCode -eq 200) { Write-Host ("  服务已恢复（新 pid=" + ($newPids -join ',') + "）"); $ok = $true; break }
-      } catch { }
-    }
+    $owner = 0
+    try { $owner = [int]((Get-NetTCPConnection -State Listen -LocalPort 8660 -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess) } catch { }
+    if (-not $owner) { continue }
+    if ($oldPids -contains $owner) { continue }
+    try {
+      $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8660/health' -TimeoutSec 2 -UseBasicParsing
+      $m = [regex]::Match([string]$r.Content, 'pid=(\d+)')
+      $hp = if ($m.Success) { [int]$m.Groups[1].Value } else { 0 }
+      if ($r.StatusCode -eq 200 -and $hp -eq $owner) { Write-Host ("  服务已恢复（新 pid=$hp）"); $ok = $true; break }
+    } catch { }
   }
   if (-not $ok) { Write-Host '  [!] 40 秒内没看到新进程起来（旧进程可能还活着，页面仍是旧代码）→ 去看 screen-server.log'; exit 1 }
 }

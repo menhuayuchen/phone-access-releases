@@ -6696,17 +6696,40 @@ function paGameSens() { try { return Math.max(0.2, Math.min(5, Number(window.__p
 // 2026-11-21（用户实测：外接鼠标时能看到安卓自己的箭头，它跑到屏幕边缘会打断操作）：
 // APK 现在会关掉系统指针的绘制，并把鼠标位移从这里送进来 —— 复用页面自己的 mm 通路，
 // 灵敏度 / 点击 / 长按 / 滚轮语义全部不变。只在「游戏鼠标」开着时生效。
+// 2026-11-22（用户反馈"大幅度移动/转圈会卡一下"）：原来每处都做
+// 夹到 ±200 + 超过 600 直接丢 —— 大甩动时单次增量远超 200，被砍掉的部分永久丢失，
+// 电脑上表现为"转到一半停一下再继续"。现在统一走这个函数：
+//   · 正常增量按不大于 200 拆成多条 mm（总量不丢，电脑端仍是连续的相对移动）；
+//   · 只有大到不可能是人手（>2500，多半是浏览器焦点切换/capture 恢复给的假事件）才丢弃并计数。
+window.__paMmStat = window.__paMmStat || { n: 0, dropped: 0, maxRaw: 0, chunks: 0 };
+function paQueueRel(rawDx, rawDy) {
+  try {
+    if (!isFinite(rawDx) || !isFinite(rawDy)) return;
+    const st = window.__paMmStat;
+    const k = paGameSens();
+    let mx = rawDx * k, my = rawDy * k;
+    const rawMax = Math.max(Math.abs(rawDx), Math.abs(rawDy));
+    if (rawMax > st.maxRaw) st.maxRaw = rawMax;
+    if (Math.abs(mx) > 2500 || Math.abs(my) > 2500) { st.dropped++; return; }
+    let sent = 0;
+    while ((Math.abs(mx) > 200 || Math.abs(my) > 200) && sent < 24) {
+      const sx = Math.max(-200, Math.min(200, mx));
+      const sy = Math.max(-200, Math.min(200, my));
+      queue({ t: 'mm', dx: Math.round(sx), dy: Math.round(sy) });
+      mx -= sx; my -= sy; sent++;
+    }
+    if (Math.abs(mx) >= 0.5 || Math.abs(my) >= 0.5) {
+      queue({ t: 'mm', dx: Math.round(mx), dy: Math.round(my) }); sent++;
+    }
+    if (sent) { st.n++; st.chunks += sent; }
+  } catch (e) { }
+}
 window.__paMouseDelta = function (dx, dy) {
   try {
     if (!paGameOn()) return;
     if (!isFinite(dx) || !isFinite(dy)) return;
-    if (Math.abs(dx) > 600 || Math.abs(dy) > 600) return;   // 和页面侧同一道闸：异常大增量丢弃
-    var k = paGameSens();
-    var mx = Math.max(-200, Math.min(200, dx * k));
-    var my = Math.max(-200, Math.min(200, dy * k));
-    if (!mx && !my) return;
     try { window.__paGameMouse.last = performance.now(); } catch (e0) { }
-    queue({ t: 'mm', dx: Math.round(mx), dy: Math.round(my) });
+    paQueueRel(dx, dy);
   } catch (e) { }
 };
 
@@ -7609,18 +7632,10 @@ overlay.addEventListener('pointermove', (e) => {
       clearTimeout(longTimer); longTimer = null;
       try { stopLongRing(false); } catch (e4) { }
     }
-    // 2026-11-21：触摸拖动也夹单次增量（同上，防"飞一下"）
-    if (Math.abs(dx) > 600 || Math.abs(dy) > 600) {
-      try { window.__mmJumpDrop = (window.__mmJumpDrop || 0) + 1; } catch (e9) { }
-      dx = 0; dy = 0;
-    }
     if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
       _g.moved = true;                       // 2026-11-21：抬起时据此判断"是转视角，不是点击"
       try { stopLongRing(false); } catch (e0) { }
-      const k = paGameSens();
-      const mdx = Math.round(dx * k), mdy = Math.round(dy * k);
-      try { _g.stat.n++; _g.stat.dx += mdx; _g.stat.dy += mdy; } catch (e5) { }
-      queue({ t: 'mm', dx: mdx, dy: mdy });
+      paQueueRel(dx, dy);
     }
     return;
   }
@@ -7657,17 +7672,7 @@ overlay.addEventListener('pointermove', (e) => {
       }
       if (_dx || _dy) {
         _g.moved = true;
-        const _k = paGameSens();
-        // 2026-11-21（用户实测：移动鼠标时光标偶尔"飞一下"）：浏览器在焦点切换/掉帧/capture 恢复时
-        // 会给一个巨大的 movementX/Y（几百像素），乘上灵敏度就变成"光标突然飞出去"。
-        // 这里把单次增量夹在 ±60，超出的丢弃（真·快速甩动也是连续小增量累加，不会被误伤）。
-        if (Math.abs(_dx) > 600 || Math.abs(_dy) > 600) {
-          try { window.__mmJumpDrop = (window.__mmJumpDrop || 0) + 1; } catch (e) { }
-        } else {
-          const _mx = Math.max(-200, Math.min(200, _dx * _k));
-          const _my = Math.max(-200, Math.min(200, _dy * _k));
-          queue({ t: 'mm', dx: Math.round(_mx), dy: Math.round(_my) });
-        }
+        paQueueRel(_dx, _dy);
       }
       if (window.__paExp && window.__paExp.real) { try { document.body.classList.add('mouse-real'); } catch (e) { } }
       const _dd = document.getElementById('dot');
