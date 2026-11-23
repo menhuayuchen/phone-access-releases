@@ -124,8 +124,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // 2026-11-23：视频连接"代次"。旧代次的 onClose **不许**自动重连（僵尸连接会让服务端看到 2 个观众）。
     private volatile long videoConnId = 0;
     // 2026-11-23：请求帧率的**硬上限**（不是目标值）。
-    // 真正的选档判据是**像素率预算** DEC_PIXEL_BUDGET —— 2354x1470 会自己落到 90，
-    // 1920x1200 才会给 120。原来写 90 是为了躲"2354x1470@120 抽停"，现在由预算统一管，
+    // 真正的选档判据是**设备自检得到的解码像素率预算** pixBudget()（起步 300M，靠积压证据自己降、
+    // 30 分钟无失败自己抬）—— 2354x1470 会自己落到 90，1920x1200 才会给 120。
     // 所以这里放开成 120（面板 60Hz 的手机仍然只会要 60；测试口 --es maxfps 可覆盖）。
     private volatile int maxFpsCap = 120;
     private InputClient inputWs;
@@ -256,10 +256,20 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             client = str(getIntent().getStringExtra(EX_CLIENT));
             String c = str(getIntent().getStringExtra(EX_CODEC));
             if (c.length() > 0) wantCodec = c.toLowerCase();
-            // 2026-11-23：测试口 —— 请求帧率上限（默认 90，排查 120 断流时用 120）
+            // 2026-11-23：测试口 —— 请求帧率上限（默认 120，只是硬上限；真正的判据是设备解码预算）
             try {
                 String mf = str(getIntent().getStringExtra("maxfps"));
                 if (mf.length() > 0) { int v = Integer.parseInt(mf.trim()); if (v >= 30 && v <= 240) maxFpsCap = v; }
+            } catch (Throwable ignored) { }
+            // 2026-11-23（设备自检）测试口：
+            //   --es decPix <n>    强制这台设备的解码像素率预算（排查用，不写盘）
+            //   --es noBudget 1    完全不按预算夹（复现"硬顶面板帧率"的老行为）
+            //   --es noPerfHints 1 不下发 operating-rate/priority/low-latency（做 A/B）
+            try {
+                String dp = str(getIntent().getStringExtra("decPix"));
+                if (dp.length() > 0) { long v = Long.parseLong(dp.trim()); if (v > 0) forcePixBudget = v; }
+                if ("1".equals(str(getIntent().getStringExtra("noBudget")))) forcePixBudget = DEC_PIXEL_BUDGET_MAX;
+                if ("1".equals(str(getIntent().getStringExtra("noPerfHints")))) noPerfHints = true;
             } catch (Throwable ignored) { }
         } catch (Throwable ignored) { }
         if (base.length() == 0) {
@@ -1697,31 +1707,153 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     /**
-     * 2026-11-23（真机实测的像素率预算 · **这是 120 档能不能用的唯一判据**）
+     * 2026-11-23（**设备自检** · 规则照搬网页版 `paWsCapW()`，见 app/page.mjs:3450-3513）
      *
-     * 同一台手机（RMX8899，c2.qti.hevc.decoder）三组背靠背实测：
-     *   · 2354x1470@**90**（311 Mpix/s）：6 分钟 0 抽停、drop 恒 0、上屏 84~92fps —— 稳
-     *   · 1920x1200@**120**（230 Mpix/s）：60 秒 present 110~125、**drop 恒 0**、backlog 2~3 —— 稳
-     *   · 2354x1470@**120**（415 Mpix/s）：`backlog=12 drop≈117/s present=0`，每 4~5 秒一次的
-     *     2 秒抽停（`arrgap` 只有 15~80ms，帧一直在到 = **是解码/上屏自己吃不下**，不是网络）
-     * 结论：能不能跑不是"多少帧"，而是**宽×高×帧**。所以帧率按像素率预算挑，不按面板 Hz 硬顶。
+     * 统一口径：帧率不是"面板多少给多少"，而是受**这台设备的解码像素率**约束。
+     * 同一台 RMX8899 三组背靠背实测：2354x1470@90（311 Mpix/s）6 分钟 0 抽停；
+     * 1920x1200@120（230）稳；2354x1470@120（415）每 4~5 秒抽 2 秒 —— 所以判据是"宽×高×帧"。
      *
-     * 预算取值 330M：2354x1470 → 90（95 的下一档）、1920x1200 → 120（143）、2560x1600 → 60。
-     * 宁可保守：算大了还有 `stuck → rebuild → decodeFail` 三级处置兜底；算小了只是少几帧。
+     * 为什么不能写成一个常量（服务广大用户）：每台设备的解码能力差 2~5 倍。
+     * 这里只放一个**产品级起步默认**，之后由设备证据自己长：
+     *   ① **降**：15 秒内积压 2 次（网页版同判据 `backlogWaits>=2 && <15s`）→ 预算 ×0.8 并记住（fails+1）；
+     *   ② **升**：30 分钟没有新失败、且累计失败 <3 次 → 惰性抬回一档（×1.25，下次请求生效，
+     *      不打断正在看的画面）—— 与网页版"逐档恢复、不一次跳到顶"完全同款；
+     *   ③ **探测（纸面能力）只当上限夹**，不直接采用（AGENTS R5：探测只证明纸面支持）；
+     *   ④ 记忆落在 SharedPreferences("pa-native")，换设备/清数据自然重来。
      */
-    private static final long DEC_PIXEL_BUDGET = 330_000_000L;
+    private static final long DEC_PIXEL_BUDGET_DEFAULT = 330_000_000L;   // 起步默认＝旗舰实测值（2354x1470@90 稳）
+    private static final long DEC_PIXEL_BUDGET_MIN = 100_000_000L;       // 地板 ≈1280x800@120
+    private static final long DEC_PIXEL_BUDGET_MAX = 700_000_000L;       // 顶 ≈防呆，不限制高端设备
+    private static final long BUDGET_RAISE_QUIET_MS = 30 * 60 * 1000L;   // 30 分钟无失败才抬（网页版同款）
+    private static final int BUDGET_RAISE_MAX_FAILS = 3;
     private static final int[] FPS_STEPS = { 30, 60, 90, 120, 240 };
+    /** 降宽阶梯（照网页版 PA_WS_WIDTHS 同一套值，从高到低）——只在"连 60fps 都放不下"时才用。 */
+    private static final int[] WIDTH_LADDER = { 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280 };
+    /** 测试口 --es decPix <n> / --es noBudget 1 */
+    private volatile long forcePixBudget = 0;
+    /** 测试口 --es noPerfHints 1：不下发解码器性能提示（A/B 用） */
+    private volatile boolean noPerfHints = false;
 
-    /** 这个分辨率下"能跑稳"的最高标准帧率档（不含面板上限/测试口上限的夹取）。 */
+    private android.content.SharedPreferences nativePrefs() {
+        return getSharedPreferences("pa-native", MODE_PRIVATE);
+    }
+
+    /** 这台设备当前的解码像素率预算（含惰性抬档 / 测试口覆盖）。 */
+    private long pixBudget() {
+        try {
+            if (forcePixBudget > 0) return forcePixBudget;
+            android.content.SharedPreferences sp = nativePrefs();
+            long v = sp.getLong("decPix", 0);
+            if (v <= 0) return DEC_PIXEL_BUDGET_DEFAULT;
+            int fails = sp.getInt("decPix.fails", 0);
+            long at = sp.getLong("decPix.at", 0);
+            // ② 自我恢复（惰性、只在读取时抬，不打断当前观看）：30 分钟无失败且失败<3 → 抬一档
+            if (fails < BUDGET_RAISE_MAX_FAILS && at > 0 && (System.currentTimeMillis() - at) > BUDGET_RAISE_QUIET_MS) {
+                long up = Math.min(DEC_PIXEL_BUDGET_MAX, Math.round(v * 1.25));
+                if (up > v) {
+                    sp.edit().putLong("decPix", up).putInt("decPix.fails", 0)
+                            .putLong("decPix.at", System.currentTimeMillis()).apply();
+                    Log.i(TAG, "解码预算自恢复 " + v + " → " + up + "（30 分钟无失败，逐档抬）");
+                    return up;
+                }
+            }
+            if (v < DEC_PIXEL_BUDGET_MIN) v = DEC_PIXEL_BUDGET_MIN;
+            if (v > DEC_PIXEL_BUDGET_MAX) v = DEC_PIXEL_BUDGET_MAX;
+            return v;
+        } catch (Throwable e) {
+            return DEC_PIXEL_BUDGET_DEFAULT;
+        }
+    }
+
+    /**
+     * 设备自检的"降"那一半：解码跟不上（积压）时下调预算并记住。
+     * 只在**证据出现时**降，且降得不狠（×0.8），避免"一次抖动压死一台好设备"。
+     */
+    private void onDecoderOverload(int w, int h, int fps) {
+        try {
+            long now = System.currentTimeMillis();
+            // 限流：同一轮积压只算一次（15 秒窗口），避免狂刷
+            long lastAt = nativePrefs().getLong("decPix.overAt", 0);
+            if (now - lastAt < 15000) return;
+            if (w <= 0 || h <= 0) return;
+            long cur = pixBudget();
+            long need = (long) w * (long) h * Math.max(1, fps);
+            long next = Math.round(Math.min(cur, need) * 0.8);
+            if (next < DEC_PIXEL_BUDGET_MIN) next = DEC_PIXEL_BUDGET_MIN;
+            if (next >= cur) next = Math.round(cur * 0.8);
+            int fails = nativePrefs().getInt("decPix.fails", 0) + 1;
+            nativePrefs().edit().putLong("decPix", next).putInt("decPix.fails", fails)
+                    .putLong("decPix.at", now).putLong("decPix.overAt", now).apply();
+            Log.w(TAG, "解码跟不上（" + w + "x" + h + "@" + fps + " = " + (need / 1000000L)
+                    + " Mpix/s）→ 这台设备的解码预算 " + (cur / 1000000L) + " → " + (next / 1000000L)
+                    + " Mpix/s（第 " + fails + " 次），下次请求生效");
+            // 降了要**当场生效**：否则下一次自动请求可能是几分钟后（网页版有 8 秒轮询，天然会立刻生效）。
+            // 用当前实际流宽去要（不是屏幕宽 —— 屏幕宽那份可能正是它吃不动的原因）。
+            try {
+                final int wantW = streamW > 0 ? streamW : w;
+                final int hh = streamH > 0 ? streamH : estStreamH(wantW);
+                final int wantF = Math.max(60, fpsForPixels(wantW, hh));
+                Thread th = new Thread(new Runnable() {
+                    @Override public void run() {
+                        try { Thread.sleep(1500); } catch (Throwable ignored2) { }
+                        try { postAutoQuality(wantW, wantF); } catch (Throwable ignored2) { }
+                    }
+                }, "budget-apply");
+                th.setDaemon(true);
+                th.start();
+            } catch (Throwable ignored2) { }
+        } catch (Throwable ignored) { }
+    }
+
+    /** 这个分辨率下"能跑稳"的最高标准帧率档（受设备预算约束，不含面板/测试口夹取）。 */
     private int fpsForPixels(int w, int h) {
         try {
             long px = (long) w * (long) h;
             if (px <= 0) return 0;
-            long raw = DEC_PIXEL_BUDGET / px;
+            long raw = pixBudget() / px;
             int pick = 0;
             for (int s : FPS_STEPS) { if (s <= raw) pick = s; }
             return pick;
         } catch (Throwable e) { return 0; }
+    }
+
+    /** 这个宽度对应的流高度估计（有采集尺寸就用桌面宽高比，否则按 16:10 —— 偏保守）。 */
+    private int estStreamH(int w) {
+        try {
+            if (capW > 0 && capH > 0) return Math.max(1, Math.round((float) w * capH / capW));
+        } catch (Throwable ignored) { }
+        return Math.max(1, Math.round(w * 0.625f));
+    }
+
+    /**
+     * 选档（**分辨率优先**，产品口径）：先保屏幕宽、把帧率降到地板 60；
+     * 连 60 都放不下才按阶梯降宽度（这时掉的是清晰度，但保住了流畅）。
+     * @return {宽, 帧率}
+     */
+    private int[] chooseAutoTier(int screenW) {
+        int maxF = tierFpsForHz(panelMaxHz());
+        if (maxFpsCap > 0 && maxF > maxFpsCap) maxF = maxFpsCap;
+        if (maxF < 30) maxF = 30;
+        long budget = pixBudget();
+        // ① 保屏幕宽，帧率从高往低试到 60
+        int hW = estStreamH(screenW);
+        for (int i = FPS_STEPS.length - 1; i >= 0; i--) {
+            int f = FPS_STEPS[i];
+            if (f > maxF || f < 60) continue;
+            if ((long) screenW * hW * f <= budget) return new int[] { screenW, f };
+        }
+        // ② 60fps 都放不下 → 按阶梯降宽
+        for (int w : WIDTH_LADDER) {
+            if (w >= screenW) continue;
+            int h = estStreamH(w);
+            for (int i = FPS_STEPS.length - 1; i >= 0; i--) {
+                int f = FPS_STEPS[i];
+                if (f > maxF || f < 60) continue;
+                if ((long) w * h * f <= budget) return new int[] { w, f };
+            }
+        }
+        // ③ 兜底：最窄档 + 最低可用帧率（宁可糊也不卡）
+        return new int[] { 1280, Math.min(maxF, 60) };
     }
 
     /** 首次连上后：实际到的档如果和"这个尺寸的预算"不一致，补提/补降一次帧率（宽度不动）。 */
@@ -1791,25 +1923,17 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 }
             } catch (Throwable ignored) { }
             if (sw < 200) return out;
-            int hz = panelMaxHz();
-            // 2026-11-23（实测修正）：帧率不再"面板多少要多少"。2354x1470@120 实测是**解码器吃不下**
-            // （backlog=12、drop≈117/s、arrgap 只有 15~80ms → 每 4~5 秒一次 2 秒抽停），
-            // 而同机器 1920x1200@120 稳如磐石。所以按 **像素率预算**（见 DEC_PIXEL_BUDGET）挑帧率档：
-            // 2354x1470 → 90；1920x1200 → 120；2560x1600 → 60。
-            int capHz = tierFpsForHz(hz);
-            // 估这个宽对应的流高度。**不能用手机屏幕比例**（18:9 会严重低估像素率）：
-            // 有上次的采集宽就用它的宽高比，否则按 16:10（桌面最常见，偏"高"=更保守）。
-            int estH;
-            try {
-                if (capW > 0 && capH > 0) estH = Math.max(1, Math.round((float) sw * capH / capW));
-                else estH = Math.max(1, Math.round(sw * 0.625f));
-            } catch (Throwable e) { estH = Math.max(1, Math.round(sw * 0.625f)); }
-            int budgetFps = fpsForPixels(sw, estH);
-            int fps = capHz;
-            if (budgetFps > 0 && fps > budgetFps) fps = budgetFps;
-            if (maxFpsCap > 0 && fps > maxFpsCap) fps = maxFpsCap;         // 测试口/硬上限
+            // 2026-11-23（设备自检 · 规则照网页版）：档位由「这台设备的解码预算」+「面板帧率档」共同决定，
+            // 分辨率优先（先保屏幕宽、帧率降到底线 60；连 60 都放不下才按阶梯降宽）。见 chooseAutoTier()。
+            int[] tier = chooseAutoTier(sw);
+            int fps = tier[1];
+            int wantW = tier[0];
             if (cap[1] > 0 && fps > cap[1]) fps = cap[1];                  // 服务端上限
-            return postAutoQuality(sw, fps);
+            if (wantW != sw) {
+                Log.i(TAG, "解码预算不足 → 主动降宽请求 " + sw + " → " + wantW + "（预算 "
+                        + (pixBudget() / 1000000L) + " Mpix/s）");
+            }
+            return postAutoQuality(wantW, fps);
         } catch (Throwable e) {
             Log.w(TAG, "auto-quality 失败（沿用当前档）：" + e);
         }
@@ -1834,28 +1958,24 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             // 补提逻辑按 1728x1080 算"能给 120"，但请求宽度用的是屏幕 2354 → 变成 2354x1470@120
             // （415 Mpix/s，正是会每 4~5 秒抽停的那一档）。所以按**这次要请求的宽度**再夹一次。
             try {
-                int hEst = (streamH > 0 && width == streamW) ? streamH : 0;
-                if (!(hEst > 0)) {
-                    if (capW > 0 && capH > 0) hEst = Math.max(1, Math.round((float) width * capH / capW));
-                    else hEst = Math.max(1, Math.round(width * 0.625f));
-                }
+                int hEst = (streamH > 0 && width == streamW) ? streamH : estStreamH(width);
                 int capFps = fpsForPixels(width, hEst);
                 if (capFps > 0 && fps > capFps) {
-                    Log.i(TAG, "按解码预算夹帧率 " + fps + " → " + capFps + "fps（" + width + "x" + hEst
-                            + " = " + ((long) width * hEst * fps / 1000000L) + " Mpix/s 超出 " + DEC_PIXEL_BUDGET + "）");
+                    Log.i(TAG, "按解码预算(" + (pixBudget() / 1000000L) + " Mpix/s) 夹帧率 " + fps + " → " + capFps
+                            + "fps（" + width + "x" + hEst + " = " + ((long) width * hEst * fps / 1000000L) + " Mpix/s）");
                     fps = capFps;
                 }
             } catch (Throwable ignored) { }
             lastAskedFps = fps;
             int kbps = cap[2] > 0 ? Math.min(cap[2], 50000) : 50000;       // AGENTS R1：客户端码率上限 50M
             String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
-            // 2026-11-23（协议 v2 · 客户端只上报能力）：把**本机的解码像素率预算**报上去。
+            // 2026-11-23（协议 v2 · 客户端只上报能力）：把**本机当前学到的解码像素率预算**报上去。
             // 服务端"自动升档"（[auto-up]）原来只看"当前档跑得稳"就 ×1.25 往上顶 ——
             // 实测把她从 2354x1470@90 顶到 @113（391 Mpix/s）之后就每 4~5 秒抽停一次。
             // 报上这个数，服务端就知道"升到多少这台机器还能吃"。
             String body = "{\"client\":\"" + client + "\",\"auto\":true,\"persist\":false"
                     + ",\"width\":" + width + ",\"fps\":" + fps + ",\"kbps\":" + kbps
-                    + ",\"decPix\":" + DEC_PIXEL_BUDGET
+                    + ",\"decPix\":" + pixBudget()
                     + screenCapJson() + screenAspectJson() + "}";
             String resp = httpPostForBody(url, body);
             if (resp != null) {
@@ -1954,7 +2074,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         videoConnId++;
         stopStream();
         streamStartNs = System.nanoTime();
-        decoder = new Decoder(surface);
+        decoder = new Decoder(this, surface);
         final long myConn = videoConnId;
         String url = joinWs(base, "/ws-h264")
                 + "?k=" + enc(key) + "&client=" + enc(client)
@@ -2639,9 +2759,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         }
                     } catch (Throwable ignored5) { }
                     Log.i(TAG, String.format(java.util.Locale.US,
-                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d rebuild=%d freeze=%d sz=%dx%d cur=%d,%d/%dx%d",
+                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d ovf=%d budget=%dMsps rebuild=%d freeze=%d sz=%dx%d cur=%d,%d/%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
-                            thisSecGap / 1000000L, arrJank, d.pendingOut, d.backlogWaits, d.rebuilds, d.freezeCount, d.width, d.height,
+                            thisSecGap / 1000000L, arrJank, d.pendingOut, d.backlogWaits, d.overflowWaits,
+                            pixBudget() / 1000000L, d.rebuilds, d.freezeCount, d.width, d.height,
                             // 2026-11-23（光标对位验证用）：最近一次 /ws-exp 的采集坐标 + 采集坐标系。
                             // 有这行才能把"服务端说光标在哪"和"屏幕上箭头画在哪"对齐来看，不用猜。
                             (int) cursorCx, (int) cursorCy, capW, capH));
@@ -2713,6 +2834,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 + ",\"presentMs\":" + String.format(java.util.Locale.US, "%.1f", d.presEmaMs)
                 + ",\"decFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastDecodeFps)
                 + ",\"dispFps\":" + String.format(java.util.Locale.US, "%.1f", d.lastPresentFps)
+                // 2026-11-23（设备自检上报）：积压触发次数 + 当前解码预算，服务端/排查时能看见"这台设备学到多少"
+                + ",\"backlogWaits\":" + d.backlogWaits
+                + ",\"decPix\":" + pixBudget()
                 + ",\"mode\":\"native\",\"stream\":" + (chosenStream == 2 ? 2 : 1) + "}";
         final String url = joinHttp(base, "/h264-client-health") + "?k=" + enc(key) + "&client=" + enc(client);
         Thread t = new Thread(new Runnable() {
@@ -3200,12 +3324,32 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         private volatile boolean released = false;
         private volatile boolean needKey = true;
         private volatile long frames = 0, drops = 0, rendered = 0, pumped = 0;
-        // 2026-11-19（积压保护）：已排队未吐出的帧数 / 触发次数
-        private static final int BACKLOG_LIMIT = 12;
+        // 2026-11-23（**对齐网页版规则** · 见 app/wc264-worker.js:549-584）：
+        // 网页版的积压阈值是**按时间算**的 —— `round(250ms / 每帧毫秒)`，夹在 [8,120] 帧：
+        //   120fps → 30 帧（250ms）、60fps → 15 帧、240fps → 60 帧。
+        // 原生原来写死 12 帧 ⇒ 在 120fps 下只有 **100ms** 的余量（比网页版严格 2.5 倍），
+        // 于是稍微抖一下就闯进"等关键帧"分支；而 GOP=2 秒，等一次就是 **2 秒黑洞**
+        // —— 这正是"每 4~5 秒抽 2 秒"的直接原因（同一块解码器，网页版有 250ms 余量所以不触发）。
+        // 阈值按时间 = 换任何帧率/任何设备都成立，不是给某台机器调参。
+        private static final int BACKLOG_MS = 250;
+        private static final int BACKLOG_MIN = 8, BACKLOG_MAX = 120;
         private volatile int pendingOut = 0;
         private volatile int backlogWaits = 0;
         private volatile boolean backlogOn = false;
         private long lastBacklogLogAt = 0;
+        // 2026-11-23（设备自检）：最近 15 秒内积压次数（网页版用同样判据 `backlogWaits>=2 && <15s` 判"hot"）
+        private volatile int overflowWaits = 0;
+        private volatile long overflowFirstAt = 0;
+
+        /** 当前帧率下该给的积压上限（网页版同口径：250ms 的帧数，夹 8~120）。 */
+        private int backlogLimit() {
+            int fps = owner.streamFps > 0 ? owner.streamFps : 60;
+            int msPerFrame = Math.max(4, Math.round(1000f / Math.max(1, fps)));
+            int q = Math.round((float) BACKLOG_MS / msPerFrame);
+            if (q < BACKLOG_MIN) q = BACKLOG_MIN;
+            if (q > BACKLOG_MAX) q = BACKLOG_MAX;
+            return q;
+        }
         // 2026-11-19（指标口径修正）：原来"上屏 fps"= rendered / (now - 首帧时刻)，是**从首帧起算的
         // 累计平均**。它有两个致命毛病：①一次早期卡顿会永久把数字拖低；②恢复速度 = 每秒 +0.1fps
         // （数学上它只能渐近收敛）。今天实测：解码 88/s、实际呈现 89fps，HUD 却只显示 61→78fps，
@@ -3234,7 +3378,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         volatile long lastGapMaxMs = 0;
         volatile int lastJank = 0;
 
-        Decoder(Surface s) { this.surface = s; }
+        private final NativePlayerActivity owner;
+        Decoder(NativePlayerActivity o, Surface s) { this.owner = o; this.surface = s; }
 
         synchronized void onInit(String kind, byte[] description, int w, int h) {
             if (released) return;
@@ -3247,6 +3392,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             if (codec != null && wantMime.equals(mime) && w == width && h == height) {
                 needKey = true;
                 try { codec.flush(); } catch (Throwable ignored) { }
+                // 帧率可能变了（服务端热更新）→ 性能提示要跟着更新，否则 operating-rate 还是老值
+                applyPerfHints(codec, Math.max(owner.streamFps, owner.lastAskedFps) > 0 ? Math.max(owner.streamFps, owner.lastAskedFps) : 60);
                 return;
             }
             boolean codecWasPresent = codec != null;
@@ -3305,11 +3452,32 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 // 2026-11-23（实测事故）：2354x1470@120 present 只有 2~4fps、drop 116/s、backlog 12 ——
                 // `createDecoderByType` 在这台手机上选到了**软解**，软解扛不住这个尺寸。
                 // 显式优先硬件解码器（排除 c2.android.* / OMX.google.* / 名字带 software/sw 的）。
-                String hwName = pickHwDecoder(wantMime);
-                codec = (hwName != null) ? MediaCodec.createByCodecName(hwName) : MediaCodec.createDecoderByType(wantMime);
-                try { codecName = hwName != null ? hwName : "default"; } catch (Throwable ignored) { }
-                codec.configure(fmt, surface, null, 0);
-                codec.start();
+                // 2026-11-23 再补：候选按"低延迟优先"排序，但**逐个试**——
+                // 某些机的 `*.low_latency` 变体不吃我们的 profile/level，试失败就退回普通实现，
+                // 绝不能因为"想更快"把画面搞没（服务广大用户，优先能出画面）。
+                java.util.List<String> cands = pickDecoderCandidates(wantMime);
+                Throwable lastErr = null;
+                for (String name : cands) {
+                    try {
+                        codec = (name != null) ? MediaCodec.createByCodecName(name) : MediaCodec.createDecoderByType(wantMime);
+                        codecName = (name != null) ? name : "default";
+                        codec.configure(fmt, surface, null, 0);
+                        codec.start();
+                        lastErr = null;
+                        break;
+                    } catch (Throwable e1) {
+                        lastErr = e1;
+                        Log.w(TAG, "解码器 " + name + " 起不来，换下一个：" + e1);
+                        try { if (codec != null) { codec.release(); } } catch (Throwable ignored3) { }
+                        codec = null;
+                    }
+                }
+                if (codec == null) throw (lastErr != null ? lastErr : new RuntimeException("no decoder"));
+                // 2026-11-23（**对齐网页版**）：网页版 WebCodecs 带 optimizeForLatency:true，
+                // Chromium 会自动给解码器设 realtime priority + operating rate。
+                // 原生原来 configure/start 之后就什么都没设 → vendor 组件按"标称帧率"调度，
+                // 高像素率下更容易掉链子（实测原生天花板 311 Mpix/s，网页版能到 ~352）。
+                applyPerfHints(codec, Math.max(owner.streamFps, owner.lastAskedFps) > 0 ? Math.max(owner.streamFps, owner.lastAskedFps) : 60);
                 needKey = true;
                 try {
                     // 2026-11-19：**不要**用 new Handler(主线程) —— 90fps 就是每秒 90 次主线程回调，
@@ -3350,15 +3518,24 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             // 2026-11-19（对齐网页版 · 积压保护）：**已排队但还没吐出的帧**堆太多 = 解码器吃不下。
             // 继续喂只会让延迟越积越大（用户感觉"发闷、越用越慢"）。网页版的做法是"停喂 + 等关键帧"
             // （page.mjs 的 backlog 处理，9 处），原生端原来完全没有这一层。
-            if (pendingOut >= BACKLOG_LIMIT) {
+            // 2026-11-23：阈值改成**按时间**（见 backlogLimit）——原写死 12 帧在 120fps 下只有 100ms。
+            final int limit = backlogLimit();
+            if (pendingOut >= limit) {
                 if (!backlogOn) {
                     backlogOn = true;
                     backlogWaits++;
+                    // 设备自检用：网页版判"过热"是「**15 秒内** ≥2 次积压」（wc264-worker 的 overflowWaits +
+                    // page.mjs:4244 `_bw>=2 && now-backlogAt<15s`），这里同口径：按 15 秒窗口计数。
                     long nowMs = System.currentTimeMillis();
+                    if (overflowFirstAt <= 0 || nowMs - overflowFirstAt > 15000) { overflowFirstAt = nowMs; overflowWaits = 0; }
+                    overflowWaits++;
                     if (nowMs - lastBacklogLogAt > 2000) {
                         lastBacklogLogAt = nowMs;
-                        Log.w(TAG, "解码积压 " + pendingOut + " 帧 → 停喂等关键帧（累计 " + backlogWaits + " 次）");
+                        Log.w(TAG, "解码积压 " + pendingOut + " 帧（上限 " + limit + " = " + BACKLOG_MS
+                                + "ms@" + owner.streamFps + "fps）→ 停喂等关键帧（累计 " + backlogWaits
+                                + " 次，15 秒窗口内 " + overflowWaits + " 次）");
                     }
+                    if (overflowWaits >= 2) { try { owner.onDecoderOverload(width, height, owner.streamFps); } catch (Throwable ignored) { } }
                 }
                 needKey = true;
                 if (!key) { drops++; return; }
@@ -3383,7 +3560,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 lastInNs = System.nanoTime();
                 frames++;
                 pendingOut++;
-                if (pendingOut < BACKLOG_LIMIT) backlogOn = false;
+                if (pendingOut < backlogLimit()) backlogOn = false;
                 drain(c);
             } catch (Throwable ignored) {
                 drops++;
@@ -3402,7 +3579,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     if (out >= 0) {
                         pumped++;
                         if (pendingOut > 0) pendingOut--;
-                        if (pendingOut < BACKLOG_LIMIT) backlogOn = false;
+                        if (pendingOut < backlogLimit()) backlogOn = false;
                         long __outNs = System.nanoTime();
                         if (lastInNs > 0) {
                             double __dec = (__outNs - lastInNs) / 1000000.0;
@@ -3494,9 +3671,21 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
          * backlog 12（典型的软解现场）；同机 1440x900@120 却是 118fps —— 差别就是实现不同。
          * 这里按 MediaCodecList 显式挑硬件解码器，并把它的能力范围打进日志（换设备时能一眼看出上限）。
          */
-        private static String pickHwDecoder(String mime) {
+        /**
+         * 挑解码器实现（**设备自检可见性**）：把所有候选打出来，按"低延迟优先、普通硬件次之、默认最后"排序。
+         *
+         * 为什么不只取第一个（2026-11-23）：
+         *  · 同一颗 SoC 常有 `xxx.decoder` 与 `xxx.decoder.low_latency` 两个实现，缓冲策略不同，
+         *    高帧率下的表现差得很明显；网页版在 `optimizeForLatency:true` 下就是这么挑的。
+         *  · 只取第一个=瞎猜；打全候选，换设备时一眼能看出这台机有什么。
+         * 返回值最后一定带一个 null 兜底（= createDecoderByType），保证"再差也能尝试出画面"。
+         */
+        private static java.util.List<String> pickDecoderCandidates(String mime) {
+            java.util.List<String> out = new java.util.ArrayList<String>();
             try {
                 android.media.MediaCodecList list = new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS);
+                String firstHw = null, lowLat = null;
+                int cand = 0;
                 for (android.media.MediaCodecInfo ci : list.getCodecInfos()) {
                     if (ci.isEncoder()) continue;
                     boolean match = false;
@@ -3508,18 +3697,58 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     String low = n.toLowerCase();
                     if (low.startsWith("c2.android.") || low.startsWith("omx.google.")
                             || low.contains("software") || low.endsWith(".sw")) continue;
+                    cand++;
+                    boolean isLowLat = low.contains("low_latency") || low.contains("lowlatency");
+                    if (firstHw == null) firstHw = n;
+                    if (isLowLat && lowLat == null) lowLat = n;
                     try {
                         android.media.MediaCodecInfo.VideoCapabilities vc = ci.getCapabilitiesForType(mime).getVideoCapabilities();
                         if (vc != null) {
-                            Log.i(TAG, "硬件解码器 " + n + "  宽度 " + vc.getSupportedWidths()
-                                    + "  高度 " + vc.getSupportedHeights());
+                            Log.i(TAG, "解码器候选[" + cand + "] " + n + (isLowLat ? "  ← low_latency" : "")
+                                    + "  宽 " + vc.getSupportedWidths() + "  高 " + vc.getSupportedHeights());
                         }
                     } catch (Throwable ignored2) { }
-                    return n;
                 }
+                if (lowLat != null) out.add(lowLat);
+                if (firstHw != null && !out.contains(firstHw)) out.add(firstHw);
             } catch (Throwable ignored) { }
-            Log.w(TAG, "没找到硬件解码器，退回 createDecoderByType（可能是软解）");
-            return null;
+            if (out.isEmpty()) {
+                Log.w(TAG, "没找到硬件解码器，退回 createDecoderByType（可能是软解）");
+                out.add(null);
+            } else {
+                Log.i(TAG, "解码器尝试顺序：" + out);
+                if (out.size() > 1) out.add(null);   // 硬件全失败时给默认实现一次机会
+            }
+            return out;
+        }
+
+        /**
+         * 2026-11-23（**对齐网页版 optimizeForLatency**）：给解码器下性能提示。
+         *
+         * 网页版 WebCodecs 的 `optimizeForLatency: true` 会让 Chromium 自动设上 realtime priority
+         * 与 operating rate；原生这条路原来**一个都没设**（configure(fmt,surface,null,0) 之后就 start），
+         * vendor 组件可能按"标称帧率"调度 → 高像素率下提前撞墙（实测原生天花板 311 Mpix/s，
+         * 网页版同机同解码器到 ~352）。
+         *
+         * 参数名各家不完全一致（AOSP 读 "operating-rate"/"priority"/"low-latency"，
+         * 部分厂商还认 "video-fps"），**不认识的 key 会被静默忽略**，所以一起塞是安全的；
+         * 真被拒绝会抛 IllegalArgumentException —— 抓住继续，绝不影响出画面。
+         * 测试口：`--es noPerfHints 1` 关掉做 A/B。
+         */
+        private void applyPerfHints(MediaCodec c, int fps) {
+            if (c == null || owner.noPerfHints) return;
+            int f = fps > 0 ? fps : 60;
+            try {
+                android.os.Bundle b = new android.os.Bundle();
+                b.putInt("operating-rate", f);
+                b.putInt("video-fps", f);      // 部分厂商组件认这个
+                b.putInt("priority", 0);       // 0 = realtime（AOSP 语义）
+                b.putInt("low-latency", 1);
+                c.setParameters(b);
+                Log.i(TAG, "解码器性能提示已下发 operating-rate=" + f + " priority=0 low-latency=1");
+            } catch (Throwable e) {
+                Log.w(TAG, "解码器性能提示被拒（继续，不影响出画面）：" + e);
+            }
         }
 
         // AVCC（4 字节长度前缀）→ Annex-B（00 00 00 01 起始码）
