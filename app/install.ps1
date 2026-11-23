@@ -41,6 +41,30 @@ $ErrorActionPreference = 'Stop'
 # 控制台按 UTF-8 输出：本文件是 UTF-8 带 BOM，中文提示才能正常显示
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
 
+# 2026-11-23【客户实测：安装脚本退出码 1，但屏幕上一条错误都没有】
+#   $ErrorActionPreference='Stop' 会把终止性异常打到 **stderr**，而客户看到的窗口只保留了
+#   "安装脚本退出码 1（不是 0）…把这张截图发给卖家" —— 卖家也看不出停在哪一步（真实工单）。
+#   这里统一兜住所有未处理异常：把「错误内容 + install.ps1 的行号 + 出错命令」用 **stdout**
+#   印出来（同时写进日志），然后再 exit 1。以后客户截图就能直接定位。
+trap {
+  $__msg = ''
+  try { $__msg = [string]$_.Exception.Message } catch { $__msg = '（未知错误）' }
+  $__line = 0
+  try { $__line = [int]$_.InvocationInfo.ScriptLineNumber } catch { }
+  $__cmd = ''
+  try { $__cmd = [string]$_.InvocationInfo.MyCommand } catch { }
+  Write-Host ''
+  Write-Host '============================================================' -ForegroundColor Red
+  Write-Host ('  安装失败：' + $__msg) -ForegroundColor Red
+  if ($__line -gt 0) { Write-Host ('  出错位置：install.ps1 第 ' + $__line + ' 行') -ForegroundColor Yellow }
+  if ($__cmd) { Write-Host ('  出错命令：' + $__cmd) -ForegroundColor DarkGray }
+  Write-Host '  把上面这三行（含"安装失败"）发给卖家，就能直接定位。' -ForegroundColor Yellow
+  Write-Host '============================================================' -ForegroundColor Red
+  try { Add-LogLine ('安装失败：' + $__msg + '（install.ps1 第 ' + $__line + ' 行）') } catch { }
+  try { if (Get-Command Save-InstallReport -ErrorAction SilentlyContinue) { Save-InstallReport -Kind '失败' | Out-Null } } catch { }
+  exit 1
+}
+
 # ---------------------------------------------------------------------------
 # 0. 全局状态
 # ---------------------------------------------------------------------------
@@ -1408,6 +1432,21 @@ try {
     $tsPath = $tsResolved.Path
   }
 
+  # 2026-11-23【事故回退·我造成的】：15 分钟前我在这里加了"Ok=false 就当没装 → 重新装一遍"，
+  # 结果**删掉了客户的 Tailscale**：`status --json` 在服务没启动时会失败（还没登录、被 AV 拦、
+  # 刚装完服务没起），于是被判成"装坏了"→ 触发重装 → 重装过程把原来的卸掉又没装回来。
+  # 教训：**"服务没在跑" ≠ "没装好"**。安装器绝不能因为一个探测失败就去动别人的软件。
+  # 现在退回**只诊断、不动手**：文件在就当作已装，服务状态只用来给提示。
+  if ($tsPath -and -not $script:DryRunMode) {
+    $tsProbe = $null
+    try { $tsProbe = Get-TailscaleInfo -TailscaleExe $tsPath } catch { $tsProbe = $null }
+    if ($tsProbe -and -not $tsProbe.Ok -and -not $tsProbe.Running) {
+      Write-WarnLine 'Tailscale 的文件在，但服务现在没在运行（多半是还没登录，或刚装完没起来）。'
+      Write-Host '  → 这一步**不会**帮你重装或卸载它；装完在右下角托盘找到 Tailscale 登录即可。' -ForegroundColor Yellow
+      Write-Host '  → 托盘里完全没有图标，才需要自己重装一次（安装文件夹 bin\tailscale-setup.exe）。' -ForegroundColor Gray
+    }
+  }
+
   if (-not $tsPath) {
     Write-WarnLine '这台电脑还没装 Tailscale。手机能连进来的那条“私有网络”就是它。'
     Write-Host '  你需要先装好它（大约 3 分钟）：'
@@ -1889,7 +1928,7 @@ try {
   if ($script:DryRunMode) {
     Write-Note '（干跑）会注册计划任务「DSH Input Injector」，让远程点击在管理员权限的窗口上也有效'
   } elseif (Test-Path -LiteralPath $elevScript) {
-    Write-Note '正在设置（约 10 秒）…'
+    Write-Note '正在设置（通常约 10 秒，最长 90 秒就会继续往下走，不会卡住）…'
     $psExeForElev = Get-PowerShellExe
     # 把子进程的原始输出留档：这一步要复制 exe、提升权限、注册计划任务，
     # 在陌生环境（刚装的系统、开了杀毒、特殊语言包）里失败形态很多，
@@ -1908,9 +1947,39 @@ try {
     $elevRc = 1
     try {
       $spArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $elevScript + '"'))
-      $ep = Start-Process -FilePath $psExeForElev -ArgumentList $spArgs -Wait -PassThru -NoNewWindow `
+      # 2026-11-23（v1.0.28 现场：第 8 步"看起来永久卡死"）
+      # 现象：install-progress.log 停在第 8 步不动 8 分钟以上；elevated-step.log 却已经写满
+      #       （计划任务注册成功 + input.exe 以 integrity=high 起来了）；此时**没有任何子进程活着**、
+      #       CPU 空闲、日志不再增长 —— 也就是说子脚本早就干完并退出了，父进程还在等。
+      # 为什么等不完：`-Wait` 除了等进程退出，还要等**重定向的 stdout/stderr 读到 EOF**。
+      # 这一步会通过"计划任务/管理员权限"把 **input.exe 常驻进程**拉起来；只要有任何后代进程
+      # 继承了这两个管道句柄（现场最可能就是这个），父进程就永远等不到 EOF。
+      # （同一条路也解释了为什么昨天同样的脚本能过：谁握着管道取决于当时注入器的启动方式，不稳定。）
+      # 铁律 §0-8：任何等待/自愈必须有超时且失败退让。改成**有界等待**（最多 90 秒），
+      # 超时只记一行然后继续；成功与否本来就不看退出码，看下面的"标记文件 + 计划任务指向"。
+      $ep = Start-Process -FilePath $psExeForElev -ArgumentList $spArgs -PassThru -NoNewWindow `
         -RedirectStandardOutput $elevOutLog -RedirectStandardError $elevErrLog
-      if ($ep) { $elevRc = $ep.ExitCode }
+      if ($ep) {
+        $elevWaited = $false
+        try { $elevWaited = [bool]$ep.WaitForExit(90000) } catch { $elevWaited = $false }
+        if ($elevWaited) {
+          # 已知坑（AGENTS §4）：Start-Process -PassThru **不用 -Wait** 时拿到的 ExitCode 可能是空的。
+          # 空值只许当成"未知"，绝不许当成失败 —— 真正的成功判定在下面（标记文件 + 计划任务指向）。
+          $rcSeen = $null
+          try { $ep.Refresh(); $rcSeen = $ep.ExitCode } catch { $rcSeen = $null }
+          if ($null -eq $rcSeen -or "$rcSeen" -eq '') {
+            $elevRc = 0
+            Write-Host '    [i] 子进程已退出但读不到退出码（已知坑）→ 继续，用标记文件+计划任务判定'
+          } else {
+            $elevRc = [int]$rcSeen
+          }
+        } else {
+          # 这种情况几乎都是"已经成功、只是管道被常驻 input.exe 占着"，所以按成功继续；
+          # 真正的判定在下面（elevated.enabled + 计划任务指向 Program Files 里那份 exe）。
+          $elevRc = 0
+          Write-Host '    [i] 高权限设置子进程 90 秒没退出（多半已成功、管道被常驻 input.exe 占着）→ 继续安装，用标记文件+计划任务判定'
+        }
+      }
     } catch {
       Write-WarnLine ('高权限设置这一步报错：' + $_.Exception.Message)
     }
@@ -1985,15 +2054,24 @@ try {
       if ($startProc) {
         # 2026-11-20：这一步是隐藏窗口，原来 -Wait 时屏幕上完全没动静（30 秒~3 分钟），
         # 客户以为卡死。现在每 10 秒打一行"启动脚本还没结束…"。
-        # 注意：这里刻意不设上限 —— 它还要写 $startLog（里面有密钥），
-        # 没等它退出就去删/清日志，可能留下带密钥的文件。
-        $null = Wait-ProcessWithBeat -Process $startProc -What '启动脚本' -BeatSec 10
-        # 注意：Start-Process 不加 -Wait 时 ExitCode 是空的（2026-11-20 实测），
-        # 直接转 [int] 会变成 0 = 假成功。空值就记 -1。
-        try {
-          $rcObj = $startProc.ExitCode
-          if ($null -ne $rcObj) { $startRc = [int]$rcObj } else { $startRc = -1 }
-        } catch { $startRc = -1 }
+        # 2026-11-23：**补上限**。原来这里是刻意不设限的（理由：它还要写 $startLog，里面有密钥，
+        # 没等它退出就删/清可能留下带密钥的文件）。但"没有上限"本身就是永久卡死的口子
+        # （铁律 §0-8：任何等待必须有超时且失败退让）。现在给 5 分钟：超时先**杀掉整棵进程树**
+        # （保证日志不再被写），再走下面的脱敏 + 删除 —— 安全性质不变，步骤有界。
+        $startDone = Wait-ProcessWithBeat -Process $startProc -What '启动脚本' -BeatSec 10 -TimeoutSec 300
+        if (-not $startDone) {
+          Write-WarnLine '启动脚本 5 分钟没结束，已强制结束这一步（不影响安装；装好后可双击桌面「轻屏 启动」重试）'
+          try { Stop-Process -Id $startProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+          try { & taskkill.exe /PID ([string]$startProc.Id) /T /F 2>$null | Out-Null } catch { }
+          $startRc = -1
+        } else {
+          # 注意：Start-Process 不加 -Wait 时 ExitCode 是空的（2026-11-20 实测），
+          # 直接转 [int] 会变成 0 = 假成功。空值就记 -1。
+          try {
+            $rcObj = $startProc.ExitCode
+            if ($null -ne $rcObj) { $startRc = [int]$rcObj } else { $startRc = -1 }
+          } catch { $startRc = -1 }
+        }
       }
     } catch {
       $startRc = 1
@@ -2441,30 +2519,14 @@ try {
   Write-Host '============================================================' -ForegroundColor Green
   Write-Host ''
 
-  # 许可证状态放在最显眼的位置：未授权时这是客户唯一要做的动作
-  if ($licState -and $licState.usable) {
-    $expText = '永久'
-    if ($licState.expires -and $licState.expires -ne 'never') { $expText = [string]$licState.expires }
-    Write-Host ('  许可证：已授权（' + [string]$licState.name + ' / ' + $expText + '）') -ForegroundColor Green
-    Write-Host ''
-  } else {
-    Write-Host '  ------------------------------------------------------------' -ForegroundColor Yellow
-    Write-Host '  最后一步：把下面这串机器码发给卖家，换一份许可证' -ForegroundColor Yellow
-    Write-Host '  ------------------------------------------------------------' -ForegroundColor Yellow
-    Write-Host ''
-    if ($licState -and $licState.machineCode) {
-      Write-Host ('      ' + [string]$licState.machineCode) -ForegroundColor White
-    } else {
-      Write-Host '      （机器码没算出来，双击桌面「轻屏」文件夹里的「自查」可以看到）' -ForegroundColor Yellow
-    }
-    Write-Host ''
-    Write-Host '  拿到许可证文件（licence.json）后，放进这个目录：'
-    Write-Host ('      ' + $script:InstallRoot)
-    Write-Host '  几秒内自动生效，不用重启。'
-    Write-Host ''
-    Write-Host '  在放好许可证之前，手机能打开网页，但画面和操作是暂停的。' -ForegroundColor Yellow
-    Write-Host ''
+  # 2026-11-23【客户投诉修复】：产品 1.0.17 起已全面免费，但这里仍在打印
+  # 「把机器码发给卖家换许可证」「没放许可证之前画面和操作是暂停的」——全是旧商业化残留，
+  # 客户看到会以为不付钱就用不了。现在只说"免费"，机器码只用于换电脑找回设置。
+  Write-Host '  完全免费：不需要许可证、没有广告、不用注册账号（画面/触控/声音/文件/超清 全部不限时）' -ForegroundColor Green
+  if ($licState -and $licState.machineCode) {
+    Write-Host ('  机器码（不是激活码，只在换电脑找回设置 / 报修时才需要）：' + [string]$licState.machineCode) -ForegroundColor DarkGray
   }
+  Write-Host ''
 
   Write-Host '  手机现在应该已经能看到这台电脑了。你还要做 3 件事：'
   Write-Host '    1) 手机上装 Tailscale，登录同一个账号 —— 必须装，同一个 Wi-Fi 下也一样'
