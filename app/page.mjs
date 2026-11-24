@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.03';
+  const PA_PAGE_VER = '2026-11-24.04';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5225,10 +5225,15 @@ async function startH264() {
   try { syncWin264(); } catch (e) { }  // 单窗口采集开关：切到清晰模式时把当前窗口/全屏重新告诉服务端
   try { sendCaptureArgs(false); } catch (e) { }   // 显示器序号 + 裁剪矩形；2026-11-14：不再强制（force=true 会每次重连都重复下发）
   let st = null;
-  // 2026-11-24【现场：中继 rtt=948ms → /h264-status 实测 3.1 秒 → 撞上 3 秒超时 → 误判"服务端没开清晰模式"
-  //   并掉到 1280 宽 / 5fps 低频画面】。现在：①3 秒没回来再给一次 8 秒重试（弱链路多数第二次就回来）；
-  //   ②两次都失败才用 null，并把原因记成"超时"而不是"服务端关了"。
-  var _stTimedOut = false;
+  // 2026-11-24【现场：中继 rtt=948ms → /h264-status 实测 3.1 秒 → 撞 3 秒超时 → 误判"服务端没开清晰模式"，
+  //   并掉到 1280 宽/5fps 低频画面】。修法要**不牺牲响应速度**：
+  //   ①仍然只等 3 秒（"点清晰"不能变得更迟钝）；
+  //   ②超时了先用 2 分钟内的上一次状态继续（_stStale=true，涉及"暂不可用/重试倒计时"的判定要跳过）；
+  //   ③同时后台再发一次 8 秒的重试，成功就刷新缓存给下一次用。
+  var _stTimedOut = false, _stStale = false, _stLast = null;
+  try {
+    if (window.__paLastSt && (Date.now() - (Number(window.__paLastSt.at) || 0) < 120000)) _stLast = window.__paLastSt.st || null;
+  } catch (e0) { }
   try {
     var _fetchStatusOnce = async function (ms) {
       var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -5237,8 +5242,18 @@ async function startH264() {
         return await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store', signal: ctl ? ctl.signal : undefined })).json();
       } finally { clearTimeout(t); }
     };
-    try { st = await _fetchStatusOnce(3000); }
-    catch (e1) { _stTimedOut = true; st = await _fetchStatusOnce(8000); _stTimedOut = false; }
+    try {
+      st = await _fetchStatusOnce(3000);
+      try { window.__paLastSt = { at: Date.now(), st: st }; } catch (e1b) { }
+    } catch (e1) {
+      _stTimedOut = true;
+      try {
+        _fetchStatusOnce(8000).then(function (s2) {
+          try { window.__paLastSt = { at: Date.now(), st: s2 }; } catch (e2b) { }
+        }).catch(function () { });
+      } catch (e2) { }
+      if (_stLast && _stLast.enabled) { st = _stLast; _stStale = true; }
+    }
   } catch (e) { st = null; }
   h264.rtcEnabled = !!(st && st.rtc && st.rtc.enabled);
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
@@ -5266,6 +5281,21 @@ async function startH264() {
       setTimeout(function () {
         setNote('检测到你在走中继（' + ((st.relayCap && st.relayCap.relay) || '延迟高') + '）：全自动已降到 1080p@30/8M 保跟手；同一 Wi-Fi 用「设置 → 离线/局域网」的局域网直连可恢复高清', 18000);
       }, 1200);
+    }
+  } catch (e) { }
+  // 2026-11-24【移动流量提示·面向普通用户】：很多人不知道投屏在吃蜂窝流量。
+  // 只做提示（不改任何行为），一次会话一次；拿不到 Network Information API（iOS Safari）就静默跳过。
+  try {
+    var _conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+    var _cell = !!(_conn && String(_conn.type || '') === 'cellular');
+    if (_cell && !window.__paCellNoted) {
+      window.__paCellNoted = 1;
+      var _kbps = Number((st && st.kbps) || 0);
+      var _gb = _kbps > 0 ? (_kbps * 0.00043) : 0;   // kbps → GB/小时（1 Mbps ≈ 0.43 GB/时）
+      setTimeout(function () {
+        setNote('当前用的是移动流量' + (_gb > 0 ? ('：约 ' + _gb.toFixed(1) + ' GB/小时（' + Math.round(_kbps / 1000) + ' Mbps）') : '')
+          + '。想省流量可在「设置 → 画质与流量」调低码率', 15000);
+      }, 2600);
     }
   } catch (e) { }
   // 2026-11-17（两路）：服务端原生编码器一进程编两路（主路 + 更小更轻的第二路）。
@@ -5359,7 +5389,7 @@ async function startH264() {
     startMjpeg(!st ? (_stTimedOut ? '状态查询超时（链路慢），正在自动重试' : '拿不到服务端状态，正在自动重试') : '服务端没开清晰模式');
     return;
   }
-  if (st.capable === false && Number(st.retryInMs) > 0) {
+  if (!_stStale && st.capable === false && Number(st.retryInMs) > 0) {
     // 2026-11-08：服务端明确说清晰模式暂不可用（虚拟机 / 远程桌面 / 锁屏）：
     // 不要在这里反复重试（否则会 清晰→低频→再清晰 来回跳），直接切回流畅并说明原因。
     const waitTxt2 = (st.retryInMs > 0) ? ('（约 ' + Math.ceil(st.retryInMs / 1000) + ' 秒后自动重试）') : '';
@@ -14552,7 +14582,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.03';
+export const PAGE_VER = '2026-11-24.04';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

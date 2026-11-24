@@ -330,7 +330,12 @@ function peerLinkRefresh() {
         } catch { }
       }
     })
-    .catch(function () { })
+    .catch(function () {
+      // 2026-11-24【逻辑收口】：tailscale status 失败（服务停了/被杀软拦）时**必须清空**链路判定，
+      // 否则上一次的 'relay' 会一直留着 → 全自动档被永久压在 1080p（客户会以为"画质再也回不去了"）。
+      PEER_LINK.kind = ''; PEER_LINK.relay = '';
+      PEER_LINK.at = Date.now() - 25000;   // 25 秒后允许再试（不要等满 30 秒）
+    })
     .finally(function () { __peerLinkBusy = false; });
 }
 // 返回 null = 不压（手动档 / 直连 / 还没探到）；返回对象 = 全自动档在中继上的上限
@@ -483,6 +488,8 @@ function h264MfHevcProbe() {
       if (!H264_ENABLED) return done(false, '清晰模式未启用');
       if (H264_ENCODER !== 'mf') return done(false, '不是 MF 后端');
       if (!mfExeOk()) return done(false, '缺 bin\\mf-dual.exe');
+      // 有观众正在看 → 不要抢桌面复制（test 模式也要 DuplicateOutput）。这是"本次不判定"，不缓存。
+      if (h264AnyViewer && h264AnyViewer()) return done(false, '有观众正在看，不抢桌面复制', true);
       if (h264.proc) return done(false, '编码器正在跑，不能抢桌面复制', true);
       const out = join(os.tmpdir(), 'pa-hevc-probe-' + process.pid + '.h265');
       try { unlinkSync(out); } catch { }
