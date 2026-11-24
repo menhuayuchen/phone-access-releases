@@ -296,6 +296,50 @@ let H264_AUTO = { at: 0, from: 0, to: 0 };
 // 用户在设置里手动选的档位**一律照旧**（手动档有绝对权威，配置里的 kbps 就是它的上限）。
 // 判断依据：最近一次生效的画质请求是 auto:true 还是 auto:false。
 let H264_MODE_AUTO = true;
+// 2026-11-24【中继自适应·面向普通用户】----------------------------------------
+// 现实：不少用户在家里宽带（CGNAT）+ 手机流量的组合下，Tailscale 打不通直连 → 走 DERP 中继，
+// 延迟 200ms+（现场实测客户走纽伦堡中继，rtt 948ms）。这种情况下 2K@90 只会把缓冲堆满、手感崩，
+// 而"全自动"用户并不知道自己该降档。所以在**全自动档**下主动压到 1080p@30/8M；
+// 手动档一律不动（AGENTS：画质优化只许作用在全自动档），直连后就自动放开（缓存 30 秒刷新）。
+const RELAY_CAP = { w: 1920, fps: 30, kbps: 8000 };
+let PEER_LINK = { at: 0, kind: '', relay: '' };
+let __peerLinkBusy = false;
+function peerLinkRefresh() {
+  if (__peerLinkBusy) return;
+  if (Date.now() - (PEER_LINK.at || 0) < 30000) return;
+  __peerLinkBusy = true;
+  PEER_LINK.at = Date.now();
+  Promise.resolve()
+    .then(function () { return tailscaleSummary(); })
+    .then(function (ts) {
+      const peers = (ts && Array.isArray(ts.peers)) ? ts.peers : [];
+      const on = peers.filter(function (p) { return p && p.online; });
+      // 2026-11-24【防误伤】：只有**手机/平板**才是画面观众；电脑浏览器很可能就是本机（127.0.0.1，
+      // 根本没走 tailnet），拿"任意在线 peer"判链路会把本地观看误判成中继。所以只认移动端；
+      // 没有移动端在线就不判（= 不降档），宁可不优化也不要误降客户画质。
+      const mob = on.filter(function (p) { return /android|ios|iphone|ipad/i.test(String(p.os || '')); });
+      const direct = mob.find(function (p) { return p.direct === true; });
+      const pick = direct || mob[0] || null;
+      const prev = PEER_LINK.kind;
+      PEER_LINK.kind = pick ? (pick.direct ? String(pick.kind || 'direct') : 'relay') : '';
+      PEER_LINK.relay = (pick && !pick.direct) ? String(pick.relayZh || pick.relay || '') : '';
+      if (PEER_LINK.kind !== prev) {
+        try {
+          console.log('h264: [link] 手机↔电脑链路=' + (PEER_LINK.kind || '未知')
+            + (PEER_LINK.kind === 'relay' ? ('（走中继 ' + (PEER_LINK.relay || '?') + '，全自动档会主动降档）') : ''));
+        } catch { }
+      }
+    })
+    .catch(function () { })
+    .finally(function () { __peerLinkBusy = false; });
+}
+// 返回 null = 不压（手动档 / 直连 / 还没探到）；返回对象 = 全自动档在中继上的上限
+function relayAutoCap() {
+  try { peerLinkRefresh(); } catch { }
+  if (!H264_MODE_AUTO) return null;
+  if (PEER_LINK.kind !== 'relay') return null;
+  return { w: RELAY_CAP.w, fps: RELAY_CAP.fps, kbps: RELAY_CAP.kbps, relay: PEER_LINK.relay || '' };
+}
 function abrAutoCeiling() {
   // 自动档上限 = 像素率 x bpp。0.12 bpp 对桌面/文字类画面已经"看不出差别"：
   //   1920x1200@90 → ~25M；2560x1600@60 → ~29.5M；1280x800@60 → ~7.4M
@@ -304,7 +348,10 @@ function abrAutoCeiling() {
     const px = Math.max(1, Number(H264_W) || 0) * Math.max(1, Number(H264_H) || 0);
     const fps = Math.max(1, Number(H264_FPS) || 0);
     const cap = Math.round(px * fps * 0.12 / 1000);
-    return Math.max(6000, Math.min(40000, cap));
+    let out = Math.max(6000, Math.min(40000, cap));
+    // 2026-11-24：走中继时进一步压到 8M（全自动档；手动档 relayAutoCap 返回 null）
+    try { const rc = relayAutoCap(); if (rc && rc.kbps < out) out = rc.kbps; } catch { }
+    return out;
   } catch { return 40000; }
 }
 // 原生分辨率：ddagrab 直喂 NVENC（零拷贝，不经过滤器）。2026-11-07 实测踩坑：
@@ -3791,6 +3838,25 @@ function h264Start() {
   //   · 变化阈值 3% + 最短 20 秒一次，避免两个不同比例的设备互相抢；
   //   · 只在**起编码器**时应用，运行中不重建（换比例靠下一次自然重启或用户点重新连接）。
   try { h264ApplyAspectToOutSize(); } catch { }
+  // 2026-11-24【中继自适应】：全自动档 + 手机↔电脑走中继 → 主动压到 1080p@30/8M（手动档不动）
+  try {
+    const _rc = relayAutoCap();
+    if (_rc) {
+      const _nw = Math.min(H264_W, _rc.w);
+      if (_nw !== H264_W && _nw > 0) {
+        H264_W = evenDown(_nw);
+        H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+      }
+      if (Number(H264_FPS) > _rc.fps) H264_FPS = _rc.fps;
+      if (Number(H264_KBPS) > _rc.kbps) H264_KBPS = _rc.kbps;
+      if (!h264.__relayCapAt || Date.now() - h264.__relayCapAt > 60000) {
+        h264.__relayCapAt = Date.now();
+        console.log('h264: [link] 走中继（' + (_rc.relay || '未知') + '）→ 全自动档压到 '
+          + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps');
+        try { h264LogEvent('链路: 走中继（' + (_rc.relay || '未知') + '）→ 自动档 ' + H264_W + 'x' + H264_H + '@' + H264_FPS); } catch { }
+      }
+    }
+  } catch { }
   // 2026-11-23【HEVC 判死的恢复路径】：上面只冷却 30 分钟，这里到期后自动重新尝试 HEVC。
   // 这样"瞬时故障"能自己恢复；只有真正每次都失败的机器才会长期停在 H.264（每 30 分钟白试一次）。
   try {
@@ -12445,8 +12511,7 @@ async function handler(req, res) {
       hevcEncOk: (HEVC_ENC_OK === null) ? null : (HEVC_ENC_OK ? 1 : 0),
       hevcEncWhy: HEVC_ENC_WHY || '',
       // 2026-11-24：wsHevc=0 时"为什么"—— 以前这一项完全没有，客户截图也看不出原因
-      wsHevcWhy: (function () {
-        try {
+      wsHevcWhy: (function () {        try {
           if (!H264_ENABLED) return '清晰模式未启用';
           if (!HEVC_AVAIL) return HEVC_WHY || '没有 hevc_nvenc';
           if (h264NativeWanted() || h264MfCapable()) return '';
@@ -12454,6 +12519,15 @@ async function handler(req, res) {
           if (HEVC_ENC_OK === null) return 'HEVC 编码能力还在探测（约 2 秒）';
           return 'HEVC 实测编不出帧：' + (HEVC_ENC_WHY || '未知');
         } catch { return ''; }
+      })(),
+      // 2026-11-24【中继自适应】手机↔电脑链路 + 全自动档是否因中继降了档（页面据此提示用户）
+      linkKind: (function () { try { peerLinkRefresh(); return PEER_LINK.kind || ''; } catch { return ''; } })(),
+      relayCap: (function () {
+        try {
+          const c = relayAutoCap();
+          if (!c) return null;
+          return { w: c.w, fps: c.fps, kbps: c.kbps, relay: c.relay || '', applied: 1 };
+        } catch { return null; }
       })(),
       sampleEntry: h264.initInfo ? h264.initInfo.sampleEntry : '',
       codecString: h264.initInfo ? h264.initInfo.codec : '',

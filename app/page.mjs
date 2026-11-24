@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.02';
+  const PA_PAGE_VER = '2026-11-24.03';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5257,6 +5257,16 @@ async function startH264() {
   // 2026-11-17：电脑侧的编码能力（HEVC 只有 NVENC 一条路；AMD/Intel 只能 H.264 硬件编码）
   try {
     window.__paPcEnc = { hevc: !!(st && st.hevcAvail), kind: (st && st.encKind) || '', mfHw: !!(st && st.mfHw) };
+  } catch (e) { }
+  // 2026-11-24【中继自适应】：服务端发现手机↔电脑走中继 → 全自动档已压到 1080p@30/8M。
+  // 提示一次（并给出恢复高清的两条路），否则用户只会觉得"怎么糊了"。
+  try {
+    if (st && st.relayCap && st.relayCap.applied && !window.__paRelayCapNoted) {
+      window.__paRelayCapNoted = 1;
+      setTimeout(function () {
+        setNote('检测到你在走中继（' + ((st.relayCap && st.relayCap.relay) || '延迟高') + '）：全自动已降到 1080p@30/8M 保跟手；同一 Wi-Fi 用「设置 → 离线/局域网」的局域网直连可恢复高清', 18000);
+      }, 1200);
+    }
   } catch (e) { }
   // 2026-11-17（两路）：服务端原生编码器一进程编两路（主路 + 更小更轻的第二路）。
   // 这里问一次"我该走哪一路"：吃得下主路 → 1；吃不下 → 2。连不上就算了（默认主路）。
@@ -14542,7 +14552,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.02';
+export const PAGE_VER = '2026-11-24.03';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
