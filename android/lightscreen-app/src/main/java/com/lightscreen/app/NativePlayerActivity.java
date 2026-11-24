@@ -292,6 +292,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         surfaceView = new VideoSurface(this);
+        // 2026-11-24（外接鼠标）：捕获模式的事件从 SurfaceView 转回来（Activity 没有这个回调）
+        try {
+            surfaceView.setPointerSink(new VideoSurface.PointerSink() {
+                @Override public boolean onCapturedPointer(MotionEvent ev) { return handleCapturedPointer(ev); }
+            });
+        } catch (Throwable ignored) { }
         surfaceView.getHolder().addCallback(this);
         // 2026-11-18（2% 拉伸）：原先是 MATCH_PARENT，于是 1920x1200 的视频被拉到 2560x1570
         // （1.63 vs 1.60）。现在这个 SurfaceView 自己 onMeasure 成"视频宽高比 + 居中"，
@@ -639,6 +645,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.addView(makeSheetBtn("改地址", new Runnable() { public void run() { showAddressDialog(); } }));
         g.addView(makeSheetBtn("小窗", new Runnable() { public void run() { enterMiniWindow(); } }));
         g.addView(makeSheetBtn("设置", new Runnable() { public void run() { openNativeSettings(); } }));
+        // 2026-11-24：外接鼠标的"游戏/指针锁定"开关（等价网页版「更多 → 鼠标捕获」）
+        g.addView(makeSheetBtn("鼠标捕获", new Runnable() { public void run() { toggleMouseCapture(); closeSheet(); } }));
         // 2026-11-19（剪贴板）：与网页版同一个服务端接口（GET/POST /clipboard，≤64KB），语义也一致：
         //   ①「粘贴到电脑」= 把本机剪贴板写进电脑剪贴板（然后电脑上 Ctrl+V）
         //   ②「取电脑剪贴板」= 把电脑剪贴板读回本机（然后在本机任意输入框粘贴）
@@ -1133,6 +1141,20 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     else setHud("原生播放器 · 解码器还没起来");
                     break;
                 case "fill": toggleFillMode(); break;
+                // 2026-11-24（外接鼠标自检）：这台机没有鼠标设备，用这两条直接打协议，
+                // 服务端 /h264-status 的 inRecent / input.log 里能看到 ↓ 的 wheel / down / up，即"线通了"。
+                case "wheel-test":
+                    handleWheelAxes(-1f, 0f);   // 一格向上
+                    handleWheelAxes(1f, 0f);    // 一格向下
+                    setHud("原生播放器 · 已发 wheel d=-1/+1（看服务端 inRecent）");
+                    break;
+                case "mouse-test":
+                    Log.i(TAG, "mouse-test: 直接发 right-down / right-up / middle-down / middle-up");
+                    sendEvJson("{\"t\":\"down\",\"b\":1}"); sendEvJson("{\"t\":\"up\",\"b\":1}");
+                    sendEvJson("{\"t\":\"down\",\"b\":2}"); sendEvJson("{\"t\":\"up\",\"b\":2}");
+                    setHud("原生播放器 · 已发 right/middle 按下抬起");
+                    break;
+                case "mousecap": toggleMouseCapture(); break;
                 case "sound": toggleAudio(); break;
                 case "zoom-reset": resetZoom(); break;
                 default: setHud("原生播放器 · 未知测试动作 " + act); break;
@@ -1615,6 +1637,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
      * 父容器给多大不一定用多大 —— 多出来的部分留黑边，别把 1920x1200 拉成 1.63。
      */
     static final class VideoSurface extends SurfaceView {
+        /** 2026-11-24（外接鼠标·捕获模式）：指针捕获的事件只到 View，得从这里转回 Activity。 */
+        interface PointerSink { boolean onCapturedPointer(android.view.MotionEvent ev); }
+        private PointerSink pointerSink;
+        void setPointerSink(PointerSink s) { pointerSink = s; }
+        @Override public boolean onCapturedPointerEvent(android.view.MotionEvent ev) {
+            try { if (pointerSink != null) return pointerSink.onCapturedPointer(ev); } catch (Throwable ignored) { }
+            return super.onCapturedPointerEvent(ev);
+        }
         private volatile int vw = 0, vh = 0;
         /** 2026-11-18：铺满模式（cover）—— 和网页版 #fsBtn 同一个概念，只是这里改的是 View 的测量方式。 */
         private volatile boolean fill = false;
@@ -2186,6 +2216,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     .putBoolean("wants", !explicitExit)
                     .apply();
         } catch (Throwable ignored) { }
+        // 2026-11-24（外接鼠标）：切后台必须把捕获和"按住的键"都收干净 ——
+        // 否则远端会留下一只**按住不放**的鼠标键（用户的电脑就点不了东西了）。
+        try {
+            if (mouseCapture) { mouseCapture = false; surfaceView.releasePointerCapture(); }
+            for (int i = 0; i < mouseHeld.size(); i++) {
+                sendEvJson("{\"t\":\"up\",\"b\":" + mouseHeld.get(i).intValue() + "}");
+            }
+            mouseHeld.clear();
+            mouseBtnState = 0;
+        } catch (Throwable ignored) { }
         try { stopStream(); } catch (Throwable ignored) { }
         try { stopAudio(); } catch (Throwable ignored) { }
     }
@@ -2321,6 +2361,17 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private void handleTouch(MotionEvent e) {
         final int a = e.getActionMasked();
         final int n = e.getPointerCount();
+
+        // 2026-11-24（P1·外接鼠标）：鼠标点击**不能走触摸语义** —— 右键会被翻译成"长按→右键"、
+        // 中键直接丢，而且手指那套"点哪指哪/双击/拖动"对鼠标是错的。这里按设备来源分流：
+        // 位置照发 move（远端光标跟着走），按键只认 getButtonState() 位掩码。
+        try {
+            if ((e.getSource() & android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE) {
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) sendEvJson(moveJson(e.getX(), e.getY()));
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_UP) handleMouseButtons(e, a == MotionEvent.ACTION_DOWN);
+                return;
+            }
+        } catch (Throwable ignored) { }
 
         // 2026-11-19（三指缩放）：三根手指落下 = 缩放（捏合放大/张开缩小），与网页版一致。
         if (a == MotionEvent.ACTION_POINTER_DOWN && n >= 3) {
@@ -2489,6 +2540,161 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private String moveJson(float vx, float vy) {
         return "{\"t\":\"move\",\"x\":" + mapX(vx) + ",\"y\":" + mapY(vy) + "}";
+    }
+
+    // =========================================================================
+    //      外接鼠标（2026-11-24 P1·完美移植的最后一块真缺口）
+    //
+    // 网页版那条路是现成范本（`MainActivity.PaWebView.onGenericMotionEvent` +
+    // `Activity.onGenericMotionEvent` 的按键位掩码差分 + `requestPointerCapture`），
+    // 原生这边**一个都没有** —— 所以滚轮无效、右键被当左键、游戏（指针锁定）完全不能用。
+    //
+    // 协议与页面/壳体完全一致（服务端 `/ws-input` 直接透传给 `input.exe`）：
+    //   {"t":"wheel","d":±n}  滚轮，单位=格（input.cs 里 ×120）
+    //   {"t":"hwheel","d":±n} 横向滚轮（倾斜滚轮/触控板）
+    //   {"t":"down"|"up","b":0|1|2}  左/右/中键（input.cs 的 FlagFor：0=左 1=右 2=中）
+    //   {"t":"mm","dx":..,"dy":..}   相对位移（捕获模式，3D/指针锁定程序只认这个）
+    //
+    // 这台 RMX8899 没有鼠标设备，编码逻辑用 `--es action wheel-test` 打协议自检；
+    // 真滚轮/右键的手感由用户接鼠标验（判据见交接文档）。
+    // =========================================================================
+    private float wheelAcc = 0;                    // 一格 = 1.0（与 PaWebView 同一口径；余量留着，慢滚不丢、快滚不翻倍）
+    private int mouseBtnState = 0;                 // getButtonState() 位掩码快照
+    private final java.util.List<Integer> mouseHeld = new java.util.ArrayList<Integer>();
+    private volatile boolean mouseCapture = false; // 捕获模式（游戏/指针锁定）
+    private long lastHoverMoveAt = 0;
+
+    /** 滚轮只取"整格"，余量累积（AXIS_VSCROLL 正 = 向上，页面约定 d>0 = 向上 → 直接透传，与网页版一致）。 */
+    private void handleWheelAxes(float v, float h) {
+        if (v != 0f) {
+            wheelAcc += v;
+            int steps = (int) wheelAcc;
+            if (steps != 0) {
+                wheelAcc -= steps;
+                sendEvJson("{\"t\":\"wheel\",\"d\":" + steps + "}");
+                Log.i(TAG, "鼠标滚轮 d=" + steps + "（axis=" + v + "）");
+            }
+        }
+        if (h != 0f) {
+            int hs = (int) h;
+            if (hs != 0) {
+                sendEvJson("{\"t\":\"hwheel\",\"d\":" + hs + "}");
+                Log.i(TAG, "鼠标横向滚轮 d=" + hs);
+            }
+        }
+    }
+
+    /**
+     * 按键身份**只认 `getButtonState()` 位掩码**（AGENTS §9 实测：这台机 getActionButton() 恒 0，
+     * 组合键时 state 只报最后按下的那个）。所以：按下看"新增的位"，抬起看"消失的位"，
+     * 位没变（组合键）就按最常用的推断成左键 —— 宁可多发也不漏发（服务端按 b 去重）。
+     */
+    private void handleMouseButtons(MotionEvent ev, boolean press) {
+        int st = ev.getButtonState();
+        if (press) {
+            int newBits = st & ~mouseBtnState;
+            mouseBtnState = st;
+            int b;
+            if ((newBits & MotionEvent.BUTTON_SECONDARY) != 0) b = 1;
+            else if ((newBits & MotionEvent.BUTTON_TERTIARY) != 0) b = 2;
+            else if ((newBits & MotionEvent.BUTTON_PRIMARY) != 0) b = 0;
+            else b = 0;
+            if (!mouseHeld.contains(Integer.valueOf(b))) {
+                mouseHeld.add(Integer.valueOf(b));
+                sendEvJson("{\"t\":\"down\",\"b\":" + b + "}");
+                Log.i(TAG, "鼠标按下 b=" + b + "（state=" + st + "）");
+            }
+        } else {
+            mouseBtnState = st;
+            int b = -1;
+            if (st == 0) {
+                if (!mouseHeld.isEmpty()) b = mouseHeld.remove(mouseHeld.size() - 1).intValue();
+            } else {
+                for (int i = mouseHeld.size() - 1; i >= 0; i--) {
+                    int cand = mouseHeld.get(i).intValue();
+                    int bit = cand == 1 ? MotionEvent.BUTTON_SECONDARY
+                            : cand == 2 ? MotionEvent.BUTTON_TERTIARY : MotionEvent.BUTTON_PRIMARY;
+                    if ((st & bit) == 0) { b = cand; mouseHeld.remove(i); break; }
+                }
+            }
+            if (b >= 0) {
+                sendEvJson("{\"t\":\"up\",\"b\":" + b + "}");
+                Log.i(TAG, "鼠标抬起 b=" + b + "（state=" + st + "）");
+            }
+        }
+    }
+
+    /** 滚轮/悬停/侧键都在这里（Activity 级，因为 SurfaceView 只吃触摸）。 */
+    @Override public boolean onGenericMotionEvent(MotionEvent ev) {
+        try {
+            if (ev == null) return super.onGenericMotionEvent(ev);
+            int a = ev.getActionMasked();
+            boolean isMouse = (ev.getSource() & android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE;
+            if (a == MotionEvent.ACTION_SCROLL) {
+                handleWheelAxes(ev.getAxisValue(MotionEvent.AXIS_VSCROLL), ev.getAxisValue(MotionEvent.AXIS_HSCROLL));
+                return true;
+            }
+            if (isMouse && a == MotionEvent.ACTION_HOVER_MOVE && !mouseCapture) {
+                // 不按键也能看到远端光标跟着走（网页版同源；8ms 节流够 120Hz 鼠标）
+                long now = System.currentTimeMillis();
+                if (now - lastHoverMoveAt >= 8) {
+                    lastHoverMoveAt = now;
+                    sendEvJson(moveJson(ev.getX(), ev.getY()));
+                }
+                return true;
+            }
+            if (a == MotionEvent.ACTION_BUTTON_PRESS || a == MotionEvent.ACTION_BUTTON_RELEASE) {
+                handleMouseButtons(ev, a == MotionEvent.ACTION_BUTTON_PRESS);
+                return true;
+            }
+        } catch (Throwable t) {
+            try { Log.w(TAG, "genericMotion: " + t); } catch (Throwable ignored) { }
+        }
+        return super.onGenericMotionEvent(ev);
+    }
+
+    /** 捕获模式（游戏/指针锁定）：绝对定位对每帧把光标锁回中心的 3D 程序完全无效，只能发相对位移。 */
+    private boolean handleCapturedPointer(MotionEvent ev) {
+        try {
+            int a = ev.getActionMasked();
+            if (a == MotionEvent.ACTION_MOVE || a == MotionEvent.ACTION_HOVER_MOVE) {
+                float dx = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_X);
+                float dy = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
+                if (dx == 0f && dy == 0f) { dx = ev.getX(); dy = ev.getY(); }   // 捕获态里 X/Y 本身就是增量
+                if (dx != 0f || dy != 0f) {
+                    sendEvJson("{\"t\":\"mm\",\"dx\":" + Math.round(dx) + ",\"dy\":" + Math.round(dy) + "}");
+                }
+            } else if (a == MotionEvent.ACTION_BUTTON_PRESS || a == MotionEvent.ACTION_BUTTON_RELEASE) {
+                handleMouseButtons(ev, a == MotionEvent.ACTION_BUTTON_PRESS);
+            } else if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_UP) {
+                handleMouseButtons(ev, a == MotionEvent.ACTION_DOWN);
+            }
+            return true;
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private void toggleMouseCapture() {
+        try {
+            mouseCapture = !mouseCapture;
+            if (mouseCapture) {
+                surfaceView.setFocusable(true);
+                surfaceView.setFocusableInTouchMode(true);
+                surfaceView.requestFocus();
+                surfaceView.requestPointerCapture();
+                setHud("原生播放器 · 鼠标捕获已开（游戏/3D 用；左键=点，右键=按住，Esc 类功能用「快捷键」）");
+            } else {
+                try { surfaceView.releasePointerCapture(); } catch (Throwable ignored) { }
+                mouseHeld.clear();
+                mouseBtnState = 0;
+                setHud("原生播放器 · 鼠标捕获已关（回到触屏语义）");
+            }
+            Log.i(TAG, "鼠标捕获 = " + mouseCapture);
+        } catch (Throwable t) {
+            mouseCapture = false;
+            try { Log.w(TAG, "pointerCapture 失败: " + t); } catch (Throwable ignored) { }
+            setHud("原生播放器 · 这台设备不支持鼠标捕获");
+        }
     }
 
     // 2026-11-22（P0·真光标同源移植）：订阅 /ws-exp 的 {t:"cur"}，图片与网页版完全一致（含形状切换）。
