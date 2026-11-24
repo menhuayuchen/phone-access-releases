@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.16';
+  const PA_PAGE_VER = '2026-11-24.17';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1122,7 +1122,11 @@ const IS_TOUCH_ONLY = (function () {
     return mn < 700;
   } catch (e) { return false; }
 })();
-if (IS_DESKTOP && !IS_TOUCH_ONLY) {
+// 2026-11-24【回归修复】：上一版把 pa-desktop 去掉了，结果这台手机在"真光标"模式下
+// 系统光标被 cursor:none 藏掉、只能等跨网络回传的位图 → 真光标和游戏光标一样卡。
+// 结论：pa-desktop **继续按 UA 加**（负责"显示本地光标"的 CSS），
+// 游戏模式能不能开由 IS_TOUCH_ONLY 单独决定（两个问题不要绑在一起）。
+if (IS_DESKTOP) {
   try { document.body.classList.add('pa-desktop'); document.documentElement.classList.add('pa-desktop'); } catch (e) { }
 }
 function hintText() {
@@ -14701,7 +14705,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.16';
+export const PAGE_VER = '2026-11-24.17';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
