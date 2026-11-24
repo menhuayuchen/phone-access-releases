@@ -309,7 +309,7 @@ const RELAY_CAP = { w: 1920, fps: 30, kbps: 8000 };
 let AUTO_TIER = 0;             // 中继自动档当前阶梯（0 最保守，进到最后一格=设备上限）
 // 只验证不执行（排障/灰度用）：PA_POLICY_VERIFY=1 时策略只回显、不改任何参数
 const POLICY_VERIFY = process.env.PA_POLICY_VERIFY === '1';
-let PEER_LINK = { at: 0, kind: '', relay: '' };
+let PEER_LINK = { at: 0, kind: '', relay: '', selfDerp: '', selfDerpCity: '', peerRelay: '', peerDirect: null, peerHost: '' };
 let __peerLinkBusy = false;
 function peerLinkRefresh() {
   if (__peerLinkBusy) return;
@@ -347,6 +347,13 @@ function peerLinkRefresh() {
       const prev = PEER_LINK.kind;
       PEER_LINK.kind = pick ? (pick.direct ? String(pick.kind || 'direct') : 'relay') : '';
       PEER_LINK.relay = (pick && !pick.direct) ? String(pick.relayZh || pick.relay || '') : '';
+      // 2026-11-24：记下"两端各自的家中继" —— 用户问"为什么电脑和手机走的不是同一个中继"，
+      // 答案就在这两个字段：家不同 → 流量要 DERP→DERP 转发 → 往返是两段之和（现场 500~800ms）。
+      PEER_LINK.selfDerp = String((ts && ts.selfDerp) || '');
+      PEER_LINK.selfDerpCity = String((ts && ts.selfDerpCity) || '');
+      PEER_LINK.peerRelay = pick ? String(pick.relayZh || pick.relay || '') : '';
+      PEER_LINK.peerDirect = pick ? !!pick.direct : null;
+      PEER_LINK.peerHost = pick ? String(pick.host || '') : '';
       if (PEER_LINK.kind !== prev) {
         try {
           console.log('h264: [link] 手机↔电脑链路=' + (PEER_LINK.kind || '未知')
@@ -8307,6 +8314,15 @@ async function tailscaleSummary() {
   out.tun = !!j.TUN;
   const self = j.Self || {};
   out.dnsName = String(self.DNSName || '').replace(/\.$/, '');
+  // 2026-11-24【中继区域归因】：自己（电脑）的家 DERP 是哪一个 —— 用户问"为什么电脑和手机走的不是同一个中继"，
+  // 答案就在这两个字段：Self.DERP 是电脑自己的家；对端 peer 的 Relay 是"电脑到它"实际用的中继。
+  // 两端家不同时会 DERP→DERP 转发（亚洲→欧洲再回头），往返延迟是两段之和，这解释了 500~800ms。
+  out.selfDerp = String(self.DERP || '');
+  try {
+    const regions = (j.DERPMap && j.DERPMap.Regions) ? j.DERPMap.Regions : {};
+    const rg = regions[out.selfDerp];
+    out.selfDerpCity = rg ? String(rg.City || rg.CityCode || '') : '';
+  } catch { }
   out.ips = (Array.isArray(self.TailscaleIPs) ? self.TailscaleIPs : []).map(String).filter((x) => x && x.indexOf(':') < 0);
   out.online = !!self.Online;
   out.running = out.backendState === 'Running';
@@ -12663,6 +12679,17 @@ async function handler(req, res) {
       pv: PAGE_VER,
       // 2026-11-23【IPv6 视角】：被控端有没有公网 IPv6（几毫秒网卡读取，不用等 netcheck 的 20 秒）
       ipv6: (function () { try { return localPublicIpv6(); } catch { return ''; } })(),
+      // 2026-11-24【网络归因】：两端各自的家中继 + 当前是直连还是中继。
+      // 用户/售后最常问的两句"我有没有 IPv6""为什么电脑和手机走的不是同一个中继"，看这一段。
+      netDiag: {
+        ipv6: (function () { try { return localPublicIpv6() || ''; } catch { return ''; } })(),
+        selfDerp: PEER_LINK.selfDerp || '',
+        selfDerpCity: PEER_LINK.selfDerpCity || '',
+        peerRelay: PEER_LINK.peerRelay || '',
+        peerDirect: PEER_LINK.peerDirect === true,
+        peerHost: PEER_LINK.peerHost || '',
+        kind: PEER_LINK.kind || '',
+      },
       // 2026-11-23【超级兜底】：最近一次自动降档的时间（页面据此提示"你的设置超限，已自动降到 X"）
       rescueAt: h264RescueAt || 0,
       // 2026-11-23：原始错误（英文 ffmpeg 输出）单独给，页面不再直接展示，只给诊断用

@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.09';
+  const PA_PAGE_VER = '2026-11-24.10';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -14521,7 +14521,41 @@ bindImg(img);
         P('');
         P('⑩ 独立 WS 握手（不影响正在看的连接）…');
         var sock = null, timer = null, done = false;
-        function conclude(s) { if (done) return; done = true; P(''); P('结论：' + s); P(''); P('（点这里关闭）'); }
+        function conclude(s) {
+     if (done) return;
+     done = true;
+     // 2026-11-24【网络与中继归因】用户第二常问的两句：「我有没有 IPv6？」「为什么电脑和手机走的不是同一个中继？」
+     // 这里一次性给答案：电脑 IPv6 / 两端各自的家中继 / 是否直连 / 手机 v4·v6 实测。
+     try {
+       P('');
+       P('⑪ 网络与中继（IPv4 / IPv6）');
+       var nd = (st && st.netDiag) || {};
+       var _pc6 = String((st && st.ipv6) || '');
+       P('   电脑 IPv6 ' + (_pc6 ? ('有（' + _pc6 + '）') : '没有'));
+       P('   电脑中继 ' + (nd.selfDerpCity || nd.selfDerp || '?')
+         + '   手机上中继 ' + (nd.peerDirect ? '直连（不走中继）' : (nd.peerRelay || '?')));
+       if (!nd.peerDirect && nd.selfDerpCity && nd.peerRelay && nd.selfDerpCity !== nd.peerRelay) {
+         P('   ⚠ 两端家不同 → 流量要 DERP→DERP 转发（往返 = 两段之和），这就是"绕路"');
+       }
+       var p4 = window.__paV4Probe, p6 = window.__paV6Probe;
+       if (p6 === undefined) {
+         try {
+           fetch('https://api.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
+             .then(function (t) { window.__paV4Probe = String(t || '').trim().slice(0, 48); }).catch(function () { window.__paV4Probe = ''; });
+           fetch('https://api6.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
+             .then(function (t) { window.__paV6Probe = String(t || '').trim().slice(0, 48); }).catch(function () { window.__paV6Probe = ''; });
+         } catch (e0) { }
+       }
+       P('   手机 IPv4 ' + (p4 === undefined ? '探测中…（再点一次自检看结果）' : (p4 ? p4 : '没有 / 被拦')));
+       P('   手机 IPv6 ' + (p6 === undefined ? '探测中…（再点一次自检看结果）' : (p6 ? p6 : '没有 / 被拦')));
+       try {
+         if (p6 && _pc6) P('   判定：两端都有 IPv6 → 具备直连前提；仍走中继就查 UDP 41641 / Tailscale 登录 / 防火墙');
+         else if (p6 && !_pc6) P('   判定：手机有 IPv6、电脑没有 → 先在电脑或路由器打开 IPv6');
+         else if (!p6 && _pc6) P('   判定：电脑有 IPv6、手机没有 → 手机侧（蜂窝 APN / 热点 / 路由器）没下发 IPv6');
+       } catch (e1) { }
+     } catch (e2) { }
+     P(''); P('结论：' + s); P(''); P('（点这里关闭）');
+   }
         var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         try { sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&probe=1'); }
         catch (e9) { conclude('浏览器无法创建 WebSocket：' + String(e9)); return; }
@@ -14592,7 +14626,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.09';
+export const PAGE_VER = '2026-11-24.10';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
