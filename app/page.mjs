@@ -9608,6 +9608,7 @@ bindImg(img);
         + '<div style="flex:1;min-width:0;font-size:13px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
         + escHtml(a.name) + ' <span style="color:#6b7079;font-size:11px">:' + a.port + '</span>' + st + '</div>'
         + '<button data-wa="open" data-id="' + sid + '" data-direct="' + (a.direct ? '1' : '') + '" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:5px 10px;font:inherit;font-size:12.5px">打开</button>'
+        + (a.direct ? '<button data-wa="reset" data-id="' + sid + '" title="登录态失效时点这里：清掉本应用 cookie 后重新用 token 进入" style="background:#2a2d36;color:#C6CCD4;border:1px solid #3a3e4a;border-radius:8px;padding:5px 10px;font:inherit;font-size:12.5px">重登</button>' : '')
         + '<button data-wa="more" data-id="' + sid + '" style="background:#2a2d36;color:#C6CCD4;border:1px solid #3a3e4a;border-radius:8px;padding:5px 8px;font:inherit;font-size:12.5px">⋯</button>'
         + '</div>'
         + '<div id="wam-' + sid + '" style="display:none;gap:6px;margin:5px 0 0 13px">'
@@ -9705,6 +9706,10 @@ bindImg(img);
       if (act === 'more') {
         var pnl = box.querySelector('#wam-' + id);
         if (pnl) pnl.style.display = (pnl.style.display === 'flex') ? 'none' : 'flex';
+        return;
+      }
+      if (act === 'reset') {
+        try { location.href = '/app/' + encodeURIComponent(id) + '/?reset=1'; } catch (e) { }
         return;
       }
       if (act === 'toggle') {

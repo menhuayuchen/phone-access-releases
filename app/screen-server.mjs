@@ -9306,6 +9306,24 @@ async function handler(req, res) {
         res.end('这个网页应用已停用。回「设置 → 应用」里打开它。');
         return;
       }
+      // 2026-11-24【登录态过期】上游应用（如自用控制台）的 auth cookie 可能失效 →
+      // 我们因"已有 cookie"跳过 token 注入 → 页面变成它的登录/配对页。
+      // 提供 /app/<id>/?reset=1：清掉该应用路径下所有 cookie 后重新走 token 入口。
+      try {
+        if (url.searchParams.get('reset') === '1') {
+          const _cPath = '/app/' + _app.id + '/';
+          const _out = [];
+          for (const _kv of String(req.headers.cookie || '').split(';')) {
+            const _nm = String(_kv.split('=')[0] || '').trim();
+            if (_nm) _out.push(_nm + '=; Max-Age=0; Path=' + _cPath);
+          }
+          const _h = { location: _cPath, 'cache-control': 'no-store' };
+          if (_out.length) _h['set-cookie'] = _out;
+          res.writeHead(302, _h);
+          res.end('');
+          return;
+        }
+      } catch { }
       // 2026-11-24【真机问题：几乎都打不开】根因在我们自己 —— 入口统一加固（applyHardeningHeaders）
       // 给所有响应加了 `X-Frame-Options` 和 CSP `frame-ancestors 'none'`，
       // 于是被包装页 iframe 一律拒绝（真机表现为 ERR_INVALID_RESPONSE / 无法显示）。
