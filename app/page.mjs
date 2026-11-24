@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.12';
+  const PA_PAGE_VER = '2026-11-24.13';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7184,7 +7184,7 @@ function paQueueRel(rawDx, rawDy) {
       // 现在**固定节拍合并**（位移全部累加，不丢精度）：
       //   直连 4ms（250Hz，接近真实鼠标手感） / 中继 16ms（62Hz，先保住跟手）
       // 大幅甩动（|dx|+|dy| > 180）不等节拍，立即发，保证快速转身不粘。
-      var _iv = (window.__paLink === 'relay' || !window.__paLink) ? 16 : 4;
+      var _iv = (window.__paLink === 'relay' || !window.__paLink) ? 8 : 4;
       var _big = (Math.abs(_paMmAcc.dx) + Math.abs(_paMmAcc.dy)) > 180;
       if (_big) { paFlushMm(); }
       else if (!_paMmAcc.sched) {
@@ -14507,6 +14507,17 @@ bindImg(img);
           P('   控制开关 ' + ((typeof state !== 'undefined' && state && state.control) ? '开' : '关')
             + '  最近输入 ' + (window.__paLastInputAt ? (Math.round((Date.now() - window.__paLastInputAt) / 1000) + 's 前') : '从未'));
           P('   输入通道 ' + (_vw ? ('走视频 WS（readyState=' + _vw.readyState + '）') : 'WS 未建立 → 会退回 /input POST'));
+        try {
+          var _gm = (typeof paGameOn === 'function') ? !!paGameOn() : false;
+          var _pred = window.__paPredOff ? '关（__paPredOff）' : '开';
+          var _real = (window.__paExp && window.__paExp.real) ? 'real 已就绪' : (window.__paExp ? '无 real 位图' : '未连接 /ws-exp');
+          P('   游戏模式 ' + (_gm ? '开' : '关') + '   本地预测 ' + _pred + '   真实光标通道 ' + _real);
+          var _mm = window.__paMmStat || {};
+          P('   相对位移 发送 ' + (_mm.sent | 0) + ' / 原始 ' + (_mm.n | 0) + ' / 丢 ' + (_mm.dropped | 0)
+            + '（节拍 ' + ((window.__paLink === 'relay') ? '125Hz 中继' : '250Hz 直连') + '，采样最大 ' + (_mm.maxRaw | 0) + 'px）');
+          var _j = window.__paMmJit;
+          if (_j && _j.n) P('   合并间隔 最大 ' + Math.round(_j.max) + 'ms，>80ms ' + (_j.over80 | 0) + ' 次（越大越顿）');
+        } catch (eG) { }
         } catch (e12) { P('   读取失败'); }
         // ⑨ 版本 / 地址 / 缓存（"改了没生效"的头号原因）
         P('');
@@ -14650,7 +14661,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.12';
+export const PAGE_VER = '2026-11-24.13';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
