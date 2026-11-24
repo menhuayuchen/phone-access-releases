@@ -1,7 +1,7 @@
 import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
 import os from 'node:os';
-import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps } from './webapps.mjs';
+import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
 //
@@ -9243,8 +9243,19 @@ async function handler(req, res) {
         return;
       }
       const _nm = String(_wapp.name || _wapp.id).replace(/[<>&"]/g, function (c) { return ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]; });
-      const _qs = url.search || (_wapp.qs ? ('?' + String(_wapp.qs)) : '');
+      // 2026-11-24【真机：进得去出不来】iframe 的查询串要剔除我们的 k（不能漏给上游应用），
+      // 「返回画面」用它回到带密钥的轻屏页面。
+      let _kVal = '';
+      let _qs = '';
+      try {
+        const _sp = new URLSearchParams(url.search || '');
+        _kVal = _sp.get('k') || '';
+        _sp.delete('k');
+        _qs = _sp.toString() ? ('?' + _sp.toString()) : '';
+      } catch { }
+      if (!_qs && _wapp.qs) _qs = '?' + String(_wapp.qs);
       const _base = '/app/' + _wapp.id + '/' + _qs;
+      const _home = '/' + (_kVal ? ('?k=' + encodeURIComponent(_kVal)) : '');
       const _html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         + '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
         + '<title>' + _nm + '</title><style>'
@@ -9267,7 +9278,7 @@ async function handler(req, res) {
         + 'function lay(){var h=bar.getBoundingClientRect().height;fr.style.top=h+"px";}'
         + 'lay();window.addEventListener("resize",lay);'
         + 'setTimeout(lay,300);'
-        + 'document.getElementById("back").onclick=function(){try{history.length>1?history.back():location.href="/";}catch(e){location.href="/";}};'
+         + 'document.getElementById("back").onclick=function(){try{location.href=' + JSON.stringify(_home) + ';}catch(e){location.href="/";}};'
         + 'document.getElementById("rl").onclick=function(){try{fr.src=fr.src;}catch(e){}};'
         + 'document.getElementById("ext").onclick=function(){try{window.open(fr.src,"_blank");}catch(e){}};'
         + 'var t=setTimeout(function(){try{warn.style.display="block";fr.style.display="none";}catch(e){}},4500);'
@@ -9368,6 +9379,10 @@ async function handler(req, res) {
           if (url.pathname === '/webapps/remove') {
             const r = removeWebApp(m.id);
             return jreply(r.ok ? { ok: true, removed: r.removed, apps: listWebApps() } : { ok: false, error: r.error });
+          }
+          if (url.pathname === '/webapps/set') {
+            const r = upsertWebApp(m.id, m.name, m.port, m.qs);
+            return jreply(r.ok ? { ok: true, app: r.app, updated: r.updated, apps: listWebApps() } : { ok: false, error: r.error });
           }
           if (url.pathname === '/webapps/toggle') {
             const r = setWebAppEnabled(m.id, m.enabled !== false);

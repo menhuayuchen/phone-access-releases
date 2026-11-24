@@ -9695,7 +9695,8 @@ bindImg(img);
       var id = b.getAttribute('data-id');
       if (act === 'open') {
         // 2026-11-24：走包装页（带「← 返回画面」条），避免"进得去出不来"
-        var u = '/appwrap/' + encodeURIComponent(id) + '/';
+        // 带上 k：包装页的「返回画面」要用它回到带密钥的轻屏页面
+        var u = '/appwrap/' + encodeURIComponent(id) + '/?k=' + encodeURIComponent(KEY);
         try { var w = window.open(u, '_blank'); if (!w) location.href = u; }
         catch (e2) { location.href = u; }
         return;

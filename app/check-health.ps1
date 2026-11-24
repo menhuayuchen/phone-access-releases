@@ -60,8 +60,8 @@ if (-not $task) {
 }
 
 # --- 2. processes + listeners ------------------------------------------------
-# 改动（参数化）：DSH 端口改成配置里的 ports.dsh（DSH 是 enableDsh=true 时的可选模块，
-# 本文件是工程师体检，照旧探测它的端口；客户版自检会按 enableDsh 跳过这一段）。
+# 改动（参数化）：旧版 端口改成配置里的 ports.旧版（旧版 是 enable旧版=true 时的可选模块，
+# 本文件是工程师体检，照旧探测它的端口；客户版自检会按 enable旧版 跳过这一段）。
 $dshPid = (Get-NetTCPConnection -State Listen -LocalPort $portDsh -ErrorAction SilentlyContinue |
   Where-Object { $_.LocalAddress -eq '127.0.0.1' } | Select-Object -First 1).OwningProcess
 if ($dshPid) {
@@ -109,8 +109,8 @@ Add '声音转发' $(if ($aud.Count -eq 1) { "audio.exe pid $($aud[0].Id)" } els
 Add '远程鼠标键盘' $(if ($inp.Count -eq 1) { "input.exe pid $($inp[0].Id)（/input 可用）" } else { "$($inp.Count) 个（应为 1）" }) $(if ($inp.Count -eq 1) { 'ok' } else { 'warn' })
 
 # 改动（第二轮 P0-2 / I1）：注入器现在有两种位置——提权模式在 %ProgramFiles%\PhoneAccessInput
-# （普通用户写不了），非提权模式在 %LOCALAPPDATA%\DshInput。当前是哪种由**计划任务指向**决定。
-# 不能只靠下面"优先用进程实际路径"那行：进程没起来时它会回落，写死 DshInput 就会给出假结论。
+# （普通用户写不了），非提权模式在 %LOCALAPPDATA%\旧版Input。当前是哪种由**计划任务指向**决定。
+# 不能只靠下面"优先用进程实际路径"那行：进程没起来时它会回落，写死 旧版Input 就会给出假结论。
 $pfRootHc = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
 $elevDirHc = Join-Path $pfRootHc 'PhoneAccessInput'
 $elevExeHc = Join-Path $elevDirHc 'input.exe'
@@ -262,8 +262,8 @@ Add '显示缩放' "系统 $scalePct% / 探针 $probeTxt / API $cursorApi" $(if 
 
 # --- 5. permanent login door -------------------------------------------------
 if ($screenKey) {
-  # 改动（参数化）：原来把 tailnet IP 和 DSH 端口都写死在 URL 里。现在 IP 用自动发现的
-  # 结果（Get-TailscaleInfo），端口用配置里的 ports.dsh。取不到 IP 时明确写"跳过"，
+  # 改动（参数化）：原来把 tailnet IP 和 旧版 端口都写死在 URL 里。现在 IP 用自动发现的
+  # 结果（Get-TailscaleInfo），端口用配置里的 ports.旧版。取不到 IP 时明确写"跳过"，
   # 不再拿一个写死的假地址去 curl 然后报一个看不懂的错。
   if (-not $tsInfo.Ip) {
     Add '永久登录门 /go' '跳过：没取到 tailnet IP（Tailscale 未连接）' 'warn'

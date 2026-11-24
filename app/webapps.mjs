@@ -126,6 +126,28 @@ export function addWebApp(name, port) {
   return { ok: true, app: pub(app), note: _note };
 }
 
+// 2026-11-24：自用控制台这类需要"进程重启后 token 变了自动改条目"，给一个原子 upsert。
+// 只允许改我们自己的条目：id 必须以 'self-' 开头，避免被远程随意覆盖用户添加的应用。
+export function upsertWebApp(id, name, port, qs) {
+  const sid = String(id || '');
+  if (!/^self-/.test(sid)) return { ok: false, error: '只允许自用条目的 upsert' };
+  if (!validPort(port)) return { ok: false, error: '端口不合法' };
+  const nm = cleanName(name) || sid;
+  const q = String(qs || '').replace(/[\r\n]/g, '').slice(0, 400);
+  const i = APPS.findIndex((a) => a.id === sid);
+  if (i >= 0) {
+    APPS[i] = { ...APPS[i], name: nm, port: Number(port), qs: q, enabled: true };
+    save();
+    return { ok: true, app: pub(APPS[i]), updated: true };
+  }
+  if (APPS.length >= MAX_APPS) return { ok: false, error: '最多 ' + MAX_APPS + ' 个网页应用' };
+  const app = { id: sid, name: nm, port: Number(port), enabled: true, addedAt: Date.now(), qs: q };
+  APPS.push(app);
+  save();
+  STATUS.delete(sid);
+  return { ok: true, app: pub(app), updated: false };
+}
+
 export function removeWebApp(id) {
   const i = APPS.findIndex((a) => a.id === String(id || ''));
   if (i < 0) return { ok: false, error: '没有这个应用' };
@@ -201,7 +223,7 @@ function safeRestPath(rest) {
   }
   return '/' + out.join('/');
 }
-function upstreamPath(reqUrl, app) {
+function upstreamPath(reqUrl, app, hasAuthCookie) {
   const u = String(reqUrl || '/');
   const q = u.indexOf('?');
   const p = q >= 0 ? u.slice(0, q) : u;
@@ -212,7 +234,8 @@ function upstreamPath(reqUrl, app) {
   if (safe === null) return null;
   // 2026-11-24：应用记录了入口参数（如一次性 token）且这次是入口请求 → 自动补上
   let extra = '';
-  if (app && app.qs && !qs && (safe === '/' || safe === '/index.html')) extra = '?' + app.qs;
+  // 已有登录 cookie 时不再补 token（否则带 token 的入口会一直 303 回自己，死循环）
+  if (app && app.qs && !qs && !hasAuthCookie && (safe === '/' || safe === '/index.html')) extra = '?' + app.qs;
   return (safe === '/' ? '/' : safe) + (qs || extra);
 }
 
@@ -259,7 +282,9 @@ export function proxyHttp(req, res, app) {
       res.end(msg);
     } catch { }
   };
-  const upPath = upstreamPath(req.url, app);
+  let _hasAuth = false;
+  try { _hasAuth = /(^|;\\s*)[A-Za-z0-9_-]*auth[A-Za-z0-9_-]*=/i.test(String(req.headers.cookie || '')); } catch { }
+  const upPath = upstreamPath(req.url, app, _hasAuth);
   if (upPath === null) return fail(400, '非法路径');
   const up = http.request({
     host: '127.0.0.1', port: app.port, method: req.method,
@@ -302,7 +327,9 @@ export function proxyUpgrade(req, socket, head, app) {
   const headers = upstreamHeaders(req, app);
   headers.connection = 'Upgrade';
   headers.upgrade = String((req.headers && req.headers.upgrade) || 'websocket');
-  const upPath = upstreamPath(req.url, app);
+  let _hasAuth2 = false;
+  try { _hasAuth2 = /(^|;\\s*)[A-Za-z0-9_-]*auth[A-Za-z0-9_-]*=/i.test(String(req.headers.cookie || '')); } catch { }
+  const upPath = upstreamPath(req.url, app, _hasAuth2);
   if (upPath === null) { try { socket.destroy(); } catch { } return; }
   const up = http.request({
     host: '127.0.0.1', port: app.port, method: req.method || 'GET',
@@ -385,7 +412,8 @@ function httpTitle(port, timeoutMs) {
         const okStatus = [200, 203, 204, 301, 302, 303, 307, 308].includes(r.statusCode);
         // 必须是"网页"：HTML（含 <html>/<title>/<body>）或 JSON 接口；纯文本/二进制一律不算
         const looksHtml = /<html|<title|<body|<!doctype/i.test(body);
-        const okType = /text\/html|application\/xhtml/.test(ct) ? looksHtml : /application\/json/.test(ct);
+        // 2026-11-24【真机：QQ 的两个本地接口也被列进来了】只认 HTML 页面，JSON 接口一律不算网页应用
+        const okType = /text\/html|application\/xhtml/.test(ct) && looksHtml;
         fin({ ok: okStatus && okType, title: String(t).replace(/\s+/g, ' ').trim().slice(0, 40) });
       });
       r.on('error', () => fin({ ok: false }));
