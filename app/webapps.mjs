@@ -8,10 +8,10 @@
 //   · 目标主机写死 127.0.0.1（端口可配），从根上杜绝"被当成 SSRF 跳板"；
 //   · 访问面 = tailnet（serve 已限定 tailnet only），不需要在应用里再验一次 key，
 //     否则子应用的静态资源（没有 k 参数）全都 404；
-//   · 发布版**默认空列表**，不预置任何东西（DSH 也由用户自己添加）。
+//   · 发布版**默认空列表**，不预置任何东西（任何应用都由用户自己添加）。
 //
 // 数据文件：<安装目录>\webapps.json
-//   { "version": 1, "apps": [ { "id": "port-8642", "name": "DSH 控制台", "port": 8642, "enabled": true, "addedAt": 1690000000000 } ] }
+//   { "version": 1, "apps": [ { "id": "port-8080", "name": "示例应用", "port": 8080, "enabled": true, "addedAt": 1690000000000 } ] }
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
