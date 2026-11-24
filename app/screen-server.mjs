@@ -989,6 +989,56 @@ function deviceProbeDdagrab() {
     try { timer.unref(); } catch { }
   });
 }
+// 2026-11-23（A/I 卡误判修复）：把「采集」和「编码」拆成两段独立探测。
+// 原实现 deviceProbeDdagrab() 是一条联合链（ddagrab → hwdownload → scale → h264_mf），
+// 所以"编码器不可用"会被记成"桌面复制采集不可用"——客户看到的原因因此是错的。
+// 现场（纯 AMD/Intel 核显）就卡在这里：采集正常，只是 h264_mf 选不到 MFT。
+function deviceProbeCapture() {
+  return new Promise((resolve) => {
+    if (!H264_ENABLED) return resolve({ ok: false, why: '清晰模式未启用或缺编码组件' });
+    // 2026-11-23【严重踩坑，已修】：这里**不能**用 `-f null -`。生产 ffmpeg 是精简版，
+    // 没有 wrapped_avframe 编码器 → null 输出自动选编码器必失败 →
+    // 所有机器都会被判成"桌面复制采集不可用"（我刚改完就把生产打成了 fallback）。
+    // 纯采集验证必须用 rawvideo 编码器输出到 NUL（实测 exit=0），完全不碰 h264_mf/nvenc。
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-f', 'lavfi', '-i', 'ddagrab=framerate=30:draw_mouse=0:output_idx=0',
+      '-filter_complex', '[0:v]hwdownload,format=bgra,scale=640:-2[v]', '-map', '[v]',
+      '-frames:v', '3', '-f', 'rawvideo', '-pix_fmt', 'bgra', '-y', 'NUL'];
+    let fin = false, child = null, timer = null;
+    const done = (v) => { if (fin) return; fin = true; try { if (timer) clearTimeout(timer); } catch { } resolve(v); };
+    try {
+      child = execFile(FFMPEG_EXE, args, { windowsHide: true, timeout: 6000 }, (err, so, se) => {
+        if (err) done({ ok: false, why: String((se || err.message || '')).trim().slice(0, 160) || '抓屏失败' });
+        else done({ ok: true, why: '' });
+      });
+    } catch (e) { done({ ok: false, why: String((e && e.message) || e) }); }
+    timer = setTimeout(() => { try { if (child) child.kill(); } catch { } done({ ok: false, why: '抓屏探针超时（6s）' }); }, 6500);
+    try { timer.unref(); } catch { }
+  });
+}
+function deviceProbeEncode() {
+  return new Promise((resolve) => {
+    if (!H264_ENABLED) return resolve({ ok: false, why: '清晰模式未启用或缺编码组件' });
+    // 合成源，完全不碰桌面复制 —— 只验"这台机器现在能不能编出帧"
+    const enc = (H264_ENCODER === 'nvenc')
+      ? ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-rc', 'cbr_ld_hq', '-b:v', '2000K']
+      : ['-c:v', 'h264_mf', '-scenario', 'display_remoting', '-b:v', '2000K'];
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-f', 'lavfi', '-i', 'color=black:s=640x480:r=30', '-t', '0.5',
+      '-pix_fmt', 'nv12', ...enc, '-frames:v', '3', '-f', 'null', '-'];
+    let fin = false, child = null, timer = null;
+    const done = (v) => { if (fin) return; fin = true; try { if (timer) clearTimeout(timer); } catch { } resolve(v); };
+    try {
+      child = execFile(FFMPEG_EXE, args, { windowsHide: true, timeout: 12000 }, (err, so, se) => {
+        if (err) done({ ok: false, why: String((se || err.message || '')).trim().slice(0, 160) || '编码器探测失败' });
+        else done({ ok: true, why: '' });
+      });
+    } catch (e) { done({ ok: false, why: String((e && e.message) || e) }); }
+    timer = setTimeout(() => { try { if (child) child.kill(); } catch { } done({ ok: false, why: '编码探针超时（12s）' }); }, 12500);
+    try { timer.unref(); } catch { }
+  });
+}
+// 2026-11-23：上面两个拆分探针取代原来的联合探针；保留本函数只为兼容旧调用点。
 async function deviceAudit() {
   try {
     const p = {
@@ -996,7 +1046,11 @@ async function deviceAudit() {
       cores: (os.cpus() || []).length,
       ramGB: Math.round(((os.totalmem() || 0) / 1073741824) * 10) / 10,
       ffmpeg: fileExists(FFMPEG_EXE),
-      nvenc: H264_ENCODER === 'nvenc',
+      // 2026-11-23【审查口径修正·系统性问题】：原来只看"探测时说 nvenc 能用"，但**运行时**它会失效
+      // （冷却/退出码 4/6、桌面不在 N 卡、HEVC 编不了）。后者才是真实能力 —— 否则审查给 good
+      // （上限 2560/60/50M），实际在拿 CPU 软编 2368×1014@60 跑，CPU 打满、连 HTTP 都变慢。
+      // h264NativeWanted() 是纯读（含冷却判断），无副作用，可以安全用于审查。
+      nvenc: (H264_ENCODER === 'nvenc') && h264NativeWanted(),
       zerocopy: !!H264_ZEROCOPY,
       captureW: CAP_W,
       captureH: CAP_H,
@@ -1014,24 +1068,48 @@ async function deviceAudit() {
         : '没有可用的硬件编码，改用 CPU 软件编码：帧率/码率/分辨率已自动限制');
     }
     if (level < 2) {
-      const dd = await deviceProbeDdagrab();
-      p.ddagrab = dd.ok;
-      p.ddagrabWhy = dd.why || '';
-      // 探针失败时如果编码器正在跑，说明是"抢 ddagrab"而不是机器不行，不据此降档
+      // 2026-11-23：拆成两段 —— 采集与编码分别判定，失败原因各自如实记录。
       const busy = !!(h264 && h264.proc);
+      let cap = await deviceProbeCapture();
+      // 2026-11-23【审查修复】：DXGI 桌面复制是单消费者 —— capture.exe 正在抓屏时会与
+      // 这个探针互抢，偶发 E_ACCESSDENIED 会被误判成"这台机器采集坏了"。
+      // 失败就隔 1.2 秒重试一次，两次都失败才算真坏（成本 1.2 秒，只在失败路径上付）。
+      if (!cap.ok) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const cap2 = await deviceProbeCapture();
+        if (cap2.ok) cap = cap2;
+        else cap = { ok: false, why: (cap.why || '') + (cap2.why ? (' | 重试：' + cap2.why) : '') };
+      }
+      const enc = await deviceProbeEncode();
+      // 2026-11-23【审查修复】：编码器在跑时探针会被 DXGI/NVENC 占用而失败 —— 这时**不能**
+      // 把结果写成 false，否则 /clarity-diag 会把"未判定"显示成"采集/编码坏了"。
+      // 用 null 表示"本次未判定"，原文仍存在 captureWhy/encodeWhy 里给诊断看。
+      p.capture = busy ? null : cap.ok;
+      p.encode = busy ? null : enc.ok;
+      p.captureWhy = cap.why || '';
+      p.encodeWhy = enc.why || '';
+      p.ddagrab = busy ? null : cap.ok;
+      p.ddagrabWhy = cap.why || '';
       // 2026-11-11：熄屏/锁屏/刚唤醒时，桌面复制会报 access denied 或直接超时 ——
       // 这是**临时**状态，不是设备能力不足。这种情况绝不降档（以前会永久压成 fallback，
       // 用户的 2560x1600@120 就这么被覆盖掉了）。改成：记一笔、顺手点亮屏幕、稍后重试。
-      const transient = !dd.ok && /access denied|denied|not permitted|超时|timeout|挂起/i.test(String(dd.why || ''));
+      const transient = !cap.ok && /access denied|denied|not permitted|超时|timeout|挂起/i.test(String(cap.why || ''));
       if (transient) {
-        notes.push('抓屏暂时不可用（屏幕关闭/锁屏中）：' + (dd.why || '').slice(0, 80) + '；不降档，点亮屏幕后自动恢复');
+        // 2026-11-23【审查修复】：这里**不许**拼 ffmpeg 原文（客户会看到英文报错）。
+        // 原文已存在 p.captureWhy，只给 /clarity-diag 与日志用。
+        notes.push('抓屏暂时不可用（屏幕关闭/锁屏中）；不降档，点亮屏幕后自动恢复');
         try { wakeDisplay('抓屏暂时不可用'); } catch { }
-      } else if (!dd.ok && !busy) {
+      } else if (!cap.ok && !busy) {
         level = 2;
-        notes.push('桌面复制采集不可用（' + (dd.why || '未知原因') + '），清晰模式已自动停用');
-      } else if (!dd.ok && busy) {
-        p.ddagrab = null;
+        notes.push('桌面复制采集不可用（' + (humanizeEncoderError(cap.why) || '原因未知') + '），清晰模式已自动停用');
+      } else if (!cap.ok && busy) {
         notes.push('采集探针被运行中的编码器占用，本次未判定（不降档）');
+      } else if (!enc.ok && !busy) {
+        // 采集正常、只有编码器不行 —— 纯 AMD/Intel 核显最常见的真因
+        level = 2;
+        notes.push('视频编码器不可用（' + (humanizeEncoderError(enc.why) || '原因未知') + '），清晰模式已自动停用');
+      } else if (!enc.ok && busy) {
+        notes.push('编码探针被运行中的编码器占用，本次未判定（不降档）');
       }
     }
     const forced = Number(process.env.PA_DEVICE_LEVEL);
@@ -1072,18 +1150,53 @@ async function deviceAudit() {
 //   · 解码到第一帧 → 可用，清掉原因
 let H264_CAPABLE = null;              // null=还没结论；true=可用；false=暂不可用
 let H264_REASON = '';
+let H264_REASON_RAW = '';             // 2026-11-23：给诊断用的原始错误（不展示给客户）
 let H264_DISABLED_UNTIL = 0;
-function h264MarkUnavailable(reason) {
+// 2026-11-23：ffmpeg 的英文报错不许直接给客户看。现场（1.0.27）客户手机上就显示过
+// "清晰模式启动失败：[out#0/mp4@...] Nothing was written into output file..."。
+// 这里翻译成一句人话；原文留在 H264_REASON_RAW，只给 /clarity-diag 与日志。
+function humanizeEncoderError(raw) {
+  const s = String(raw || '');
+  if (!s) return '';
+  // 安装包不完整（精简 ffmpeg 缺某个编码器）—— 这类错误我们自己的探针也可能撞到
+  if (/Automatic encoder selection failed|wrapped_avframe|Unknown encoder/i.test(s)) return '安装包缺少编码组件，请重新安装';
+  if (/Nothing was written into output file|received no packets/i.test(s)) return '采集或编码器没有产出画面';
+  if (/Error while opening encoder|Could not open encoder|Encoder .*not found/i.test(s)) return '视频编码器初始化失败（这台电脑的显卡编码器不可用）';
+  if (/Cannot load nvcuda|OpenEncodeSessionEx|no capable devices|Failed to setup NVENC/i.test(s)) return 'NVIDIA 编码器不可用（驱动或会话问题）';
+  if (/Device creation failed|Failed to initialise|Could not create device|d3d11|DXGI|ddagrab/i.test(s)) return '显卡采集设备创建失败（驱动或显示状态异常）';
+  if (/access denied|denied|not permitted|Impossible to open the device/i.test(s)) return '桌面复制被拒绝（锁屏 / 远程桌面 / 被其他程序占用）';
+  if (/No such file|not found|ENOENT/i.test(s)) return '缺少编码组件';
+  return '编码器启动失败';
+}
+// 2026-11-23【现场定位·编码器事件环】：客户那边"画面不出"时，光看设备审查和探针不够 ——
+// 真正要看的是"编码器最近启动了几次、每次为什么退出"。这里存最近 20 条关键事件，
+// 由 /clarity-diag 直接展示，客户截图就能看到 nvenc/ffmpeg 的原始失败原因。
+const H264_EVENTS = [];
+function h264LogEvent(s) {
+  try {
+    H264_EVENTS.push({ t: Date.now(), s: String(s || '').slice(0, 200) });
+    while (H264_EVENTS.length > 20) H264_EVENTS.shift();
+  } catch { }
+}
+function h264MarkUnavailable(reason, raw) {
   H264_CAPABLE = false;
-  H264_REASON = reason || '清晰模式启动失败（虚拟机 / 远程桌面 / 锁屏时常见），60 秒后自动重试';
+  H264_REASON_RAW = String(raw || '');
+  if (reason) {
+    H264_REASON = reason;
+  } else {
+    const h = humanizeEncoderError(raw);
+    H264_REASON = '清晰模式启动失败：' + (h || '这台电脑的采集或编码器暂时不可用') + '，60 秒后自动重试';
+  }
   H264_DISABLED_UNTIL = Date.now() + 60 * 1000;
-  console.log('h264: 暂不可用 -> ' + H264_REASON);
+  try { h264LogEvent('不可用: ' + H264_REASON + (H264_REASON_RAW ? (' | 原文: ' + String(H264_REASON_RAW).slice(0, 120)) : '')); } catch { }
+  console.log('h264: 暂不可用 -> ' + H264_REASON + (H264_REASON_RAW ? ('（原始：' + String(H264_REASON_RAW).slice(0, 160) + '）') : ''));
 }
 function h264MarkAvailable() {
   if (H264_CAPABLE === false) console.log('h264: 已恢复可用');
   h264.lastError = '';   // 2026-11-08：恢复后清掉旧错误，否则界面会一直显示上一次的失败
   H264_CAPABLE = true;
   H264_REASON = '';
+  H264_REASON_RAW = '';
   H264_DISABLED_UNTIL = 0;
   // 2026-11-10（1.0.21）：设备审查可能误判（探针那一刻采集被占用/锁屏/远程桌面）。
   // 只要真实出过帧，就说明采集+编码确实能用 —— 把等级修正回来，别让客户一直被压在 30fps。
@@ -1190,6 +1303,8 @@ function h264SendInit(ws) {
       width: ii.width,
       height: ii.height
     }));
+    // 2026-11-23：标记"这条连接已拿到 init" —— 给切 codec 的 3 秒兜底判断用（见 attachH264Ws）
+    try { ws.__gotInit = 1; } catch { }
   } catch { }
 }
 // ---- fMP4 解析：取出 avcC 与每帧数据，直接发给 WebCodecs 解码（不用 MSE）----
@@ -1515,7 +1630,13 @@ function h264WsHighNow() {
     const fps = Math.max(15, Number(H264_FPS) || 60);
     const kbps = Math.max(2000, Number(ABR && ABR.kbps ? ABR.kbps : H264_KBPS) || 20000);
     const per = (kbps * 1000 / 8) / fps;        // 平均每帧字节
-    return Math.min(320 * 1024, Math.max(96 * 1024, Math.round(per * 3)));
+    // 2026-11-23【低延迟·高 RTT 链路】：客户实测 rtt=3808ms。这种链路下按"3 帧字节"排队
+    // 等于几百毫秒~秒级的交付延迟（手感：鼠标动了半天才动）。
+    // rtt > 800ms 时把高水位压到 64KB（宁可丢帧也少排队），并让 ABR 更快看见拥塞。
+    const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 30000) ? (Number(h264.clientRtt) || 0) : 0;
+    const _hiCap = _rtt > 800 ? 64 * 1024 : 320 * 1024;
+    const _hiFloor = _rtt > 800 ? 32 * 1024 : 96 * 1024;
+    return Math.min(_hiCap, Math.max(_hiFloor, Math.round(per * 3)));
   } catch { return 96 * 1024; }
 }
 function h264SendFrame(ws, tsUs, key, data) {
@@ -2245,6 +2366,10 @@ function processH264Buffer() {
         sprop: null
       };
       if (isHevcInit) {
+        // 2026-11-23【误判修复·我造成的】：只要解析出过 HEVC 参数集，就证明这台机器**真的能编 HEVC**。
+        // 之后即使偶发 `init stream 1` 失败，也绝不能再判成"老卡不支持 HEVC"而永久降级
+        // （本机 RTX 5070 就被这样误杀过：两次瞬时失败 → 永久 H.264，手机跟着被压）。
+        try { h264.hevcEverWorked = true; } catch { }
         const hi = hevcHvcCInfo(info.hvcC);
         if (hi && hi.vps.length && hi.sps.length && hi.pps.length) {
           h264.initInfo.sprop = {
@@ -2518,7 +2643,7 @@ const NATIVE_ENC_EXE = join(HERE, 'bin', 'nvenc.exe');
 // 探测 = nvenc.exe --probe：只枚举适配器（EnumOutputs + 桌面尺寸），**不复制、不建会话**，
 // 所以绝不打搅正在跑的编码器；结果缓存 30 秒。
 // ============================================================================
-const NVENC_PROBE_TTL = 30000;
+const NVENC_PROBE_TTL = 300000   // 2026-11-23：30 秒 -> 5 分钟。适配器归属不会 30 秒变一次，而每次 --probe 实测要 1.8 秒，观众断开重连时频繁超期 → 事件循环反复卡 1.7 秒 → 连接抖 → 又断（现场 51 次 viewer connected/closed 的推手之一）;
 // 2026-11-21：**测试钩子**（不是功能）—— 这个文件存在时，用它的内容替代真实探测结果。
 // 目的：不用切显卡模式、不用重启服务，就能在本机验证"混合显卡 → 自动改走 mf"这条分流。
 // 生产环境不该有这个文件；用它时日志会大声提示。验完必须删掉。
@@ -3243,6 +3368,8 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     const aliveMs = Date.now() - (h264.startedAt || 0);
     console.log('h264: [' + __tag + '] exit code=' + code + (wasCurrent ? ('（存活 ' + Math.round(aliveMs) + 'ms）') : '（已脱钩，忽略）'));
     if (!wasCurrent) return;            // 主动停/被替换：不重试
+    try { h264LogEvent((proc.__mf ? 'mf' : 'native') + ' 退出 code=' + code + ' 存活=' + Math.round(aliveMs) + 'ms'
+      + (h264.lastError ? (' 错误=' + String(h264.lastError).slice(0, 100)) : '')); } catch { }
     // 2026-11-20（mf 后端）：mf-dual 自己退了 → **不重试 mf**（已证明起不来），
     // 冷却 10 分钟 + 写清原因，让下一次 h264Start 直接走 ffmpeg（用户马上有画面）。
     if (proc.__mf) {
@@ -3262,6 +3389,8 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
       h264.nativeRetry = 0;
       h264.lastError = 'NVENC 用不了：桌面输出不在 NVIDIA 适配器（混合显卡模式）→ 改用核显硬编（mf）';
       console.log('h264: [native] exit=4（桌面不在 NVIDIA）→ 重置探测，立即改走 mf/ffmpeg');
+      // 2026-11-23：后端从 nvenc 掉到 mf/ffmpeg → 触发重审，让档位上限跟着实际能力走
+      try { deviceReauditSoon('native exit=4（桌面不在 NVIDIA）'); } catch { }
       if (h264AnyViewer()) setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 300);
       return;
     }
@@ -3272,6 +3401,27 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     if (!h264AnyViewer()) return;
     if (aliveMs > 5000) h264.nativeRetry = 0;      // 正常跑过一段时间 → 重新计数
     h264.nativeRetry = (h264.nativeRetry | 0) + 1;
+    // 2026-11-23【老显卡适配·最重要的一条】：GTX 750 这类 Maxwell 一代卡，
+    // ffmpeg 的 hevc_nvenc 探针**能过**（驱动声明支持），但 nvenc.exe 实际用 HEVC 初始化必失败
+    // （init stream / rc=8）→ 主路永远起不来 → 客户看到"清晰模式启动失败 + 黑屏 + 3fps 流畅"。
+    // 连续 2 次在 HEVC 模式下失败 = 这台机器的 NVENC 编不了 HEVC，直接标记能力不可用，
+    // 从此主路走 H.264（清晰模式立刻可用），不再每 60 秒白试一次 HEVC。
+    // 备注：换显卡/更新驱动后重启服务会重新探测，能力自动恢复。
+    if (H264_CODEC === 'hevc' && h264.nativeRetry >= 3 && HEVC_AVAIL
+        && !h264.hevcEverWorked && !(h264.hevcDownUntil && Date.now() < h264.hevcDownUntil)) {
+      HEVC_AVAIL = false;
+      HEVC_WHY = '这一轮连续 ' + h264.nativeRetry + ' 次编 HEVC 失败（30 分钟后会自动再试一次）';
+      H264_CODEC = 'h264';
+      H264_WANT_CODEC = 'h264';
+      // 2026-11-23【关键】：只冷却 **30 分钟**，不是永久 —— 瞬时故障（显存没回收/GPU 忙）会自己好，
+      // 永久降级会让一台本来支持 HEVC 的机器永远用 H.264。真老卡每 30 分钟白试一次，代价可接受。
+      h264.hevcDownUntil = Date.now() + 30 * 60 * 1000;
+      try { h264LogEvent('HEVC 连续失败×' + h264.nativeRetry + ' → 暂改 H.264（30 分钟后自动重试，非永久）'); } catch { }
+      try { console.log('h264: [HEVC 冷却] 连续 ' + h264.nativeRetry + ' 次失败 → 暂用 H.264，30 分钟后自动再试（曾编成功过则不降级）'); } catch { }
+      h264.nativeRetry = 0;
+      if (h264AnyViewer()) setTimeout(function () { try { if (h264AnyViewer()) h264Start(); } catch { } }, 300);
+      return;
+    }
     if (h264.nativeRetry <= 3) {
       const delay = 3000 * h264.nativeRetry;   // 2026-11-18：给 MapInputResource 留回收时间（原 600ms 太快）
       console.log('h264: [native] 故障退出，' + delay + 'ms 后重试（第 ' + h264.nativeRetry + ' 次）');
@@ -3281,6 +3431,8 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     h264.nativeRetry = 0;
     h264.nativeDownUntil = Date.now() + 120000;
     console.log('h264: [native] 连续 ' + 4 + ' 次失败 → 2 分钟内改用 ffmpeg');
+    // 2026-11-23：硬件编码器确定用不了了 → 让审查把等级也降下来（否则档位仍按硬编给，软编会吃满 CPU）
+    try { deviceReauditSoon('native 连续失败，改用 ffmpeg'); } catch { }
     setTimeout(() => { try { if (h264AnyViewer()) h264Start(); } catch { } }, 500);
   });
 }
@@ -3320,6 +3472,8 @@ function h264AttachEncoder(proc) {
     if (wasCurrent) { h264.proc = null; h264.killPending = false; }
     console.log('h264: ffmpeg exit ' + code + (wasCurrent ? '' : '（旧进程，忽略）'));
     if (!wasCurrent) return;
+    try { h264LogEvent('ffmpeg 退出 code=' + code + ' 存活=' + Math.round(Date.now() - (h264.startedAt || 0)) + 'ms'
+      + (h264.lastError ? (' 错误=' + String(h264.lastError).slice(0, 100)) : '')); } catch { }
     // 2026-11-18（现场：连上了但黑屏）：ffmpeg 若起来就死（exit null 或存活 < 3 秒），这条路就是坏的，
     // 必须立刻放回原生重试 —— 否则会停在一条永远不出帧的链上。
     try {
@@ -3359,7 +3513,8 @@ function h264AttachEncoder(proc) {
           console.log('h264: ' + h264.lastError);
         } else if (h264.quickFails >= 2) {
           // 非零拷贝路径也连续秒退：桌面复制/编码器不可用（虚拟机、远程桌面、锁屏）→ 暂不可用，60 秒后重试
-          h264MarkUnavailable('清晰模式启动失败：' + (h264.lastError || '桌面复制采集不可用'));
+          // 2026-11-23：只把"原始错误"传进去，由 h264MarkUnavailable 翻成人话给客户看
+          h264MarkUnavailable('', h264.lastError || '桌面复制采集不可用');
           h264.quickFails = 0;
         }
       } else {
@@ -3468,6 +3623,10 @@ function h264PipeCaptureAllowed() {
   return true;
 }
 
+// 2026-11-23【删除平行机制】：这里原来有个 h264SoftGuard()，在每次 h264Start 前把
+// 「后端=ffmpeg 但等级还是 good」硬压成 basic。那是**绕过审查**的补丁（审查职责被拆成两处）。
+// 正确做法已收敛回 deviceAudit：它现在用 h264NativeWanted()（实际可用性）判 nvenc，
+// 再由 deviceReauditSoon() 在编码器降级时触发重审 —— 单一职责，不再各写一套。
 function h264Start() {
   // killPending：上一只 ffmpeg 还没退干净。**这时绝不能再 spawn**，
   // 否则会同时跑多只编码器、共用一个解析缓冲（2026-11-05 晚就是这样卡死 node 的）。
@@ -3480,9 +3639,45 @@ function h264Start() {
   //   · 变化阈值 3% + 最短 20 秒一次，避免两个不同比例的设备互相抢；
   //   · 只在**起编码器**时应用，运行中不重建（换比例靠下一次自然重启或用户点重新连接）。
   try { h264ApplyAspectToOutSize(); } catch { }
+  // 2026-11-23【HEVC 判死的恢复路径】：上面只冷却 30 分钟，这里到期后自动重新尝试 HEVC。
+  // 这样"瞬时故障"能自己恢复；只有真正每次都失败的机器才会长期停在 H.264（每 30 分钟白试一次）。
+  try {
+    if (h264.hevcDownUntil && Date.now() >= h264.hevcDownUntil) {
+      h264.hevcDownUntil = 0;
+      if (String(H264_CODEC_CFG || '') === 'hevc' && !h264.hevcEverWorked) {
+        HEVC_AVAIL = true; HEVC_WHY = ''; H264_WANT_CODEC = 'hevc';
+        try { h264LogEvent('HEVC 冷却结束 → 重新尝试 HEVC'); } catch { }
+        try { console.log('h264: [HEVC 冷却] 30 分钟到期 → 重新尝试 HEVC'); } catch { }
+      }
+    }
+  } catch { }
+  // 2026-11-23【自愈·用户实测「改服务后又变 h264」】：H264_WANT_CODEC 会被"临时 H.264"污染
+  // （某个观众只要 H.264 → 主路切 h264），而恢复依赖 h264Stop 里一个条件分支
+  // （__h264Temporary && !startQueued）。那条路径一旦没走到（被标 startQueued、标志被别处清掉），
+  // 就会**永久卡在 h264** —— 而且诊断页看起来一切都正常（hevcAvail=true / wsHevc=1），极难发现。
+  // 现在改成按**当前真实需求**重算（单一真相源）：没有"只收 H.264"的观众 + 配置是 hevc + 能力可用
+  // → 一律用 HEVC。不再依赖任何历史标志位。
+  try {
+    let _wantH264Viewers = 0;
+    try {
+      for (const _w of h264.clients) {
+        if (_w && String(_w.__wantCodec || '') === 'h264') _wantH264Viewers++;
+      }
+    } catch { }
+    if (_wantH264Viewers === 0 && H264_CODEC_CFG === 'hevc' && HEVC_AVAIL) {
+      if (H264_WANT_CODEC !== 'hevc' || h264.__h264Temporary) {
+        H264_WANT_CODEC = 'hevc';
+        h264.__h264Temporary = 0;
+        try { console.log('h264: [自愈] 当前没有只收 H.264 的观众 → 恢复 HEVC'); } catch { }
+      }
+    }
+  } catch { }
   // 2026-11-12 HEVC P1：每一次真正起编码器都按"当前请求的 codec"落地。
   if (H264_WANT_CODEC === 'hevc' && !HEVC_AVAIL) H264_WANT_CODEC = 'h264';
   H264_CODEC = H264_WANT_CODEC;
+  // 2026-11-23：事件日志挪到**赋值之后** —— 原来记的是上一次的旧 codec，诊断页会误导
+  // （曾出现"事件环全是 hevc 启动、/h264-status 却报 h264"的假矛盾）。
+  try { h264LogEvent('启动: codec=' + H264_CODEC + ' ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps'); } catch { }
   // 2026-11-12：主路都退回 H.264 了，就不需要"codec 回落第二路"（省一份 GPU 编码）；
   // 真正有第二路观众时 h264Ensure 不会走到这里（会把 S2 会话算作其他人）。
   if (H264_CODEC !== 'hevc' && S2.codecFallback) {
@@ -5103,6 +5298,69 @@ function h264ForceRestart(why) {
   else h264Ensure();
 }
 
+// 2026-11-23【超级兜底·用户手动配置超限时自动救回来】
+// 背景（关键缺口）：WS 路径**从来没有人调用 devProfNoteFail**（只有 RTC 路径 4759 调过一次），
+// 所以「用户手动设了超出这台设备/网络能力的档位（例如 2K@90）→ 黑屏 / 无限重连」时，
+// 设备档位天花板永远是最大值，/h264-quality 里那道「超出就压回天花板」的闸也就永远不生效。
+// 这里只补这一环：服务端自己观察「有观众但持续出不了帧」，复用现成的降档机制
+// （devProfNoteFail = step+1 + 降该设备天花板 + 同步配置宽度），再把当前编码参数压到新天花板并重建。
+// 约束（防误伤/连降）：只在**唯一 WS 观众**时动手；5 分钟冷却；走设备记忆，5 分钟重审可以升回。
+let h264RescueAt = 0;
+function h264RescueTick() {
+  try {
+    if (!DEVICE || !DEVICE.done) return;
+    if (!h264.proc) return;
+    if (!h264.clients || h264.clients.size !== 1) return;
+    if ((rtc264Status && rtc264Status.sessions) > 0) return;
+    if (typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions > 0) return;
+    const ws = Array.from(h264.clients)[0];
+    const cid = String((ws && ws.__cid) || '');
+    if (!cid) return;
+    // 2026-11-23【防误判】：不能直接拿 lastFrameAt 算 —— 编码器刚重建时它还停在几分钟前的旧值，
+    // age 会虚高，把「刚起来的正常编码器」误判成黑屏。取**两个时间差里更小的那个**：
+    //   sinceStart = 本只编码器已经活了多久（给首帧留时间）
+    //   sinceFrame = 距离上一次真出帧多久
+    const sinceStart = Date.now() - (Number(h264.startedAt) || 0);
+    const sinceFrame = Date.now() - (Number(h264.lastFrameAt) || 0);
+    const age = Math.min(sinceStart, sinceFrame);
+    let rcBad = false;
+    try {
+      const r = h264.rcCount && h264.rcCount[cid];
+      rcBad = !!(r && r.n >= 3 && (Date.now() - r.at) < 60000);
+    } catch { rcBad = false; }
+    if (age < 8000 && !rcBad) return;
+    if (Date.now() - h264RescueAt < 5 * 60 * 1000) return;
+    h264RescueAt = Date.now();
+    try {
+      console.log('h264: [兜底] 唯一观众 ' + cid.slice(0, 12) + ' 持续失败（无帧 ' + Math.round(age / 1000) + 's'
+        + (rcBad ? ('，60 秒内重连 ' + h264.rcCount[cid].n + ' 次') : '') + '）→ 降一档并重建');
+    } catch { }
+    try { h264LogEvent('兜底降档：观众持续失败（无帧 ' + Math.round(age / 1000) + 's）'); } catch { }
+    try { devProfNoteFail(cid, age); } catch { }
+    try {
+      const lim = devProfCeiling(cid);
+      if (lim && Number(lim.w) > 0) {
+        const nw = evenDown(Math.max(640, Math.min(H264_W, Number(lim.w) || H264_W)));
+        const nf = Math.max(10, Math.min(H264_FPS, Number(lim.fps) || H264_FPS));
+        const nk = Math.max(2000, Math.min(H264_KBPS, Number(lim.kbps) || H264_KBPS));
+        const changed = (nw !== H264_W) || (nf !== H264_FPS) || (nk !== H264_KBPS);
+        if (nw !== H264_W) {
+          H264_H = evenDown(Math.max(2, Math.round(H264_H * nw / Math.max(2, H264_W))));
+          H264_W = nw;
+        }
+        H264_FPS = nf;
+        H264_KBPS = nk;
+        try {
+          console.log('h264: [兜底] 新档位 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps'
+            + (changed ? '' : '（已在天花板，多半是网络问题而非档位）'));
+        } catch { }
+      }
+    } catch { }
+    try { h264ForceRestart('兜底降档'); } catch { }
+  } catch { }
+}
+setInterval(h264RescueTick, 10000).unref?.();
+
 function s2StopEncoder() {
   const p = S2.proc;
   if (p) {
@@ -5794,16 +6052,21 @@ function attachH264Ws(server, key) {
     try { url = new URL(req.url, 'http://x'); } catch { try { socket.destroy(); } catch { } return; }
     if (url.pathname !== '/ws-h264') return;
     if (!sourceAllowed(req)) {
+      // 2026-11-23（现场：手机能打开页面、但视频流一直"连接中/HD 连接关闭"）：
+      // 这类拒绝必须留痕，否则远端只能靠猜。日志里搜 [ws-deny] 就能定位是哪一道闸。
+      try { console.log('h264: [ws-deny] 来源不允许 ip=' + String((req.socket && req.socket.remoteAddress) || '?').replace(/^::ffff:/, '') + ' ua=' + String(req.headers['user-agent'] || '').slice(0, 70)); } catch { }
       try { socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'); } catch { }
       socket.destroy();
       return;
     }
     if (!authorized(req, url)) {
+      try { console.log('h264: [ws-deny] 密钥不对（带 k=' + (url.searchParams.get('k') ? 'Y' : 'N') + ' 带 cookie=' + (req.headers.cookie ? 'Y' : 'N') + '）'); } catch { }
       try { socket.write('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n'); } catch { }
       socket.destroy();
       return;
     }
     if (!H264_ENABLED) {
+      try { console.log('h264: [ws-deny] 清晰模式未启用（缺 bin/ffmpeg.exe 或配置关闭）'); } catch { }
       try { socket.write('HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n'); } catch { }
       socket.destroy();
       return;
@@ -5814,6 +6077,29 @@ function attachH264Ws(server, key) {
   if (__h264WsConnBound) return;
   __h264WsConnBound = true;
   h264Wss.on('connection', (ws, req) => {
+    // 2026-11-23【连接自检】：probe=1 只回报当前状态、马上关闭。
+    // **不加入 h264.clients / 不启动编码器 / 不触发重规划 / 不记 watchCid** —— 绝不影响正在看的观众。
+    // 客户端点「连接自检」时用它测"握手能不能成、服务端编码器有没有 init"。
+    try {
+      const _pu = new URL(req && req.url ? req.url : '/', 'http://x');
+      if (_pu.searchParams.get('probe') === '1') {
+        const _ii = h264.initInfo || null;
+        try {
+          ws.send(JSON.stringify({
+            type: 'probe', ok: true,
+            running: !!h264.proc,
+            encoder: (function () { try { return h264EncBackend(); } catch { return ''; } })(),
+            hasInit: !!(_ii && _ii.codec),
+            codec: (_ii && _ii.codec) || '',
+            viewers: (h264.clients ? h264.clients.size : 0),
+            dual: !!(h264.dualMode),
+            status: H264_CODEC
+          }));
+        } catch { }
+        try { ws.close(1000, 'probe'); } catch { }
+        return;
+      }
+    } catch { }
     // 2026-11-17（两路）：客户端用 ?stream=2 声明要第二路（默认主路）
     try {
       const u = new URL(req && req.url ? req.url : '/', 'http://x');
@@ -5827,6 +6113,35 @@ function attachH264Ws(server, key) {
     // 原来只有 RTC 侧车的 /rtc264/offer 会写 LAST_WATCH.client，而平板主路走 /ws-h264 →
     // LAST_WATCH.client 一直是空的 → devProfNoteOk('') 直接 return → 稳定/升档/上限修正全都不生效。
     try { if (ws.__cid) { h264.watchCid = ws.__cid; h264.watchAt = Date.now(); } } catch { }
+    // 2026-11-23【超级兜底】记录每个 client 的重连次数：60 秒窗口内累计 ≥3 次 = 无限重连。
+    // h264RescueTick 用它判"用户在反复断 / 一直连不上"，配合"无帧 8 秒"一起作为兜底证据。
+    try {
+      if (ws.__cid) {
+        h264.rcCount = h264.rcCount || Object.create(null);
+        const _r = h264.rcCount[ws.__cid] || { n: 0, at: 0 };
+        _r.n = (Date.now() - (Number(_r.at) || 0) < 60000) ? ((Number(_r.n) || 0) + 1) : 1;
+        _r.at = Date.now();
+        h264.rcCount[ws.__cid] = _r;
+        // 2026-11-23【审计修复·内存增长】：这张表只按 client id 增长，之前**从不清理**。
+        // 客户设备多了会一直变大（虽然每条只有几十字节，但没边界的表迟早是隐患）。
+        // 两道上限：①超过 10 分钟没更新的条目删掉；②条目数超过 200 时清掉最旧的。
+        try {
+          const _ks = Object.keys(h264.rcCount);
+          if (_ks.length > 200) {
+            const _cut = Date.now() - 10 * 60 * 1000;
+            for (const _k of _ks) {
+              const _v = h264.rcCount[_k];
+              if (!_v || Number(_v.at) < _cut) { try { delete h264.rcCount[_k]; } catch { } }
+            }
+            const _ks2 = Object.keys(h264.rcCount);
+            if (_ks2.length > 200) {
+              _ks2.sort(function (a, b) { return (Number(h264.rcCount[a] && h264.rcCount[a].at) || 0) - (Number(h264.rcCount[b] && h264.rcCount[b].at) || 0); });
+              for (let _i = 0; _i < _ks2.length - 200; _i++) { try { delete h264.rcCount[_ks2[_i]]; } catch { } }
+            }
+          }
+        } catch { }
+      }
+    } catch { }
     h264.clients.add(ws);
     console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0) + (ws.__cid ? (' client=' + ws.__cid.slice(0, 12)) : ''));
     // 2026-11-21：观众来了 -> 记心跳；没有活着的主人就认领它；并重新协商一次主路档位
@@ -5850,6 +6165,34 @@ function attachH264Ws(server, key) {
     try { __wantHevc = String(new URL(req && req.url ? req.url : '/', 'http://x').searchParams.get('codec') || '').toLowerCase() === 'hevc'; } catch { __wantHevc = false; }
     try { ws.__wantCodec = __wantHevc ? 'hevc' : 'h264'; } catch { }
     let __codecSwitch = false;
+    // 2026-11-23【现场事故·反向兜底】：这台电脑 `硬解HEVC wc=0/hw=0`（没有硬件 HEVC 解码），
+    // 但服务端主路在编 HEVC、第二路又因为"主路本身很小"没开 → 它没有可走的路，
+    // 清晰模式永远黑屏，最后掉到 3fps 的流畅模式（客户实拍 HUD: WebRTC 流畅 1600x900 3fps 0.2M）。
+    // 原来只有"要 HEVC 给不了"的处理，没有"只要 H.264 但主路是 HEVC"的处理。
+    // 对称补上：唯一观众 + 主路在编 HEVC + 它只要 H.264 → 把主路切成 H.264（60 秒冷却，别来回切）。
+    if (!__wantHevc && ws.__stream !== 2 && H264_CODEC !== 'h264') {
+      let __why3 = '';
+      let __others3 = 0;
+      try {
+        __others3 = Math.max(0, ((h264.clients && h264.clients.size) || 1) - 1)
+          + (rtc264Status.sessions || 0)
+          + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
+      } catch { __others3 = 0; }
+      if (__others3 > 0) __why3 = 'others';
+      // 2026-11-23【审查修复】：原来复用了 h264.tempH264At —— 那是 /h264-stream-pick 里
+      // "http 客户端硬 H.264 切换"的 10 分钟冷却标记，共用会让两边互相误判（我这边一设，
+      // stream-pick 就以为"刚切过"，10 分钟内不再给 http 客户端切 H.264）。改用独立字段。
+      else if (h264.wsH264At && Date.now() - h264.wsH264At < 60000) __why3 = 'cooldown';
+      else {
+        h264.wsH264At = Date.now();
+        h264.__h264Temporary = 1;
+        H264_WANT_CODEC = 'h264';
+        __codecSwitch = true;
+        try { console.log('h264: WS 观众只能解 H.264（主路是 HEVC，唯一观众）→ 切主路'); } catch { }
+        try { h264Ensure('h264', true); } catch { }
+      }
+      if (__why3) { try { console.log('h264: WS 观众只能 H.264，但不切（' + __why3 + '）→ 保持 ' + H264_CODEC); } catch { } }
+    }
     if (__wantHevc && ws.__stream !== 2 && H264_CODEC !== 'hevc') {
       let __why2 = '';
       let __others2 = 0;
@@ -5877,6 +6220,23 @@ function attachH264Ws(server, key) {
     // 切 codec 时**不能**在这里发旧 init（那是 avc1，页面立刻按 H.264 配置，又"看起来没反应"）；
     // 新 init 会在编码器起来、解析出 moov 后广播给所有已连接客户端（见 h264ParseMoov 那几处）。
     if (!__codecSwitch) { h264Start(); h264SendInit(ws); }
+    else {
+      // 2026-11-23【现场事故修复】：切 HEVC 时故意不发旧 init，靠"新 init 起来后广播"。
+      // 但如果这台机器**根本切不了**（例如 nativeEncoder=false / mf 未开 / 编码器起不来），
+      // 就永远不会有新 init → 客户端一直停在"连接中 解码中…"（客户实拍就是这个画面）。
+      // 兜底：3 秒后本连接还没有可用 init，就把**当前**的 init 补发过去（有什么给什么，
+      // 页面的 h264-init 处理会按 m.codec 自动切 avc1/hevc，所以发 h264 也能正常出画面）。
+      setTimeout(function () {
+        try {
+          if (!ws || ws.readyState !== 1) return;
+          if (ws.__gotInit) return;                       // 新 init 已经广播到了
+          if (!(h264.initInfo && h264.initInfo.codec)) return;
+          try { h264Start(); } catch { }
+          try { h264SendInit(ws); } catch { }
+          try { console.log('h264: [codec-switch-fallback] 3 秒内没切成功，补发当前 init（' + h264.initInfo.codec + '）给 client=' + String(ws.__cid || '-').slice(0, 12)); } catch { }
+        } catch { }
+      }, 3000);
+    }
     // 2026-11-17（N2/N3）：原生编码器 → 新观众连入时**立刻要一个 IDR**，
     // 不用等 0.5 秒的周期关键帧（否则新设备连上要黑半秒）。
     try {
@@ -7302,6 +7662,36 @@ function derpZh(code) {
   return DERP_CITY_ZH[c] || '';
 }
 
+// 2026-11-23【IPv6 视角·被控端自查】：客户问"怎么确定客户那台电脑有没有 IPv6"。
+// 不用跑 20 秒的 netcheck —— 网卡里有没有 2000::/3 的公网地址，几毫秒就能判出来。
+// 判据：family 是 IPv6、非 internal、且首段落在 2000::/3（即 /^[23][0-9a-f]{3}:/），
+// 这一条同时排除了 fe80（链路本地，f 开头）和 fc/fd（ULA 私有）。
+// 60 秒缓存：os.networkInterfaces 在 Windows 上是同步系统调用，别每个请求都调。
+let __localV6 = { at: 0, addr: '' };
+function localPublicIpv6() {
+  try {
+    const now = Date.now();
+    if (now - __localV6.at < 60000) return __localV6.addr;
+    let found = '';
+    const ifs = os.networkInterfaces() || {};
+    for (const name of Object.keys(ifs)) {
+      const list = ifs[name] || [];
+      for (const a of list) {
+        if (!a) continue;
+        if (a.family !== 'IPv6' && a.family !== 6) continue;
+        if (a.internal) continue;
+        const addr = String(a.address || '').split('%')[0];
+        if (!/^[23][0-9a-f]{3}:/i.test(addr)) continue;
+        found = addr;
+        break;
+      }
+      if (found) break;
+    }
+    __localV6 = { at: now, addr: found };
+    return found;
+  } catch { return ''; }
+}
+
 // 纯函数：解析 `tailscale netcheck` 的**人类可读**输出（抽出来是为了能脱离网络单测）。
 // 为什么不用 `--format=json`：那个只给数字 region id（PreferredDERP: 3、RegionLatency 的键是 "3"），
 // 要还原成城市得自己维护一张 id→区域表；而人类可读版本来就写着 `sin: 107.2ms (Singapore)`，
@@ -7560,6 +7950,17 @@ async function tailscaleSummary() {
       os: String(p.OS || ''),
       online: !!p.Online,
       direct: !!String(p.CurAddr || '').trim(),      // 有 CurAddr = 走直连；没有 = 走 DERP 中继
+      // 2026-11-23【IPv6 视角】：直连"方式"对排查意义完全不同 ——
+      //   ipv6：点对点、天然没有 NAT、最稳（现场走的就是这条，才解释得通"对称 NAT 却直连"）
+      //   ipv4：靠 NAT 打洞，可能随时退回中继
+      //   relay：没有直连地址，确定慢
+      // CurAddr 以 "[" 开头 = IPv6 地址（形如 [2409:...]:42143）；数字开头 = IPv4。
+      curAddr: String(p.CurAddr || ''),
+      kind: (function () {
+        const a = String(p.CurAddr || '').trim();
+        if (!a) return 'relay';
+        return a.charAt(0) === '[' ? 'ipv6' : 'ipv4';
+      })(),
       relay: String(p.Relay || '').toLowerCase(),
       relayZh: derpZh(p.Relay),                      // 2026-11-11（B1）：sin→新加坡，页面直接说人话
       peerRelay: !!p.PeerRelay,                      // 1.104.2 有这字段：走 tailnet 内 peer 中转
@@ -8574,15 +8975,41 @@ async function handler(req, res) {
   // 一次 10~20 秒，所以结果内部缓存 60 秒；失败不缓存、也不写永久状态，页面据 ok/error 显示「重试」。
   if (url.pathname === '/ts-netcheck') {
     const force = url.searchParams.get('force') === '1';
-    tailscaleNetcheck(force).then((r) => {
+    // 2026-11-23【用户反馈"每次检测都一样，这东西有用吗"】：
+    // netcheck 测的是**网络固有属性**（NAT 是否对称 / 最近 DERP / 路由器有没有开 UPnP）——
+    // 不换网络本来就不会变，所以"每次都一样"是正常的，不是假数据。
+    // 但它少了用户最关心的一件事：**当前这台手机↔电脑到底走直连还是中继**（会变！）。
+    // 现在把 tailscaleSummary 的 peer 状态一起返回，并在页面上标明"检测时间"，
+    // 让这个体检从"只看网络出身"变成"也能回答眼前这条路好不好"。
+    Promise.all([
+      tailscaleNetcheck(force).catch((e) => ({ ok: false, error: String((e && e.message) || e), hint: '体检失败，可以直接重试。' })),
+      Promise.resolve().then(() => tailscaleSummary()).catch(() => null)
+    ]).then((pair) => {
+      const r = pair[0] || {};
+      const ts = pair[1];
+      const out = Object.assign({}, r);
+      out.at = Date.now();
+      try {
+        const peers = (ts && Array.isArray(ts.peers)) ? ts.peers : [];
+        const on = peers.filter((p) => p && p.online);
+        out.peers = on.slice(0, 6).map((p) => ({
+          host: String(p.host || ''), os: String(p.os || ''),
+          direct: !!p.direct, kind: String(p.kind || ''),
+          relayZh: String(p.relayZh || ''), relay: String(p.relay || '')
+        }));
+        const relayPeer = on.find((p) => !p.direct);
+        out.peerDirect = on.some((p) => p.direct);
+        out.peerRelayZh = relayPeer ? String(relayPeer.relayZh || relayPeer.relay || '') : '';
+        out.peerTotal = on.length;
+      } catch { }
       try {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(JSON.stringify(r));
+        res.end(JSON.stringify(out));
       } catch { }
     }).catch((e) => {
       try {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e), hint: '体检失败，可以直接重试。' }));
+        res.end(JSON.stringify({ ok: false, at: Date.now(), error: String((e && e.message) || e), hint: '体检失败，可以直接重试。' }));
       } catch { }
     });
     return;
@@ -11681,6 +12108,16 @@ async function handler(req, res) {
           + ' wh=' + JSON.stringify(m.wh || null)
           + ' lt=' + JSON.stringify(m.lt || null)
           // 2026-11-17（延迟测量）：lat=帧到达→上屏（解码+合成）；rtt=输入通道 ping/pong 往返。
+          // 2026-11-23：rtt 不再只写日志 —— 存下来给"高延迟链路"用（缓冲水位压小，优先跟手）。
+          + (function () {
+            try {
+              if (m.rtt && Number(m.rtt.p50) > 0) {
+                h264.clientRtt = Number(m.rtt.p50);
+                h264.clientRttAt = Date.now();
+              }
+            } catch { }
+            return '';
+          })()
           + ' lat=' + (m.lat ? ((Math.round(m.lat.p50 * 10) / 10) + '/' + (Math.round(m.lat.p90 * 10) / 10) + 'ms') : '-')
           + ' rtt=' + (m.rtt ? ((Math.round(m.rtt.p50 * 10) / 10) + 'ms') : '-')
           // 2026-11-11：手机端刷新节奏 vs 呈现节奏。判断"解码 120 只画 60"归谁。
@@ -11805,7 +12242,7 @@ async function handler(req, res) {
   if (url.pathname === '/h264-status') {
     // 2026-11-08 修：冷却期结束后必须允许重试。原来 capable=false 会一直挂着，
     // 页面看到 false 就永远不启动清晰模式（死锁：只有出帧才会变 true）。
-    if (H264_CAPABLE === false && !h264TemporarilyUnavailable()) { H264_CAPABLE = null; H264_REASON = ''; }
+    if (H264_CAPABLE === false && !h264TemporarilyUnavailable()) { H264_CAPABLE = null; H264_REASON = ''; H264_REASON_RAW = ''; }
     // 2026-11-20：编码后端（nvenc/mf/ffmpeg）+ mf 不可用原因，先算出来再拼 JSON
     let __encBackend = 'ffmpeg', __mfWhy = '';
     // 2026-11-21：页面来问状态时顺手让探测保持新鲜（异步，不阻塞）。显示模式切换后
@@ -11819,6 +12256,14 @@ async function handler(req, res) {
       enabled: H264_ENABLED,
       capable: H264_CAPABLE,
       reason: H264_REASON,
+      // 2026-11-23：页面版本（自检用它对比"页面是不是旧缓存"）
+      pv: PAGE_VER,
+      // 2026-11-23【IPv6 视角】：被控端有没有公网 IPv6（几毫秒网卡读取，不用等 netcheck 的 20 秒）
+      ipv6: (function () { try { return localPublicIpv6(); } catch { return ''; } })(),
+      // 2026-11-23【超级兜底】：最近一次自动降档的时间（页面据此提示"你的设置超限，已自动降到 X"）
+      rescueAt: h264RescueAt || 0,
+      // 2026-11-23：原始错误（英文 ffmpeg 输出）单独给，页面不再直接展示，只给诊断用
+      reasonRaw: H264_REASON_RAW,
       retryInMs: Math.max(0, H264_DISABLED_UNTIL - Date.now()),
       // 2026-11-20：encoder 现在报"**实际在用的编码后端**"：nvenc（自研零拷贝）/ mf（自研 MF）/ ffmpeg（兜底）。
       // ffmpeg 具体用哪个编码器（h264_nvenc / h264_mf）仍可从新字段 ffEncoder 读到（与旧 encoder 同值）。
@@ -11919,9 +12364,200 @@ async function handler(req, res) {
       abrSoft: (function () { try { return Number(ABR.soft) || 0; } catch { return 0; } })(),
       cliClients: (function () { try { return CLIENT_HEALTH.size; } catch { return 0; } })(),
       // 2026-11-10（1.0.21）：设备审查等级（good/basic/fallback）与它的画质上限
-      device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes },
+      device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes, probes: DEVICE.probes },
       lastError: h264.lastError
     }));
+    return;
+  }
+
+  // ============================================================================
+  // 2026-11-23：一键定位「清晰模式为什么起不来 / 为什么掉兜底」。
+  // 客户在手机上打开 /clarity-diag?k=密钥 就能看到人话结论 + 原始证据，不用再问
+  // "你是什么显卡 / 是不是 http / 有没有勾单窗口采集"。
+  // ============================================================================
+  if (url.pathname === '/clarity-diag') {
+    (async () => {
+      try {
+        const busy = !!h264.proc;
+        // 2026-11-23【误报修复】：编码器正在跑时不去重探（会和它抢 DXGI/NVENC），但**不能**因此
+        // 就报"采集/编码失败"——只要它最近真的在出帧，采集和编码就必然是好的。
+        // 之前用 DEVICE.probes 缓存（可能是 null=未判定）→ 现场自检里出现"编码器在跑、最近帧 5ms"
+        // 却同时显示"采集=失败 编码=失败"，会把人带偏。
+        const _liveFrames = (Date.now() - (Number(h264.lastFrameAt) || 0)) < 3000;
+        let cap, enc;
+        if (busy) {
+          cap = { ok: _liveFrames || (DEVICE.probes && DEVICE.probes.capture === true),
+            why: _liveFrames ? '编码器正在出帧（采集必然可用，未重探）' : '编码器在跑但最近 3 秒没帧，未重探' };
+          enc = { ok: _liveFrames || (DEVICE.probes && DEVICE.probes.encode === true),
+            why: _liveFrames ? '编码器正在出帧（编码必然可用，未重探）' : '编码器在跑但最近 3 秒没帧，未重探' };
+        } else {
+          // 2026-11-23【客户反馈"点一下卡几分钟"】：探针要 6~12 秒，客户每点一次诊断都全跑一遍
+          // 会以为页面卡死。加 60 秒缓存：短时间内重复打开直接复用上次结果。
+          if (h264.__diagProbe && (Date.now() - h264.__diagProbe.at) < 60000) {
+            cap = h264.__diagProbe.cap; enc = h264.__diagProbe.enc;
+          } else {
+            const _pr = await Promise.all([deviceProbeCapture(), deviceProbeEncode()]);
+            cap = _pr[0]; enc = _pr[1];
+            try { h264.__diagProbe = { at: Date.now(), cap: cap, enc: enc }; } catch { }
+          }
+        }
+        const ad = h264AdapterState();
+        const backend = h264EncBackend();
+        const mfWhy = h264MfWhy();
+        const checks = [];
+        const add = (name, ok, detail, tip) => { checks.push({ name, ok: !!ok, detail: String(detail || ''), tip: String(tip || '') }); };
+
+        const nvidia = !!ad.nvidia, ownsDesktop = !!ad.nvidiaOwnsDesktop, optimus = !!ad.optimus;
+        const machine = nvidia ? (ownsDesktop ? 'nvidia-direct' : (optimus ? 'optimus' : 'nvidia-other'))
+          : (H264_ENCODER === 'mf' ? 'amd-intel-igpu' : 'unknown');
+        const vendor = (ad.desktop && (ad.desktop.name || ad.desktop.vendor)) || '';
+        add('显卡归属', nvidia || machine === 'amd-intel-igpu',
+          'NVIDIA=' + (nvidia ? 1 : 0) + ' 桌面在N卡=' + (ownsDesktop ? 1 : 0) + ' 混合显卡=' + (optimus ? 1 : 0) + (vendor ? (' 桌面=' + vendor) : ''),
+          (nvidia && !ownsDesktop) ? '混合显卡：由核显负责编码（走 mf），这是正常设计' : '');
+        add('清晰模式已启用', H264_ENABLED, H264_ENABLED ? ('编码后端=' + backend) : '缺 bin/ffmpeg.exe 或配置关闭', !H264_ENABLED ? '用修复安装补回编码组件' : '');
+        add('编码器在跑', !!h264.proc, h264.proc ? ('codec=' + H264_CODEC + ' ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps') : '当前没有编码器进程（没人观看时是正常的）', !h264.proc ? '先连一次再回来看' : '');
+        // 2026-11-23【审查修复】：客户也会打开这一页，所以 detail 只放人话；
+        // ffmpeg 原文统一放在 JSON 的 probes 里给技术支持看。
+        add('桌面复制采集', cap.ok, cap.ok ? '可以抓到桌面' : ('失败：' + (humanizeEncoderError(cap.why) || '原因未知')), !cap.ok ? '锁屏/远程桌面/虚拟机/驱动异常时会出现；点亮屏幕或更新显卡驱动后重试' : '');
+        add('视频编码器', enc.ok, enc.ok ? ('可以编出帧（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : 'h264_mf') + '）') : ('失败：' + (humanizeEncoderError(enc.why) || '原因未知')), !enc.ok ? '这台电脑的显卡编码器不可用；纯核显机器请更新显卡驱动' : '');
+        // 2026-11-23【老显卡可见性】：HEVC 能不能编，客户自己也能看到（GTX 750 这类会显示不可用）
+        add('HEVC 编码能力', !!HEVC_AVAIL,
+          HEVC_AVAIL ? '可用' : ('不可用：' + (HEVC_WHY || '没有 hevc_nvenc')),
+          !HEVC_AVAIL ? '老显卡常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
+        add('最近失败原因', !H264_REASON, H264_REASON || '（无）', '');
+        add('设备能力等级', DEVICE.level < 2, (DEVICE.name || '') + ' caps=' + JSON.stringify(DEVICE.caps || {}), DEVICE.level >= 2 ? ((DEVICE.notes || [])[0] || '被审查判为不可用') : '');
+        // 侧车是否可用：看配置开关 + exe 是否存在（rtc264Status 里没有 enabled 字段，别读它）
+        const _rtcCfg = !!(CFG264 && CFG264.enabled !== false);
+        const _rtcExe = fileExists(join(HERE, 'rtc-h264', 'rtc-h264.exe'));
+        const _rtcOk = _rtcCfg && _rtcExe;
+        // 2026-11-23【延迟归因·现场反馈】：客户说"只要走 Tailscale 的 P2P 直连就很卡…可能只能走中继"。
+        // 我们的 Tailscale 状态本来就能判"直连 vs DERP 中继"（CurAddr 为空 = 中继，还能读到中继城市），
+        // 但从来没接到给客户看的地方。这里加一项：客户"很卡"时能一眼对上"哦，我在走中继"，
+        // 而同一 Wi-Fi 下还有局域网直连这条路（设置 → 离线/局域网）。
+        let __peerLink = null;
+        try {
+          const _ts = await tailscaleSummary();
+          const _pe = (_ts && Array.isArray(_ts.peers)) ? _ts.peers.find(function (p) { return p && p.online; }) : null;
+          if (_pe) {
+            __peerLink = {
+              host: String(_pe.host || ''), os: String(_pe.os || ''),
+              direct: !!_pe.direct, kind: String(_pe.kind || ''),
+              relay: String(_pe.relay || ''), relayZh: String(_pe.relayZh || '')
+            };
+          }
+        } catch { }
+        add('手机↔电脑链路', !!(__peerLink && __peerLink.direct),
+          !__peerLink ? '读不到（Tailscale 未安装或没有在线设备）'
+            : (__peerLink.direct
+              ? ('直连（' + (__peerLink.host || '对端') + '）')
+              : ('走中继 ' + (__peerLink.relayZh || __peerLink.relay || '未知节点') + ' —— 延迟会比直连高很多')),
+          (__peerLink && !__peerLink.direct)
+            ? '① 同一 Wi-Fi 下优先用「设置 → 离线/局域网」的局域网直连（不走 Tailscale，延迟个位数毫秒）；② 远程时对称 NAT 会让 Tailscale 一直走中继，需要端口转发或换网络'
+            : '');
+        add('WebRTC 侧车', _rtcOk, '配置开=' + (_rtcCfg ? 1 : 0) + ' 侧车程序=' + (_rtcExe ? 1 : 0) + ' 会话=' + ((rtc264Status && rtc264Status.sessions) || 0), _rtcOk ? '' : '侧车不可用时 http 入口没有高清路（只剩低频画面）');
+
+        let verdict = 'unknown', human = '';
+        if (!H264_ENABLED) { verdict = 'disabled-noffmpeg'; human = '清晰模式没启用：缺少编码组件，请修复安装。'; }
+        else if (!cap.ok && /access denied|denied|超时|timeout/i.test(String(cap.why || ''))) { verdict = 'capture-transient'; human = '桌面复制暂时不可用（锁屏/熄屏/远程桌面），不是硬件问题；点亮屏幕后会自动恢复。'; }
+        else if (!cap.ok) { verdict = 'capture-broken'; human = '桌面复制采集坏了（显卡驱动/虚拟机/远程桌面限制），清晰模式无法启动。'; }
+        else if (!enc.ok) { verdict = 'encode-broken'; human = '采集正常，但这台电脑的显卡编码器用不了 —— 这就是「清晰模式不可用」的直接原因。'; }
+        else if (DEVICE.level >= 2) { verdict = 'audit-fallback'; human = '设备审查把清晰模式停用了：' + ((DEVICE.notes || [])[0] || '') + '（若上面的探针都通过，说明这是之前的审查结论，重启电脑或等一分钟会自动重新判定）'; }
+        else if (backend === 'nvenc') { verdict = 'nvenc-ok'; human = '正常：NVIDIA 零拷贝编码可用（最好的路径）。'; }
+        else if (backend === 'mf') { verdict = 'mf-ok'; human = '正常：混合显卡用核显硬件编码（HEVC over WebSocket）。'; }
+        else { verdict = 'ffmpeg-ok'; human = '正常：走 ffmpeg 兜底编码（H.264' + (H264_MF_HW ? '，Media Foundation 硬件编码' : '，软件编码，画质上限较低') + '）。'; }
+
+        const payload = {
+          ok: true, at: Date.now(), verdict, human, machine,
+          adapter: ad, encoderBackend: backend, ffEncoder: H264_ENCODER, mfWhy,
+          mfHw: !!H264_MF_HW, hevcAvail: !!HEVC_AVAIL, hevcWhy: HEVC_WHY || '',
+          capable: H264_CAPABLE, reason: H264_REASON, reasonRaw: H264_REASON_RAW,
+          retryInMs: Math.max(0, H264_DISABLED_UNTIL - Date.now()),
+          running: !!h264.proc, codec: H264_CODEC, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
+          device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes, probes: DEVICE.probes },
+          probes: { capture: cap, encode: enc },
+          client: {
+            nativeEncoder: h264NativeWanted(), wsHevc: h264WsHevcCapable() ? 1 : 0,
+            rtcEnabled: (_rtcCfg && _rtcExe),
+            dual: h264NativeDualOn() ? Object.assign({ on: true }, (h264.dualProfile || {})) : null
+          },
+          checks,
+          // 2026-11-23：手机↔电脑是直连还是中继（页面据此给"为什么卡"的提示）
+          peerLink: __peerLink,
+          events: (H264_EVENTS || []).slice(-12),
+          // 2026-11-23【一次性补齐】：一次体检要覆盖"所有可能出问题的层"，这里补上
+          // RTC 侧车 / 第二路 / 进程运行时长 / 采集快照（原来只有编码器那一段）。
+          rtc: {
+            enabled: (_rtcCfg && _rtcExe), sessions: (rtc264Status && rtc264Status.sessions) || 0,
+            lastFrameMs: (rtc264Status && Number(rtc264Status.lastFrameMs)) || -1,
+            turnOk: !!(rtc264Status && rtc264Status.turnOk), version: (rtc264Status && rtc264Status.version) || ''
+          },
+          s2: { on: !!(S2 && S2.side), sessions: (S2 && S2.status && S2.status.sessions) || 0, profile: (S2 && S2.profile) || null, lastError: (S2 && S2.lastError) || '' },
+          uptimeSec: Math.round(process.uptime() || 0),
+          capture: {
+            mode: (sourceState && sourceState.mode) || '', width: (sourceState && sourceState.width) || 0,
+            wsViewers: (h264.clients && h264.clients.size) || 0,
+            lastFrameAt: Number(h264.lastFrameAt) || 0,
+            lastPoll: Number(lastPoll) || 0
+          }
+        };
+        // 2026-11-23【审查修复】：默认给**可读页面**（客户点的就是这一页，JSON 太难懂）；
+        // 技术支持/自动化要数据时用 ?fmt=json（ffmpeg 原文在 probes 里）。
+        if (String(url.searchParams.get('fmt') || '').toLowerCase() === 'json') {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify(payload, null, 2));
+          return;
+        }
+        const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const rows = checks.map(function (c) {
+          return '<div class="row"><div class="ic ' + (c.ok ? 'ok' : 'ng') + '">' + (c.ok ? '✓' : '✕') + '</div>'
+            + '<div class="tx"><div class="nm">' + esc(c.name) + '</div><div class="dt">' + esc(c.detail) + '</div>'
+            + (c.tip ? '<div class="tp">' + esc(c.tip) + '</div>' : '') + '</div></div>';
+        }).join('');
+        const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+          + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>轻屏 · 定位问题</title>'
+          + '<style>body{margin:0;padding:16px;background:#14161a;color:#e6e8eb;font:15px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}'
+          + 'h1{font-size:17px;margin:0 0 4px}.sub{color:#8b939d;font-size:12px;margin-bottom:14px}'
+          + '.hero{border-radius:12px;padding:14px;margin-bottom:14px;background:#1d2430;border:1px solid #2b3442}'
+          + '.hero .v{font-size:16px;font-weight:600;margin-bottom:6px}.hero .h{color:#cfd5dc;font-size:13px}'
+          + '.row{display:flex;gap:10px;padding:11px 12px;border-radius:10px;background:#1a1e24;margin-bottom:8px;border:1px solid #252b34}'
+          + '.ic{width:22px;flex:0 0 22px;text-align:center;font-weight:700}.ok{color:#5fd08a}.ng{color:#ff7a7a}'
+          + '.nm{font-weight:600;margin-bottom:2px}.dt{color:#c3cad2;font-size:13px}.tp{color:#8b939d;font-size:12px;margin-top:4px}'
+          + '.foot{color:#6b747f;font-size:12px;margin-top:14px}a{color:#7cc4ff}'
+          + '.evts{margin-top:14px;border-radius:11px;background:#161a20;border:1px solid #232a34;padding:10px 12px}'
+          + '.evt{font-size:11.5px;line-height:1.65;color:#aeb6c0;word-break:break-all}.evt .tm{color:#5f6a76;margin-right:7px}'
+          + '.evth{font-size:12px;color:#8b939d;margin-bottom:6px;font-weight:600}'
+          // 2026-11-23【客户反馈"打开了关不掉"】：给一个显眼的返回入口（顶部 + 底部各一个）。
+          // App 内置 WebView 里没有标签栏，页面跳过来以后没有"关掉"的地方，必须自己给路。
+          + '.back{display:block;margin:0 0 14px;padding:11px 14px;border-radius:11px;background:#22303f;border:1px solid #33465c;'
+          + 'color:#9fd6ff;text-decoration:none;font-size:15px;font-weight:600;text-align:center}'
+          + '.back:active{background:#2b3d50}'
+          + '</style></head><body>'
+          + '<a class="back" href="/?k=' + encodeURIComponent(KEY) + '">← 回到画面</a>'
+          + '<h1>轻屏 · 定位问题</h1>'
+          + '<div class="sub">页面版本 ' + esc(PAGE_VER) + ' · ' + esc(new Date().toLocaleString('zh-CN')) + '</div>'
+          + '<div class="hero"><div class="v">' + esc(human) + '</div>'
+          + '<div class="h">机器：' + esc(machine) + ' · 编码后端：' + esc(backend) + ' · 设备等级：' + esc((DEVICE.name || '') + ' (level ' + DEVICE.level + ')') + '</div></div>'
+          + rows
+          // 2026-11-23【现场定位】：编码器最近启动/退出/失败的事件序列（带原始错误），
+          // 客户截图就能看出"是 nvenc 起不来、还是 ffmpeg 秒退、还是冷却中"。
+          + ((H264_EVENTS && H264_EVENTS.length)
+            ? ('<div class="evts"><div class="evth">编码器最近发生了什么（最后 10 条）</div>'
+              + H264_EVENTS.slice(-10).map(function (e) {
+                var d = new Date(e.t);
+                var hh = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2) + ':' + ('0' + d.getSeconds()).slice(-2);
+                return '<div class="evt"><span class="tm">' + hh + '</span>' + esc(e.s) + '</div>';
+              }).join('')
+              + '</div>')
+            : '')
+          + '<a class="back" href="/?k=' + encodeURIComponent(KEY) + '">← 回到画面</a>'
+          + '<div class="foot">把这一页截图发给技术支持即可。机器可读版本：<a href="/clarity-diag?k=' + encodeURIComponent(KEY) + '&fmt=json">JSON</a></div>'
+          + '</body></html>';
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(html);
+      } catch (e) {
+        try { res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch { }
+      }
+    })();
     return;
   }
 
@@ -13108,6 +13744,24 @@ setInterval(logKeyExpiryWarning, 6 * 60 * 60 * 1000).unref?.();
 // → 直接判定 fallback，把画质永久压到 1280x800@30/8Mbps、还停用清晰模式。
 // 现在只要当前判定不是 good，就每 5 分钟重审一次；解锁/恢复正常后会自己回到更高档。
 let deviceReauditBusy = false;
+// 2026-11-23【补上"向下降级"这一半】：原来只有"不是 good 时每 5 分钟重审"（向上恢复）。
+// 缺的是反向：运行时编码器降级（nvenc 用不了→ffmpeg 软编）后，审查还停在 good，
+// 档位仍按硬编给 → 软编吃满 CPU（现场 /health 4 秒、页面反复重连）。
+// 现在编码器一降级就触发一次**事件驱动**的重审（30 秒防抖），审查内部用 h264NativeWanted()
+// 判 nvenc，自然会把等级降下来 —— 复用同一套审查，不再各写一套补丁。
+let deviceReauditAt = 0;
+function deviceReauditSoon(why) {
+  try {
+    if (deviceReauditBusy) return;
+    if (!DEVICE || !DEVICE.done) return;
+    const now = Date.now();
+    if (now - deviceReauditAt < 30000) return;
+    deviceReauditAt = now;
+    deviceReauditBusy = true;
+    try { console.log('[device] 触发重审：' + String(why || '')); } catch { }
+    Promise.resolve().then(() => deviceAudit()).catch(() => { }).finally(() => { deviceReauditBusy = false; });
+  } catch { deviceReauditBusy = false; }
+}
 setInterval(() => {
   try {
     if (deviceReauditBusy || !DEVICE.done || DEVICE.level === 0) return;
