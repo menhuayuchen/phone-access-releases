@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.01';
+  const PA_PAGE_VER = '2026-11-24.02';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5225,15 +5225,20 @@ async function startH264() {
   try { syncWin264(); } catch (e) { }  // 单窗口采集开关：切到清晰模式时把当前窗口/全屏重新告诉服务端
   try { sendCaptureArgs(false); } catch (e) { }   // 显示器序号 + 裁剪矩形；2026-11-14：不再强制（force=true 会每次重连都重复下发）
   let st = null;
-  // 2026-11-23【现场：服务端被软编打满时 /h264-status 要 4 秒】——页面干等会让「点清晰像没反应」，
-  // 而且建 WS 被推迟到 4 秒之后（客户体感就是反复重连）。3 秒拿不到就用 null 继续，
-  // codec 稍后由 h264-init 里的真实 kind 校正，不会错。
+  // 2026-11-24【现场：中继 rtt=948ms → /h264-status 实测 3.1 秒 → 撞上 3 秒超时 → 误判"服务端没开清晰模式"
+  //   并掉到 1280 宽 / 5fps 低频画面】。现在：①3 秒没回来再给一次 8 秒重试（弱链路多数第二次就回来）；
+  //   ②两次都失败才用 null，并把原因记成"超时"而不是"服务端关了"。
+  var _stTimedOut = false;
   try {
-    var _sc = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    var _scT = setTimeout(function () { try { if (_sc) _sc.abort(); } catch (e0) { } }, 3000);
-    try {
-      st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store', signal: _sc ? _sc.signal : undefined })).json();
-    } finally { clearTimeout(_scT); }
+    var _fetchStatusOnce = async function (ms) {
+      var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var t = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e0) { } }, ms);
+      try {
+        return await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store', signal: ctl ? ctl.signal : undefined })).json();
+      } finally { clearTimeout(t); }
+    };
+    try { st = await _fetchStatusOnce(3000); }
+    catch (e1) { _stTimedOut = true; st = await _fetchStatusOnce(8000); _stTimedOut = false; }
   } catch (e) { st = null; }
   h264.rtcEnabled = !!(st && st.rtc && st.rtc.enabled);
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
@@ -5338,7 +5343,12 @@ async function startH264() {
       try { st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })).json(); } catch (e) { }
     }
   } catch (e) { }
-  if (!st || !st.enabled) { startMjpeg('服务端没开清晰模式'); return; }
+  if (!st || !st.enabled) {
+    // 2026-11-24【文案分开】：以前一律说"服务端没开清晰模式" —— 在中继/弱链路上其实是状态查询超时，
+    // 这句假诊断会把客户（和我们自己）带偏，而且顺手掉进 5fps 低频画面。现在按真实原因说。
+    startMjpeg(!st ? (_stTimedOut ? '状态查询超时（链路慢），正在自动重试' : '拿不到服务端状态，正在自动重试') : '服务端没开清晰模式');
+    return;
+  }
   if (st.capable === false && Number(st.retryInMs) > 0) {
     // 2026-11-08：服务端明确说清晰模式暂不可用（虚拟机 / 远程桌面 / 锁屏）：
     // 不要在这里反复重试（否则会 清晰→低频→再清晰 来回跳），直接切回流畅并说明原因。
@@ -14532,7 +14542,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.01';
+export const PAGE_VER = '2026-11-24.02';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

@@ -410,7 +410,86 @@ let HEVC_ENC_OK = null;        // null=还没探到；true=真能编；false=编
 let HEVC_ENC_WHY = '';
 let HEVC_ENC_AT = 0;
 let __hevcEncProbe = null;     // 并发只跑一只
+// 2026-11-24【AMD / Intel 的 HEVC 能力】------------------------------------------------
+// 生产 ffmpeg 精简版只有 h264_mf / h264_nvenc / hevc_nvenc —— **没有 hevc_mf**，
+// 所以 A/I 想编 HEVC 只有自研 mf-dual（Media Foundation HEVC MFT：AMDh265Encoder / Intel QSV /
+// Microsoft HEVC DX12）。这里用 mf-dual 的 test 模式真编 1 秒 Annex-B，作为 A/I 的 HEVC 判据。
+// 代价与安全：test 模式会短暂拿一次 DXGI 桌面复制（单消费者）→ 只在「没有编码器进程」时跑；
+// 被占用/失败一律当"不可用"（保持 H.264），绝不打断正在看的画面。
+let MF_HEVC_OK = null;         // null=没探到；true=真能编；false=编不了
+let MF_HEVC_WHY = '';
+let __mfHevcProbe = null;
+function h264MfHevcProbe() {
+  if (MF_HEVC_OK !== null) return Promise.resolve(MF_HEVC_OK);
+  if (__mfHevcProbe) return __mfHevcProbe;
+  __mfHevcProbe = new Promise((resolve) => {
+    let fin = false;
+    // transient=true 表示"这次没结论"（比如编码器正在跑，不能抢 DXGI）—— 不写缓存，下次还能再探
+    const done = (ok, why, transient) => {
+      if (fin) return;
+      fin = true;
+      if (!transient) { MF_HEVC_OK = !!ok; MF_HEVC_WHY = ok ? '' : String(why || ''); }
+      try { console.log('h264: MF HEVC 真实编码能力=' + (transient ? ('本次未判定（' + (why || '') + '）') : (ok ? '可用' : ('不可用（' + (why || '未知') + '）')))); } catch { }
+      resolve(!!ok);
+    };
+    try {
+      if (!H264_ENABLED) return done(false, '清晰模式未启用');
+      if (H264_ENCODER !== 'mf') return done(false, '不是 MF 后端');
+      if (!mfExeOk()) return done(false, '缺 bin\\mf-dual.exe');
+      if (h264.proc) return done(false, '编码器正在跑，不能抢桌面复制', true);
+      const out = join(os.tmpdir(), 'pa-hevc-probe-' + process.pid + '.h265');
+      try { unlinkSync(out); } catch { }
+      const child = execFile(MF_ENC_EXE, ['test', '640', '480', '30', '2000', out, '1'],
+        { timeout: 20000, windowsHide: true },
+        (err, so, se) => {
+          let size = 0;
+          try { size = statSync(out).size; } catch { size = 0; }
+          try { unlinkSync(out); } catch { }
+          if (err) {
+            const _se = String(se || err.message || '');
+            // 桌面复制被别人占了（capture.exe / 另一只编码器）→ 这次没结论，下次再探
+            if (/DuplicateOutput|被拒绝|被占用|duplication/i.test(_se)) done(false, '桌面复制被占用，本次不判定', true);
+            else done(false, _se.trim().slice(0, 160) || 'mf-dual test 失败');
+          }
+          else if (size < 1000) done(false, 'mf-dual test 没写出数据（' + size + ' B）');
+          else done(true, '');
+        });
+      const t = setTimeout(() => { try { child && child.kill(); } catch { } done(false, 'MF HEVC 探针超时（20s）'); }, 21000);
+      if (t.unref) t.unref();
+    } catch (e) { done(false, String((e && e.message) || e)); }
+  }).finally(() => { __mfHevcProbe = null; });
+  return __mfHevcProbe;
+}
 function h264HevcEncProbe() {
+  // 2026-11-24：NVENC 走 ffmpeg hevc_nvenc；A/I（mf 后端）走 mf-dual 的 MF HEVC MFT
+  if (H264_ENCODER !== 'nvenc') {
+    return h264MfHevcProbe().then((ok) => {
+      // 本次未判定（MF_HEVC_OK 仍是 null）→ 不写 HEVC_ENC_OK，留待下次再探
+      if (MF_HEVC_OK === null) return null;
+      HEVC_ENC_OK = !!ok;
+      HEVC_ENC_WHY = ok ? '' : (MF_HEVC_WHY || 'MF HEVC 编不出来');
+      HEVC_ENC_AT = Date.now();
+      if (ok) {
+        h264.mfHevcOk = true;
+        // A/I 一旦证明能编 HEVC，就解禁 HEVC（HEVC_AVAIL 原来因为"没有 NVENC"被一票否决）
+        HEVC_AVAIL = true; HEVC_WHY = '';
+        try { console.log('h264: A/I 走 MF HEVC（bin\\mf-dual.exe）→ HEVC 已解禁'); } catch { }
+        try {
+          if (H264_CODEC_CFG === 'hevc' && !h264.proc) {
+            setTimeout(function () {
+              try {
+                if (h264AnyViewer() && !h264.proc && H264_CODEC !== 'hevc') {
+                  console.log('h264: [mf-hevc] 探针通过 → 下一次起编码器用 HEVC');
+                  H264_WANT_CODEC = 'hevc';
+                }
+              } catch { }
+            }, 400).unref?.();
+          }
+        } catch { }
+      }
+      return HEVC_ENC_OK;
+    });
+  }
   if (HEVC_ENC_OK !== null) return Promise.resolve(HEVC_ENC_OK);
   if (__hevcEncProbe) return __hevcEncProbe;
   __hevcEncProbe = new Promise((resolve) => {
@@ -2882,7 +2961,13 @@ function h264MfWanted() {
     // 从 GDI 兜底（~20fps）里救出来的路 —— 所以不等人工开开关。其它机器仍按开关（默认关）走。
     const __ad = h264AdapterState();
     const __auto = mfAutoOk() && __ad.known && __ad.optimus;
-    if (!mfCfgOn() && !__auto) { h264.mfWhy = '开关 screen.h264.encoders.mf 未开（默认 false）'; return false; }
+    // 2026-11-24【A/I 自动启用】：mf 探针证明这台机器能编 HEVC → 自动用 mf-dual（ffmpeg 没有 hevc_mf，
+    // 只有它能给 AMD/Intel 的 HEVC）。探不通就不动，保持现有的 ffmpeg 路线。
+    const __autoHevc = mfAutoOk() && h264.mfHevcOk === true;
+    if (!mfCfgOn() && !__auto && !__autoHevc) { h264.mfWhy = '开关 screen.h264.encoders.mf 未开（默认 false）'; return false; }
+    if (__autoHevc && !mfCfgOn() && !__auto) {
+      h264.mfAutoReason = '实测这台机器的 MF 能编 HEVC（AMD/Intel 硬编）→ 自动启用 mf-dual 吃 HEVC';
+    }
     if (__auto && !mfCfgOn()) {
       h264.mfAutoReason = '混合显卡自动启用：桌面在 ' + ((__ad.desktop && __ad.desktop.name) || '核显')
         + ('（' + ((__ad.desktop && __ad.desktop.vendor) || '?') + '），NVENC 只能编 NVIDIA 显存里的帧');
@@ -2931,6 +3016,8 @@ function h264MfCapable() {
     if (!H264_ENABLED) return false;
     if (!mfExeOk()) return false;
     if (mfCfgOn()) return true;
+    // 2026-11-24：探针证明能编 HEVC 的 A/I 机器也算（自动启用 mf-dual）
+    if (h264.mfHevcOk === true) return true;
     const ad = h264AdapterState();
     return !!(mfAutoOk() && ad.known && ad.optimus);
   } catch { return false; }
@@ -5389,18 +5476,27 @@ function h264RescueTick() {
     const sinceFrame = Date.now() - (Number(h264.lastFrameAt) || 0);
     const age = Math.min(sinceStart, sinceFrame);
     let rcBad = false;
+    let rcN = 0;
     try {
       const r = h264.rcCount && h264.rcCount[cid];
+      rcN = (r && r.n) | 0;
       rcBad = !!(r && r.n >= 3 && (Date.now() - r.at) < 60000);
     } catch { rcBad = false; }
-    if (age < 8000 && !rcBad) return;
+    // 2026-11-24【别把"网络抖动"记成"设备能力不足"】：两种触发要分开处理 ——
+    //   starved = 真有观众却持续出不了帧（编码/设备问题）→ 才允许写设备记忆（永久降这台设备天花板）
+    //   rcBad   = 60 秒内重连 ≥3 次（现场：948ms 中继链路、3.1 秒的接口延迟就很常见）→ 只记日志，
+    //            既不写 device-profiles，也不强制重建（重建只会让弱链路更糟）。
+    const starved = age >= 8000;
+    if (!starved && !rcBad) return;
     if (Date.now() - h264RescueAt < 5 * 60 * 1000) return;
     h264RescueAt = Date.now();
+    const _why = '无帧 ' + Math.round(age / 1000) + 's' + (rcBad ? ('，60 秒内重连 ' + rcN + ' 次') : '');
     try {
-      console.log('h264: [兜底] 唯一观众 ' + cid.slice(0, 12) + ' 持续失败（无帧 ' + Math.round(age / 1000) + 's'
-        + (rcBad ? ('，60 秒内重连 ' + h264.rcCount[cid].n + ' 次') : '') + '）→ 降一档并重建');
+      console.log('h264: [兜底] 唯一观众 ' + cid.slice(0, 12) + ' 持续失败（' + _why + '）→ '
+        + (starved ? '降一档并重建' : '只记日志（链路抖动，不动设备记忆、不重建）'));
     } catch { }
-    try { h264LogEvent('兜底降档：观众持续失败（无帧 ' + Math.round(age / 1000) + 's）'); } catch { }
+    try { h264LogEvent('兜底判定：' + _why + (starved ? ' → 降一档' : '（链路抖动，仅记录）')); } catch { }
+    if (!starved) return;
     try { devProfNoteFail(cid, age); } catch { }
     try {
       const lim = devProfCeiling(cid);
@@ -12504,11 +12600,14 @@ async function handler(req, res) {
         // 现在优先拿合成源真编一帧的结果；还没探到才退回旧口径。
         try { if (HEVC_ENC_OK === null) await h264HevcEncProbe(); } catch { }
         const _hevcOk = (HEVC_ENC_OK === null) ? !!HEVC_AVAIL : !!HEVC_ENC_OK;
-        const _hevcWhy = (HEVC_ENC_OK === false) ? (HEVC_ENC_WHY || 'hevc_nvenc 实际编不出帧') : (HEVC_WHY || '');
+        const _hevcWhy = (HEVC_ENC_OK === false)
+          ? ((H264_ENCODER === 'mf' ? MF_HEVC_WHY : HEVC_ENC_WHY) || 'HEVC 实际编不出帧')
+          : (HEVC_WHY || '');
+        const _hevcVia = (H264_ENCODER === 'mf') ? '（MF HEVC：AMD/Intel 硬编，走 mf-dual）' : '（NVENC hevc_nvenc）';
         add('HEVC 编码能力', _hevcOk,
-          _hevcOk ? (HEVC_ENC_OK === true ? '可用（实测能编出 HEVC 帧）' : '可用')
-            : ('不可用：' + (_hevcWhy || '没有 hevc_nvenc')),
-          !_hevcOk ? '老显卡常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
+          _hevcOk ? ('可用（实测能编出 HEVC 帧）' + _hevcVia)
+            : ('不可用：' + (_hevcWhy || '没有 HEVC 硬编')),
+          !_hevcOk ? '老显卡/老驱动常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
         add('最近失败原因', !H264_REASON, H264_REASON || '（无）', '');
         add('设备能力等级', DEVICE.level < 2, (DEVICE.name || '') + ' caps=' + JSON.stringify(DEVICE.caps || {}), DEVICE.level >= 2 ? ((DEVICE.notes || [])[0] || '被审查判为不可用') : '');
         // 侧车是否可用：看配置开关 + exe 是否存在（rtc264Status 里没有 enabled 字段，别读它）
