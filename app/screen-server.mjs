@@ -9280,7 +9280,7 @@ async function handler(req, res) {
         + 'setTimeout(lay,300);'
          + 'document.getElementById("back").onclick=function(){try{location.href=' + JSON.stringify(_home) + ';}catch(e){location.href="/";}};'
         + 'document.getElementById("rl").onclick=function(){try{fr.src=fr.src;}catch(e){}};'
-        + 'document.getElementById("ext").onclick=function(){try{window.open(fr.src,"_blank");}catch(e){}};'
+        + 'document.getElementById("ext").onclick=function(){try{location.href=fr.src;}catch(e){}};'
         + 'var t=setTimeout(function(){try{warn.style.display="block";fr.style.display="none";}catch(e){}},4500);'
         + 'fr.onload=function(){try{clearTimeout(t);warn.style.display="none";fr.style.display="";}catch(e){}};'
         + '})();</script></body></html>';
