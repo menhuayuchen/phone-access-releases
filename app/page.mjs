@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.10';
+  const PA_PAGE_VER = '2026-11-24.11';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -14506,7 +14506,8 @@ bindImg(img);
         P('⑨ 版本与地址');
         try {
           var sv = (st && st.pv) ? String(st.pv) : '?';
-          P('   页面 ' + ver + '   服务端 ' + sv + ((sv !== '?' && sv !== ver) ? '  ⚠ 不一致：页面是旧缓存，强制刷新一次' : '  一致'));
+          P('   页面 ' + ver + '   服务端 ' + (sv === '?' ? '未取到（电脑端没应答）' : sv)
+            + (sv === '?' ? '' : ((sv !== ver) ? '  ⚠ 不一致：页面是旧缓存，强制刷新一次' : '  一致')));
           P('   地址 ' + location.host + '  ' + (function () {
             var h = location.hostname || '';
             if (/^(127\.|localhost)/.test(h)) return '本机';
@@ -14531,9 +14532,11 @@ bindImg(img);
        P('⑪ 网络与中继（IPv4 / IPv6）');
        var nd = (st && st.netDiag) || {};
        var _pc6 = String((st && st.ipv6) || '');
-       P('   电脑 IPv6 ' + (_pc6 ? ('有（' + _pc6 + '）') : '没有'));
-       P('   电脑中继 ' + (nd.selfDerpCity || nd.selfDerp || '?')
-         + '   手机上中继 ' + (nd.peerDirect ? '直连（不走中继）' : (nd.peerRelay || '?')));
+       var _stOk = !!st;   // 2026-11-24：拿不到 /h264-status 时，"电脑 IPv6 没有 / 中继 ?" 是**假结论**，必须标明
+       P('   电脑 IPv6 ' + (_stOk ? (_pc6 ? ('有（' + _pc6 + '）') : '没有') : '未取到（电脑端没应答）'));
+       P('   电脑中继 ' + (_stOk ? (nd.selfDerpCity || nd.selfDerp || '?') : '未取到')
+         + '   手机上中继 ' + (_stOk ? (nd.peerDirect ? '直连（不走中继）' : (nd.peerRelay || '?')) : '未取到'));
+       if (!_stOk) P('   ⚠ 本节其余项都依赖电脑端应答：先修上面的三个接口超时（电脑没睡眠 / Tailscale 在线 / 同一账号），别把"没有/?"当真结论');
        if (!nd.peerDirect && nd.selfDerpCity && nd.peerRelay && nd.selfDerpCity !== nd.peerRelay) {
          P('   ⚠ 两端家不同 → 流量要 DERP→DERP 转发（往返 = 两段之和），这就是"绕路"');
        }
@@ -14541,7 +14544,9 @@ bindImg(img);
          var _ac = Number(nd.peerAddrCount) || 0;
          // 2026-11-24【实测修正】：真机出现过 Addrs=[] 但 CurAddr 有值（已经直连）——
          // 所以"候选 0 个"只在**没直连**时才说明问题，别把已直连的机器误报成只能中继。
-         if (nd.peerDirect) {
+         // 另外：电脑端没应答（!st）时这一整段都是空数据，不能输出"0 个"这种假结论。
+         if (!_stOk) { /* 上面已经提示"未取到" */ }
+         else if (nd.peerDirect) {
            P('   直连方式 ' + (nd.kind || '?') + '（' + String(nd.peerCurAddr || '').slice(0, 44) + '）→ 不经中继，延迟最低');
          } else if (_ac === 0) {
            P('   手机打洞地址 0 个 → 只能走中继（常见原因：手机上还有别的 VPN/代理接管、UDP 被禁、Tailscale 被电池限制）');
@@ -14638,7 +14643,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.10';
+export const PAGE_VER = '2026-11-24.11';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
