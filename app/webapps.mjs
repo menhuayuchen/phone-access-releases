@@ -36,9 +36,9 @@ let APPS = [];      // 内部结构：{ id, name, port, enabled, addedAt }
 
 function validPort(p) {
   const n = Number(p);
-  // 2026-11-24【端口矛盾】：上限从 65535 收到 49151 —— 49152+ 是 Windows 的动态端口段，
-  // 用户今天选一个空端口，明天可能被系统临时连接、或别的程序抢走，导致"莫名其妙的 502"。
-  return Number.isFinite(n) && n >= 1024 && n <= 49151 && Math.round(n) === n;
+  // 2026-11-24【端口矛盾·修正】：不能把动态端口段一刀切掉 —— 有些工具就用随机高端口（实测 51803）。
+  // 规则改成"允许到 65535"，但对 ≥49152 的端口在接口层给出提示（应用重启后端口可能变）。
+  return Number.isFinite(n) && n >= 1024 && n <= 65535 && Math.round(n) === n;
 }
 function validId(s) {
   return /^[a-z0-9][a-z0-9-]{0,23}$/.test(String(s || ''));
@@ -103,7 +103,7 @@ export function addWebApp(name, port) {
     p = p.slice(p.lastIndexOf(':') + 1);
   }
   p = Number(String(p).replace(/[^0-9]/g, ''));
-  if (!validPort(p)) return { ok: false, error: '端口要在 1024~49151 之间（避开系统动态端口）' };
+  if (!validPort(p)) return { ok: false, error: '端口要在 1024~65535 之间' };
   if (RESERVED_PORTS.has(p)) return { ok: false, error: '端口 ' + p + ' 是轻屏自己在用的，换一个' };
   if (APPS.length >= MAX_APPS) return { ok: false, error: '最多 ' + MAX_APPS + ' 个网页应用' };
   const exists = APPS.find((a) => Number(a.port) === p);
@@ -115,7 +115,8 @@ export function addWebApp(name, port) {
   APPS.push(app);
   save();
   STATUS.delete(id);
-  return { ok: true, app: pub(app) };
+  const _note = (p >= 49152) ? '这个端口在系统动态端口段（49152+），应用重启后可能变化；变了删掉重加即可' : '';
+  return { ok: true, app: pub(app), note: _note };
 }
 
 export function removeWebApp(id) {
