@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.11';
+  const PA_PAGE_VER = '2026-11-24.12';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5249,7 +5249,7 @@ async function startH264() {
       _stTimedOut = true;
       try {
         _fetchStatusOnce(8000).then(function (s2) {
-          try { window.__paLastSt = { at: Date.now(), st: s2 }; } catch (e2b) { }
+          try { window.__paLastSt = { at: Date.now(), st: s2 }; window.__paLink = String(s2 && (s2.linkKind || (s2.policy && s2.policy.link)) || ''); } catch (e2b) { }
         }).catch(function () { });
       } catch (e2) { }
       if (_stLast && _stLast.enabled) { st = _stLast; _stStale = true; }
@@ -7179,10 +7179,17 @@ function paQueueRel(rawDx, rawDy) {
       // 2026-11-22 深夜（对照 Moonlight 源码 moonlight-common-c/src/InputStream.c）：
       // 它的合并窗口是 MOUSE_BATCHING_INTERVAL_MS = 1（1ms），并解释"这种等待反而降低有效延迟，
       // 因为避免了底层队列堆积"。我们原来是 2ms，这里对齐成 1ms。
-      if (_nowMs - (_paMmAcc.last || 0) >= 1) { paFlushMm(); }
+      // 2026-11-24【游戏鼠标卡顿真因修复】：原来"距上次 >=1ms 就立刻发"，触屏高采样时可达每秒 500~1000 条。
+      // 每条 = 一次 WS 帧 + 一次 SendInput；中继（200~600ms）下立刻在链路里堆积 → 越划越滞后。
+      // 现在**固定节拍合并**（位移全部累加，不丢精度）：
+      //   直连 4ms（250Hz，接近真实鼠标手感） / 中继 16ms（62Hz，先保住跟手）
+      // 大幅甩动（|dx|+|dy| > 180）不等节拍，立即发，保证快速转身不粘。
+      var _iv = (window.__paLink === 'relay' || !window.__paLink) ? 16 : 4;
+      var _big = (Math.abs(_paMmAcc.dx) + Math.abs(_paMmAcc.dy)) > 180;
+      if (_big) { paFlushMm(); }
       else if (!_paMmAcc.sched) {
         _paMmAcc.sched = 1;
-        setTimeout(paFlushMm, 1);
+        setTimeout(paFlushMm, _iv);
       }
     } catch (e2) {
       if (!_paMmAcc.sched) { _paMmAcc.sched = 1; try { setTimeout(paFlushMm, 1); } catch (e3) { } }
@@ -14643,7 +14650,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.11';
+export const PAGE_VER = '2026-11-24.12';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
