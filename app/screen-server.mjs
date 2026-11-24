@@ -309,7 +309,7 @@ const RELAY_CAP = { w: 1920, fps: 30, kbps: 8000 };
 let AUTO_TIER = 0;             // 中继自动档当前阶梯（0 最保守，进到最后一格=设备上限）
 // 只验证不执行（排障/灰度用）：PA_POLICY_VERIFY=1 时策略只回显、不改任何参数
 const POLICY_VERIFY = process.env.PA_POLICY_VERIFY === '1';
-let PEER_LINK = { at: 0, kind: '', relay: '', selfDerp: '', selfDerpCity: '', peerRelay: '', peerDirect: null, peerHost: '' };
+let PEER_LINK = { at: 0, kind: '', relay: '', selfDerp: '', selfDerpCity: '', peerRelay: '', peerDirect: null, peerHost: '', peerAddrCount: 0, peerCurAddr: '' };
 let __peerLinkBusy = false;
 function peerLinkRefresh() {
   if (__peerLinkBusy) return;
@@ -354,6 +354,8 @@ function peerLinkRefresh() {
       PEER_LINK.peerRelay = pick ? String(pick.relayZh || pick.relay || '') : '';
       PEER_LINK.peerDirect = pick ? !!pick.direct : null;
       PEER_LINK.peerHost = pick ? String(pick.host || '') : '';
+      PEER_LINK.peerAddrCount = pick ? (Number(pick.addrCount) || 0) : 0;
+      PEER_LINK.peerCurAddr = pick ? String(pick.curAddr || '') : '';
       if (PEER_LINK.kind !== prev) {
         try {
           console.log('h264: [link] 手机↔电脑链路=' + (PEER_LINK.kind || '未知')
@@ -8355,6 +8357,9 @@ async function tailscaleSummary() {
       //   relay：没有直连地址，确定慢
       // CurAddr 以 "[" 开头 = IPv6 地址（形如 [2409:...]:42143）；数字开头 = IPv4。
       curAddr: String(p.CurAddr || ''),
+      // 2026-11-24【打洞诊断】：对端上报的候选地址数量。0 = 一个候选都没报（只能中继），
+      // 这通常意味着对端被其它 VPN/代理接管、或 UDP 被禁、或 Tailscale 没跑在正常网络栈上。
+      addrCount: Array.isArray(p.Addrs) ? p.Addrs.length : 0,
       kind: (function () {
         const a = String(p.CurAddr || '').trim();
         if (!a) return 'relay';
@@ -12688,6 +12693,8 @@ async function handler(req, res) {
         peerRelay: PEER_LINK.peerRelay || '',
         peerDirect: PEER_LINK.peerDirect === true,
         peerHost: PEER_LINK.peerHost || '',
+        peerAddrCount: Number(PEER_LINK.peerAddrCount) || 0,
+        peerCurAddr: PEER_LINK.peerCurAddr || '',
         kind: PEER_LINK.kind || '',
       },
       // 2026-11-23【超级兜底】：最近一次自动降档的时间（页面据此提示"你的设置超限，已自动降到 X"）
