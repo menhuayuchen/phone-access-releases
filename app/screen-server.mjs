@@ -339,12 +339,17 @@ function peerLinkRefresh() {
     .finally(function () { __peerLinkBusy = false; });
 }
 // 返回 null = 不压（手动档 / 直连 / 还没探到）；返回对象 = 全自动档在中继上的上限
+// ⚠ 2026-11-24【收口】：这个函数只读缓存，**绝不在请求路径里触发子进程** ——
+// 原来它会顺手 peerLinkRefresh()（spawn tailscale），结果页面每秒轮询 /h264-status 都可能碰一次
+// 子进程/磁盘，服务端一忙客户就"三个接口全超时"。刷新改由独立的定时器负责（见下面的 setInterval）。
 function relayAutoCap() {
-  try { peerLinkRefresh(); } catch { }
   if (!H264_MODE_AUTO) return null;
   if (PEER_LINK.kind !== 'relay') return null;
   return { w: RELAY_CAP.w, fps: RELAY_CAP.fps, kbps: RELAY_CAP.kbps, relay: PEER_LINK.relay || '' };
 }
+// 每 30 秒自己刷一次（异步 execFile + 6 秒超时，绝不阻塞请求路径）；先等 8 秒，避开启动时的探针争抢
+try { setTimeout(function () { try { peerLinkRefresh(); } catch { } }, 8000); } catch { }
+try { setInterval(function () { try { peerLinkRefresh(); } catch { } }, 30000).unref?.(); } catch { }
 function abrAutoCeiling() {
   // 自动档上限 = 像素率 x bpp。0.12 bpp 对桌面/文字类画面已经"看不出差别"：
   //   1920x1200@90 → ~25M；2560x1600@60 → ~29.5M；1280x800@60 → ~7.4M
@@ -603,8 +608,7 @@ const DEVICE_CAPS = {
     : { maxFps: 30, maxKbps: 12000, maxWidth: 1600 },   // 纯软件编码：3600 万像素/秒、12Mbps、1600 宽
   2: { maxFps: 30, maxKbps: 8000, maxWidth: 1280 }     // 采集不可用 / 缺组件
 };
-function deviceCapsFor(level) {
-  // 2026-11-13（2560 选不了的第二个坑）：原来 maxWidth 用的是 **CAP_W（当前发送宽度）**，
+function deviceCapsFor(level) {  // 2026-11-13（2560 选不了的第二个坑）：原来 maxWidth 用的是 **CAP_W（当前发送宽度）**，
   // 于是"发送宽度一旦被压到 1920，设备上限就变成 1920，之后请求 2560 永远被 clamp 回 1920"，
   // 自己把自己锁死。设备上限应该看**物理采集宽度** CAPTURE_W（能抓多大），
   // 发送宽度只是当前选择（CAP_W 仍然是它的上界）。
@@ -12528,7 +12532,7 @@ async function handler(req, res) {
         } catch { return ''; }
       })(),
       // 2026-11-24【中继自适应】手机↔电脑链路 + 全自动档是否因中继降了档（页面据此提示用户）
-      linkKind: (function () { try { peerLinkRefresh(); return PEER_LINK.kind || ''; } catch { return ''; } })(),
+      linkKind: (function () { try { return PEER_LINK.kind || ''; } catch { return ''; } })(),
       relayCap: (function () {
         try {
           const c = relayAutoCap();
@@ -12679,7 +12683,9 @@ async function handler(req, res) {
         // 2026-11-23【老显卡可见性】：HEVC 能不能编，客户自己也能看到（GTX 750 这类会显示不可用）
         // 2026-11-24【改成真实能力】：HEVC_AVAIL 只是"这个 ffmpeg 编译了 hevc_nvenc"，GTX 750 也会显示可用。
         // 现在优先拿合成源真编一帧的结果；还没探到才退回旧口径。
-        try { if (HEVC_ENC_OK === null) await h264HevcEncProbe(); } catch { }
+        // 2026-11-24【收口】：这里**绝不能 await 探针** —— 它要跑 ffmpeg/mf-dual（最长 8~20 秒），
+        // 会把「定位问题」这个客户救急用的页面拖成超时。只用缓存，没探到就显示"探测中"。
+        try { if (HEVC_ENC_OK === null) { h264HevcEncProbe(); } } catch { }
         const _hevcOk = (HEVC_ENC_OK === null) ? !!HEVC_AVAIL : !!HEVC_ENC_OK;
         const _hevcWhy = (HEVC_ENC_OK === false)
           ? ((H264_ENCODER === 'mf' ? MF_HEVC_WHY : HEVC_ENC_WHY) || 'HEVC 实际编不出帧')
