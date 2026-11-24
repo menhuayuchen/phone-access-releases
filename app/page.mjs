@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.11';
+  const PA_PAGE_VER = '2026-11-24.12';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -6939,9 +6939,34 @@ btnKb.addEventListener('click', () => {
 
 async function sendText(s) {
   if (!s) return;
+  try {
+    var vk1 = vkFromChar(String(s));
+    if (vk1) {
+      await postEvents([{ t: 'key', vk: vk1, down: 1 }, { t: 'key', vk: vk1, down: 0 }]);
+      return;
+    }
+  } catch (e0) { }
   await postEvents([{ t: 'text', s: s }]);
 }
 
+// 2026-11-24【游戏里键盘无效的真因之一】：软键盘原来只发 text（KEYEVENTF_UNICODE 直接敲字符），
+// 而游戏（Raw Input/DirectInput）只认按键事件 → 在游戏里打字/按 WASD 完全没反应。
+// 规则：单个 ASCII 字母/数字/常用控制键 → 发真实 keydown+keyup；中文/多字符仍走 text。
+function vkFromChar(ch) {
+  try {
+    if (!ch) return 0;
+    var c = ch;
+    if (c === '\r' || c === '\n') return 13;
+    if (c === '\t') return 9;
+    if (c === ' ') return 32;
+    if (c === '\b') return 8;
+    if (c === '\x1b') return 27;
+    var u = c.toUpperCase();
+    if (u >= 'A' && u <= 'Z') return u.charCodeAt(0);
+    if (c >= '0' && c <= '9') return c.charCodeAt(0);
+  } catch (e) { }
+  return 0;
+}
 kbsend.addEventListener('click', async () => {
   await sendText(kbtext.value);
   kbtext.value = '';
@@ -14643,7 +14668,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.11';
+export const PAGE_VER = '2026-11-24.12';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
