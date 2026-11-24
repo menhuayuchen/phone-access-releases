@@ -6495,6 +6495,10 @@ function attachH264Ws(server, key) {
     } catch { }
     h264.clients.add(ws);
     console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0) + (ws.__cid ? (' client=' + ws.__cid.slice(0, 12)) : ''));
+        // 2026-11-24【连上就重查链路】：Tailscale 打洞常在接入后的 1~10 秒内完成，只在 30 秒定时器里查会让人一直看到中继
+        try { peerLinkRefresh(true); } catch { }
+        try { setTimeout(function () { try { peerLinkRefresh(true); } catch { } }, 5000); } catch { }
+        try { setTimeout(function () { try { peerLinkRefresh(true); } catch { } }, 15000); } catch { }
     // 2026-11-21：观众来了 -> 记心跳；没有活着的主人就认领它；并重新协商一次主路档位
     try {
       if (ws.__stream !== 2 && ws.__cid) {
