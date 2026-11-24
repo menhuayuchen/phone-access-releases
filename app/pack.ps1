@@ -181,7 +181,10 @@ $appFiles = @(
   'unlock-on-wake.ps1',
   # 2026-11-09：audio 看门狗（诊断工具）+ 安装完成后的「手机入口」单页生成器
   'audio-watchdog.ps1',
-  'make-entry-html.ps1'
+  'make-entry-html.ps1',
+  # 2026-11-24：网络自检（只读）。客户报"连不上"时页面是缓存副本，必须在电脑上一次性收集证据
+  'net-selfcheck.ps1',
+  'net-selfcheck.cmd'
   # 2026-11-06 免费化：不再随包发收款码 / 联系方式（/branding/ 路由保留，卖家自己放图片即可）
 )
 if ($IncludeInternalDocs) {
