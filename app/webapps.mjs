@@ -250,6 +250,20 @@ function upstreamHeaders(req, app) {
     h[lk] = req.headers[k];
   }
   h.host = '127.0.0.1:' + app.port;
+  // 2026-11-24【真机教训：Origin/Referer 信任栅栏】很多本机 Web 服务会检查 Origin/Referer
+  // 是否等于自己的 authority，不匹配就 403（网页版控制台的 /assets/*.css 403 就是这个）。
+  // 这里把这两个头改写成上游自己的 authority —— 和 host 同一个值，别的头原样保留。
+  try {
+    const authority = 'http://127.0.0.1:' + app.port;
+    for (const hk of ['origin', 'referer']) {
+      const v = h[hk];
+      if (typeof v !== 'string' || !v) continue;
+      try {
+        const u = new URL(v);
+        h[hk] = hk === 'origin' ? authority : (authority + u.pathname + (u.search || ''));
+      } catch { delete h[hk]; }
+    }
+  } catch { }
   h['x-forwarded-prefix'] = PREFIX + app.id;
   h['x-forwarded-host'] = String((req.headers && req.headers.host) || '');
   try { h['x-forwarded-for'] = String((req.socket && req.socket.remoteAddress) || ''); } catch { }
