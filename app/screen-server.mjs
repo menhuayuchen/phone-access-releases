@@ -7309,6 +7309,8 @@ function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) 
   audioWss.on('connection', (ws) => {
     audioClients.add(ws);
     console.log('screen-server: audio ws connected (' + audioClients.size + ')');
+    // 2026-11-24：观众回来立刻恢复音频采集（空闲时会停采以省 CPU）
+    try { if (typeof audioStart === 'function') audioStart('音频观众接入'); } catch { }
     try {
       ws.send(JSON.stringify({ type: 'audio', sampleRate: 48000, channels: 2, bits: 16, chunkMs: 10 }));
     } catch { }
@@ -7321,15 +7323,57 @@ function attachAudioWs(server, key) {  server.on('upgrade', (req, socket, head) 
 }
 
 // system sound (WASAPI loopback) -> WebRTC audio track + 清晰模式的 PCM WebSocket
-startAudio({
-  // 2026-11-21 修【音频完全没声音】：管道名必须与 start-screen.ps1 起 audio.exe 时用的那个一致。
-  // 发布版 scrub 只改了 start-screen.ps1（dsh-audio→pa-audio）、漏了这里 →
-  // 服务端永远连 \\.\pipe\dsh-audio（ENOENT），一条音频都传不出去（用户反馈"手机听不到声音"）。
-  // 现在以 start-screen.ps1 传下来的环境变量为唯一真值源，没传时用本仓默认名兜底。
-  pipeName: process.env.SCREEN_AUDIO_PIPE || 'dsh-audio',
-  onChunk: (pcm) => { rtc.audio(pcm); audioPush(pcm); send264Audio(pcm); },
-  log: (m) => console.log('audio: ' + m),
-});
+// 2026-11-24【没看画面要停】：audio.exe 原来 0 观众也一直采集（实测 7.7% 单核）。
+// 做法：断开管道客户端 → audio.exe 回到 WaitForConnection（CPU≈0，安全，它有 while 循环等待）；
+// 有观众（画面或音频）回来时立刻重连，首块 PCM < 1 秒。
+const AUDIO_PIPE_NAME = process.env.SCREEN_AUDIO_PIPE || 'dsh-audio';
+let audioRunning = false;
+function audioStart(reason) {
+  if (audioRunning) return;
+  try {
+    startAudio({
+      // 2026-11-21 修【音频完全没声音】：管道名必须与 start-screen.ps1 起 audio.exe 时用的那个一致。
+      // 发布版 scrub 只改了 start-screen.ps1（dsh-audio→pa-audio）、漏了这里 →
+      // 服务端永远连 \\.\pipe\dsh-audio（ENOENT），一条音频都传不出去（用户反馈"手机听不到声音"）。
+      // 现在以 start-screen.ps1 传下来的环境变量为唯一真值源，没传时用本仓默认名兜底。
+      pipeName: AUDIO_PIPE_NAME,
+      onChunk: (pcm) => { try { rtc.audio(pcm); } catch { } try { audioPush(pcm); } catch { } try { send264Audio(pcm); } catch { } },
+      log: (m) => console.log('audio: ' + m),
+    });
+    audioRunning = true;
+    if (reason) console.log('audio: 恢复采集（' + reason + '）');
+  } catch (e) { console.log('audio: 启动失败 ' + (e && e.message)); }
+}
+function audioStop(reason) {
+  if (!audioRunning) return;
+  audioRunning = false;
+  try { stopAudio(); } catch { }
+  console.log('audio: 暂停采集（' + reason + '）→ 有观众时自动恢复');
+}
+audioStart('');
+// 空闲巡检：没有音频/画面观众超过 20 秒 → 停音频采集；一有观众立刻恢复。
+let audioIdleSince = 0;
+try {
+  setInterval(function () {
+    try {
+      let _audioIdleStop = false;
+      try { const _ac = ((cfg && cfg.screen) || {}).audio || {}; _audioIdleStop = (_ac.idleStop === true); } catch { }
+      if (!_audioIdleStop) return;
+      const nAudio = (typeof audioClients !== 'undefined' && audioClients) ? audioClients.size : 0;
+      let nView = 0;
+      try { nView += (h264 && h264.clients) ? h264.clients.size : 0; } catch { }
+      try { nView += (rtc264Status && rtc264Status.sessions) || 0; } catch { }
+      try { nView += (typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0; } catch { }
+      if (nAudio > 0 || nView > 0) {
+        audioIdleSince = 0;
+        audioStart('有人观看');
+        return;
+      }
+      if (!audioIdleSince) { audioIdleSince = Date.now(); return; }
+      if (Date.now() - audioIdleSince > 20000) audioStop('20 秒无观众');
+    } catch { }
+  }, 5000).unref?.();
+} catch { }
 
 // 改动（P0-3）：启动参数解析已上移到文件顶部（createRtc/createDecoder 需要先知道 RTC 尺寸）。
 
