@@ -275,6 +275,16 @@ export function proxyHttp(req, res, app) {
       if (lk === 'connection' || lk === 'transfer-encoding' || lk === 'keep-alive') continue;
       if (lk === 'set-cookie') { h[k] = rewriteSetCookie(r.headers[k], app.id); continue; }
       if (lk === 'location') { h[k] = rewriteLocation(r.headers[k], app); continue; }
+      // 2026-11-24【真机问题：几乎都打不开】上游普遍带 x-frame-options: DENY /
+      // CSP frame-ancestors（如 Sunshine 的网页面板）→ 被我们的返回条包装页 iframe 挡住。
+      // 这里剥掉"禁止被嵌入"这一条（其它安全头保留），这样包装页才能显示它。
+      if (lk === 'x-frame-options') continue;
+      if (lk === 'content-security-policy') {
+        let csp = String(r.headers[k] || '');
+        csp = csp.replace(/frame-ancestors[^;]*;?/ig, '').trim();
+        if (csp) h[k] = csp;
+        continue;
+      }
       h[k] = r.headers[k];
     }
     try { res.writeHead(r.statusCode || 502, h); } catch { try { res.destroy(); } catch { } return; }
@@ -369,7 +379,14 @@ function httpTitle(port, timeoutMs) {
       r.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         const t = (body.match(/<title[^>]*>([\s\S]{0,120}?)<\/title>/i) || [])[1] || '';
-        fin({ ok: r.statusCode > 0 && r.statusCode < 500, title: String(t).replace(/\s+/g, ' ').trim().slice(0, 40) });
+        // 2026-11-24【真机问题：候选里混进了不是网页的服务】只认真正的网页：
+        // 2xx/3xx + content-type 是 html/json/text；404/二进制服务不再进"检测到的"列表。
+        const ct = String(r.headers['content-type'] || '').toLowerCase();
+        const okStatus = [200, 203, 204, 301, 302, 303, 307, 308].includes(r.statusCode);
+        // 必须是"网页"：HTML（含 <html>/<title>/<body>）或 JSON 接口；纯文本/二进制一律不算
+        const looksHtml = /<html|<title|<body|<!doctype/i.test(body);
+        const okType = /text\/html|application\/xhtml/.test(ct) ? looksHtml : /application\/json/.test(ct);
+        fin({ ok: okStatus && okType, title: String(t).replace(/\s+/g, ' ').trim().slice(0, 40) });
       });
       r.on('error', () => fin({ ok: false }));
     });

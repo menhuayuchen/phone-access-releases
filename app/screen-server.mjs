@@ -9295,6 +9295,15 @@ async function handler(req, res) {
         res.end('这个网页应用已停用。回「设置 → 应用」里打开它。');
         return;
       }
+      // 2026-11-24【真机问题：几乎都打不开】根因在我们自己 —— 入口统一加固（applyHardeningHeaders）
+      // 给所有响应加了 `X-Frame-Options` 和 CSP `frame-ancestors 'none'`，
+      // 于是被包装页 iframe 一律拒绝（真机表现为 ERR_INVALID_RESPONSE / 无法显示）。
+      // 代理转发的是用户自己的网页，这里去掉这两条（上游的同类头也已在 webapps.mjs 里剥掉）。
+      try {
+        res.removeHeader('X-Frame-Options');
+        res.removeHeader('Content-Security-Policy');
+        res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+      } catch { }
       proxyHttp(req, res, _app);
       return;
     }
