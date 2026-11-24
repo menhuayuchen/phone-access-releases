@@ -60,6 +60,29 @@ foreach ($f in Get-ChildItem -LiteralPath $stg -Filter *.ps1) {
 if ($bad -gt 0) { throw ('有 ' + $bad + ' 个 .ps1 语法错误，停止') }
 Write-Host '  [OK] 所有 .ps1 解析通过'
 
+# ---- 4.5) 配置内容断言（2026-11-23）----------------------------------------
+# 为什么加：product.config.json 的说明文字里全是中文，一天之内三次用了英文双引号包中文，
+# JSON 直接解析失败；每次都靠手工 node -e require 才发现，打包脚本自己没查。
+# 这条闸门的唯一目的：任何 .json 在进包之前必须能被解析。
+Head '4.5/8 配置内容断言（JSON 可解析）'
+$jsonBad = 0
+$jsonFiles = @(Get-ChildItem -LiteralPath $stg -Filter *.json -Recurse -ErrorAction SilentlyContinue)
+foreach ($jf in $jsonFiles) {
+  $raw = [System.IO.File]::ReadAllText($jf.FullName)
+  try { $null = ConvertFrom-Json -InputObject $raw -ErrorAction Stop }
+  catch {
+    $jsonBad++
+    $em = [string]$_.Exception.Message
+    if ($em.Length -gt 120) { $em = $em.Substring(0, 120) }
+    Write-Host ('  [X] JSON 解析失败 ' + $jf.Name + ': ' + $em) -ForegroundColor Red
+  }
+}
+if ($jsonBad -gt 0) {
+  $msg = '有 ' + $jsonBad + ' 个 JSON 文件解析失败，停止打包（常见原因：说明文字里用了英文双引号包中文，请改用「」）'
+  throw $msg
+}
+Write-Host ('  [OK] ' + $jsonFiles.Count + ' 个 .json 全部解析通过')
+
 Head '5/8 清掉 staging 里的私密/开发文件'
 $drop = @(
   'node-path.txt','machine.id','licence.json','licence.state.json','trial.json','product.config.local.json',
