@@ -316,6 +316,23 @@ function peerLinkRefresh() {
   if (Date.now() - (PEER_LINK.at || 0) < 30000) return;
   __peerLinkBusy = true;
   PEER_LINK.at = Date.now();
+  // 2026-11-24【测试钩子】：h264-force-link.json 存在时强制链路判定（{"kind":"relay","relay":"测试中继"}），
+  // 用于在直连环境下验证"中继压档/阶梯/队列"这套逻辑，验完删文件即恢复。绝不参与发布逻辑。
+  try {
+    const __f = join(HERE, 'h264-force-link.json');
+    if (fileExists(__f)) {
+      const __j = JSON.parse(String(readFileSync(__f, 'utf8')).replace(/^\uFEFF/, ''));
+      const __k = String(__j && __j.kind || '').toLowerCase();
+      if (__k === 'relay' || __k === 'direct') {
+        const __prev = PEER_LINK.kind;
+        PEER_LINK.kind = __k;
+        PEER_LINK.relay = String((__j && __j.relay) || '测试中继');
+        if (__prev !== __k) { try { console.log('h264: [link] 测试钩子强制链路=' + __k + '（' + PEER_LINK.relay + '）'); } catch { } }
+        __peerLinkBusy = false;
+        return;
+      }
+    }
+  } catch { }
   Promise.resolve()
     .then(function () { return tailscaleSummary(); })
     .then(function (ts) {
@@ -11497,6 +11514,25 @@ async function handler(req, res) {
       };
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-24【策略收口·第二处（真机实测发现）】：
+      // 只在 h264Start 里压是不够的 —— 手机现场：起编码器时压到 1920x30，
+      // 但页面随后的 auto 改档请求又把 H264_FPS 提回 60（实测 w=1440 fps=60，中继上只到 16fps）。
+      // 所以 auto 请求在这里先过一遍链路策略；**手动档一律不动**（用户的选择有权威）。
+      // 必须放在 liveReq 记录之前，否则 replan 还会拿未压过的宽度把主路顶回去。
+      try {
+        if (m && m.auto === true) {
+          const _d = policyDecide({ mode: 'auto', link: PEER_LINK.kind || 'unknown', tier: AUTO_TIER,
+            devCap: (DEVICE && DEVICE.caps) || null, verifyOnly: POLICY_VERIFY });
+          if (_d && _d.enforce && _d.caps) {
+            const _w0 = Number(m.width) || 0, _f0 = Number(m.fps) || 0;
+            if (_d.caps.w > 0 && _w0 > _d.caps.w) m.width = _d.caps.w;
+            if (_d.caps.fps > 0 && _f0 > _d.caps.fps) m.fps = _d.caps.fps;
+            if ((Number(m.width) || 0) !== _w0 || (Number(m.fps) || 0) !== _f0) {
+              try { console.log('h264: [policy] 中继自动档夹住改档请求：' + _w0 + 'x@' + _f0 + ' → ' + m.width + '@' + m.fps + '（第 ' + ((_d.tier | 0) + 1) + '/' + RELAY_AUTO_LADDER.length + ' 级）'); } catch { }
+            }
+          }
+        }
+      } catch { }
       // 2026-11-17（真机调优）：渲染路径开关，POST {"uiTrack":0} 切到 canvas 自绘做 A/B。
       // 注意必须放在 `let m = ...` **之后**（第一次写的时候放到前面，m 还没定义，
       // 被 try/catch 静默吞掉 → 开关看起来"下发了但没生效"，白查半天）。
