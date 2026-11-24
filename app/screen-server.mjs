@@ -602,6 +602,24 @@ function h264HevcEncProbe() {
       if (fin) return;
       fin = true;
       HEVC_ENC_OK = !!ok; HEVC_ENC_WHY = ok ? '' : String(why || ''); HEVC_ENC_AT = Date.now();
+      // 2026-11-24【真机问题：明明能编 HEVC 却一直是 H.264】：
+      // "连续 3 次 init 失败 → 冷却 30 分钟"只写了**到期**恢复，而且到期恢复还挂着 `!hevcEverWorked` 条件，
+      // 于是"曾经成功过"的机器一旦被误判就再也回不到 HEVC（现场就是 hevcEncOk=1 但 codec=h264）。
+      // 规则：**探针证明能编码** = 最高可信证据 → 立刻解除冷却，并让下一次起流回到 HEVC。
+      if (ok) {
+        try {
+          var _wasDown = !!h264.hevcDownUntil;
+          h264.hevcDownUntil = 0;
+          h264.nativeRetry = 0;
+          HEVC_AVAIL = true; HEVC_WHY = '';
+          if (String(H264_CODEC_CFG || '') === 'hevc') H264_WANT_CODEC = 'hevc';
+          if (_wasDown) {
+            console.log('h264: [HEVC 冷却] 真实编码能力探针通过 → 立即解除冷却（不再等 30 分钟）');
+            try { h264LogEvent('HEVC 探针通过 → 解除冷却，恢复 HEVC'); } catch { }
+            try { if (h264AnyViewer() && H264_CODEC !== 'hevc') setTimeout(function () { try { h264Start(); } catch { } }, 300); } catch { }
+          }
+        } catch (eHb) { }
+      }
       try { console.log('h264: HEVC 真实编码能力=' + (ok ? '可用' : ('不可用（' + (why || '未知') + '）'))); } catch { }
       resolve(HEVC_ENC_OK);
     };
@@ -3973,7 +3991,7 @@ function h264Start() {
   try {
     if (h264.hevcDownUntil && Date.now() >= h264.hevcDownUntil) {
       h264.hevcDownUntil = 0;
-      if (String(H264_CODEC_CFG || '') === 'hevc' && !h264.hevcEverWorked) {
+      if (String(H264_CODEC_CFG || '') === 'hevc') {
         HEVC_AVAIL = true; HEVC_WHY = ''; H264_WANT_CODEC = 'hevc';
         try { h264LogEvent('HEVC 冷却结束 → 重新尝试 HEVC'); } catch { }
         try { console.log('h264: [HEVC 冷却] 30 分钟到期 → 重新尝试 HEVC'); } catch { }
@@ -6552,7 +6570,24 @@ function attachH264Ws(server, key) {
       let __why2 = '';
       let __others2 = 0;
       try {
-        __others2 = Math.max(0, ((h264.clients && h264.clients.size) || 1) - 1)
+        // 2026-11-24【真机问题：wsHevc=1 却一直 H.264】：h264.clients 里留着**已关闭的僵尸 socket**
+        // （刷新/切后台后未及时回收）→ 被算成"其他观众"，切 HEVC 永远被 others 挡住。
+        try { for (const _w of h264.clients) { if (!_w || _w.readyState !== 1) h264.clients.delete(_w); } } catch { }
+        // 2026-11-24【按"客户端"而不是"连接"计数】：同一台手机可能同时开 2 条 WS（主路/第二路/重连残留），
+        // 按连接数会当成"别的观众"→ HEVC 永远切不了（实测 viewers=2 但只有一台手机）。
+        let __liveOthers = 0;
+        try {
+          const _cids = new Set();
+          for (const _w of h264.clients) {
+            if (!_w || _w.readyState !== 1) continue;
+            const _c = String(_w.__cid || '');
+            _cids.add(_c || ('sock-' + String(_w.__sid || _w.__id || Math.random().toString(36).slice(2, 8))));
+          }
+          const _self = String(ws.__cid || '');
+          if (_self) _cids.delete(_self);
+          __liveOthers = _cids.size;
+        } catch { __liveOthers = 0; }
+        __others2 = __liveOthers
           + (rtc264Status.sessions || 0)
           + ((typeof S2 !== 'undefined' && S2 && S2.status && S2.status.sessions) || 0);
       } catch { __others2 = 0; }
