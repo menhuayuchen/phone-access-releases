@@ -1,7 +1,7 @@
 import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
 import os from 'node:os';
-import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl } from './webapps.mjs';
+import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps } from './webapps.mjs';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
 //
@@ -9240,6 +9240,15 @@ async function handler(req, res) {
       if (url.pathname === '/webapps' && req.method === 'GET') {
         const apps = listWebApps();
         return jreply({ ok: true, enabled: true, apps, max: 12 });
+      }
+      // 2026-11-24【小白友好】：自动发现本机正在运行的网页服务（只读探测，用户点添加才写入）
+      if (url.pathname === '/webapps/scan' && req.method === 'GET') {
+        try {
+          const found = await scanLocalWebApps(url.searchParams.get('force') === '1');
+          return jreply({ ok: true, found });
+        } catch (e) {
+          return jreply({ ok: false, error: String((e && e.message) || e), found: [] });
+        }
       }
       if (req.method === 'POST') {
         let body = '';

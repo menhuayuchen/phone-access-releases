@@ -727,7 +727,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.13';
+  const PA_PAGE_VER = '2026-11-24.14';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -9567,14 +9567,24 @@ bindImg(img);
   // 把电脑上的本机 Web 服务（只允许 127.0.0.1）加进来看：/app/<id>/ 反代到 127.0.0.1:<port>。
   // 入口复用 tailnet serve（443 → 8660），不给客户再加端口；发布版默认空列表，DSH 也由用户自己加。
   function webAppsInner() {
+    // 2026-11-24【小白友好】：不再让人先想"端口"。先自动列出这台电脑上正在跑的网页，点「添加」即可；
+    // 手动填端口收进"知道端口时"的折叠区。
     var h = '<div style="font-size:12px;color:#5F666F;line-height:1.6;margin-bottom:10px">'
-      + '把这台电脑上的网页服务加到手机里，一键打开（例如 AI 网页版、路由器管理页、自建服务）。<br>'
-      + '只能填本机端口（127.0.0.1），访问入口只在 Tailscale 网络内有效。</div>'
-      + '<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">'
+      + '这台电脑上正在运行的网页，会显示在下面。点「添加」就能在手机上一键打开。<br>'
+      + '入口只在 Tailscale 网络内有效，别人扫不到。</div>'
+      + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'
+      + '<div style="font-size:13px;color:#C6CCD4;flex:1">检测到的网页服务</div>'
+      + '<button id="waScan" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">重新检测</button>'
+      + '</div><div id="waFound" style="font-size:12.5px;color:#6b7079;padding:2px 0 8px">检测中…</div>'
+      + '<div style="font-size:13px;color:#C6CCD4;margin:10px 0 4px">已添加</div>'
+      + '<div id="waList"></div>'
+      + '<details style="margin-top:10px"><summary style="font-size:12.5px;color:#7d838d;cursor:pointer">知道端口？手动添加</summary>'
+      + '<div style="display:flex;gap:8px;align-items:center;margin-top:8px">'
       + '<input id="waName" placeholder="名称（如 AI 网页版）" maxlength="40" style="flex:1;min-width:0;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
-      + '<input id="waPort" placeholder="端口" inputmode="numeric" maxlength="5" style="width:74px;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
+      + '<input id="waPort" placeholder="端口或地址" inputmode="numeric" maxlength="60" style="width:104px;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
       + '<button id="waAdd" style="background:#2f6feb;color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit">添加</button>'
-      + '</div><div id="waList"></div><div id="waMsg" style="font-size:12.5px;color:#868c96;margin-top:8px"></div>';
+      + '</div></details>'
+      + '<div id="waMsg" style="font-size:12.5px;color:#868c96;margin-top:8px"></div>';
     return h;
   }
   function webAppsBind(box) {
@@ -9602,7 +9612,7 @@ bindImg(img);
     }
     function render(apps) {
       if (!listEl) return;
-      if (!apps || !apps.length) { listEl.innerHTML = '<div style="font-size:12.5px;color:#6b7079;padding:6px 0">还没有添加。上面填个名称和端口即可。</div>'; return; }
+      if (!apps || !apps.length) { listEl.innerHTML = '<div style="font-size:12.5px;color:#6b7079;padding:6px 0">还没有添加。从上面「检测到的网页服务」里点添加即可。</div>'; return; }
       listEl.innerHTML = apps.map(row).join('');
     }
     async function load() {
@@ -9616,20 +9626,55 @@ bindImg(img);
       var r = await fetch(p + '?k=' + encodeURIComponent(KEY), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
       return await r.json();
     }
+    // 2026-11-24【小白友好】：自动发现 —— 列出这台电脑上能访问的网页，用户点「添加」即可，不用懂端口
+    var foundEl = box.querySelector('#waFound');
+    var scanEl = box.querySelector('#waScan');
+    async function doAdd(nm, pt) {
+      var j = await post('/webapps/add', { name: nm, port: pt });
+      if (!j.ok) { msg(j.error || '添加失败', '#e08a8a'); return false; }
+      msg(j.reachable ? ('已添加「' + nm + '」，可连 ✅') : ('已添加「' + nm + '」，但现在连不上（应用可能没启动）'), j.reachable ? '#6bbf7a' : '#e0a03a');
+      await load();
+      await scan(false);
+      return true;
+    }
+    function renderFound(found) {
+      if (!foundEl) return;
+      if (!found || !found.length) { foundEl.innerHTML = '没检测到没添加过的网页服务。若你确定有，用下面的「手动添加」。'; return; }
+      foundEl.innerHTML = found.map(function (f) {
+        return '<div style="display:flex;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.045)">'
+          + '<div style="flex:1;min-width:0;font-size:13px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+          + escHtml(f.name || ('网页服务 :' + f.port)) + ' <span style="color:#6b7079;font-size:11.5px">:' + f.port + '</span></div>'
+          + '<button data-waf="' + f.port + '" data-name="' + escHtml(f.name || '') + '" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit">添加</button>'
+          + '</div>';
+      }).join('');
+    }
+    async function scan(force) {
+      if (foundEl) foundEl.textContent = '检测中…';
+      try {
+        var r = await fetch('/webapps/scan?k=' + encodeURIComponent(KEY) + (force ? '&force=1' : ''), { cache: 'no-store' });
+        var j = await r.json();
+        renderFound((j && j.found) || []);
+      } catch (e) { if (foundEl) foundEl.textContent = '检测失败（稍后再点「重新检测」）'; }
+    }
+    if (foundEl) foundEl.addEventListener('click', async function (e) {
+      var b = (e.target && e.target.closest) ? e.target.closest('button[data-waf]') : null;
+      if (!b) return;
+      b.disabled = true;
+      try { await doAdd(b.getAttribute('data-name') || ('网页服务 :' + b.getAttribute('data-waf')), Number(b.getAttribute('data-waf'))); }
+      catch (e2) { msg('添加失败：' + (e2 && e2.message), '#e08a8a'); }
+      b.disabled = false;
+    });
+    if (scanEl) scanEl.addEventListener('click', function () { scan(true); });
     if (addEl) addEl.addEventListener('click', async function () {
       var nm = String((nameEl && nameEl.value) || '').trim();
       var pt = Number(String((portEl && portEl.value) || '').replace(/[^0-9]/g, ''));
       if (!nm) return msg('先填名称', '#e0a03a');
-      if (!(pt >= 1024 && pt <= 65535)) return msg('端口要在 1024~65535 之间', '#e0a03a');
+      if (!(pt >= 1024 && pt <= 49151)) return msg('端口要在 1024~49151 之间（避开系统动态端口）', '#e0a03a');
       addEl.disabled = true; msg('添加中…');
       try {
-        var j = await post('/webapps/add', { name: nm, port: pt });
-        if (!j.ok) { msg(j.error || '添加失败', '#e08a8a'); }
-        else {
-          msg(j.reachable ? '已添加，端口可连 ✅' : '已添加，但 127.0.0.1:' + pt + ' 现在连不上（应用没启动？）', j.reachable ? '#6bbf7a' : '#e0a03a');
-          if (nameEl) nameEl.value = ''; if (portEl) portEl.value = '';
-          await load();
-        }
+        var okAdd = await doAdd(nm, pt);
+        if (okAdd && nameEl) nameEl.value = '';
+        if (okAdd && portEl) portEl.value = '';
       } catch (e) { msg('添加失败：' + (e && e.message), '#e08a8a'); }
       addEl.disabled = false;
     });
@@ -9661,6 +9706,7 @@ bindImg(img);
       }
     });
     load();
+    scan(false);
   }
   // 更多菜单里的「应用」入口：直接打开同一套网页应用面板（不用再进设置两层）
   window.paOpenApps = function () {
@@ -14789,7 +14835,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.13';
+export const PAGE_VER = '2026-11-24.14';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

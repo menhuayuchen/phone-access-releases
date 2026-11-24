@@ -17,6 +17,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
+import { execFile } from 'node:child_process';
 
 const FILE_NAME = 'webapps.json';
 const PREFIX = '/app/';
@@ -35,7 +36,9 @@ let APPS = [];      // 内部结构：{ id, name, port, enabled, addedAt }
 
 function validPort(p) {
   const n = Number(p);
-  return Number.isFinite(n) && n >= 1024 && n <= 65535 && Math.round(n) === n;
+  // 2026-11-24【端口矛盾】：上限从 65535 收到 49151 —— 49152+ 是 Windows 的动态端口段，
+  // 用户今天选一个空端口，明天可能被系统临时连接、或别的程序抢走，导致"莫名其妙的 502"。
+  return Number.isFinite(n) && n >= 1024 && n <= 49151 && Math.round(n) === n;
 }
 function validId(s) {
   return /^[a-z0-9][a-z0-9-]{0,23}$/.test(String(s || ''));
@@ -100,7 +103,7 @@ export function addWebApp(name, port) {
     p = p.slice(p.lastIndexOf(':') + 1);
   }
   p = Number(String(p).replace(/[^0-9]/g, ''));
-  if (!validPort(p)) return { ok: false, error: '端口要在 1024~65535 之间' };
+  if (!validPort(p)) return { ok: false, error: '端口要在 1024~49151 之间（避开系统动态端口）' };
   if (RESERVED_PORTS.has(p)) return { ok: false, error: '端口 ' + p + ' 是轻屏自己在用的，换一个' };
   if (APPS.length >= MAX_APPS) return { ok: false, error: '最多 ' + MAX_APPS + ' 个网页应用' };
   const exists = APPS.find((a) => Number(a.port) === p);
@@ -319,4 +322,69 @@ export function appIdFromUrl(reqUrl) {
     if (q >= 0 && (slash < 0 || q < slash)) id = rest.slice(0, q);
     return validId(id) ? id : '';
   } catch { return ''; }
+}
+
+// ---------- 自动发现：小白不该被"端口"难住 -----------------------------------
+// 思路：列出本机**正在监听**的端口 → 逐个用 HTTP 试一下 → 能拿到网页的，用 <title> 当名字。
+// 只读探测，不启动/不修改任何东西；用户点「添加」才会真的写配置。
+let SCAN_CACHE = { at: 0, found: [] };
+
+function parseNetstat(out) {
+  const ports = new Set();
+  for (const line of String(out || '').split(/\r?\n/)) {
+    const m = line.match(/^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING/i);
+    if (!m) continue;
+    const addr = m[1];
+    const port = Number(m[2]);
+    if (!(port >= 1024 && port <= 49151)) continue;
+    if (RESERVED_PORTS.has(port)) continue;
+    if (addr === '127.0.0.1' || addr === '0.0.0.0' || addr === '[::]' || addr === '[::1]' || addr === '::') ports.add(port);
+  }
+  return [...ports];
+}
+
+function httpTitle(port, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const fin = (v) => { if (done) return; done = true; resolve(v); };
+    const req = http.get({ host: '127.0.0.1', port, path: '/', timeout: timeoutMs, headers: { 'user-agent': 'LightScreen-Scan' } }, (r) => {
+      const chunks = [];
+      let size = 0;
+      r.on('data', (c) => {
+        size += c.length;
+        if (size <= 8192) chunks.push(c);
+        if (size > 8192) { try { r.destroy(); } catch { } fin({ ok: true, title: '' }); }
+      });
+      r.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const t = (body.match(/<title[^>]*>([\s\S]{0,120}?)<\/title>/i) || [])[1] || '';
+        fin({ ok: r.statusCode > 0 && r.statusCode < 500, title: String(t).replace(/\s+/g, ' ').trim().slice(0, 40) });
+      });
+      r.on('error', () => fin({ ok: false }));
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch { } fin({ ok: false }); });
+    req.on('error', () => fin({ ok: false }));
+  });
+}
+
+export async function scanLocalWebApps(force) {
+  const now = Date.now();
+  if (!force && now - SCAN_CACHE.at < 30000) return SCAN_CACHE.found;
+  const ports = await new Promise((resolve) => {
+    execFile('netstat', ['-ano', '-p', 'tcp'], { timeout: 4000, windowsHide: true }, (err, stdout) => {
+      if (err && !stdout) return resolve([]);
+      resolve(parseNetstat(stdout));
+    });
+  });
+  const added = new Set(APPS.map((a) => Number(a.port)));
+  const todo = ports.filter((p) => !added.has(p)).slice(0, 40);
+  const found = [];
+  await Promise.all(todo.map(async (port) => {
+    const r = await httpTitle(port, 700);
+    if (!r.ok) return;
+    found.push({ port, name: r.title || ('网页服务 :' + port), title: r.title || '' });
+  }));
+  found.sort((a, b) => a.port - b.port);
+  SCAN_CACHE = { at: now, found };
+  return found;
 }
