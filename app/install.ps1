@@ -61,7 +61,12 @@ trap {
   Write-Host '  把上面这三行（含"安装失败"）发给卖家，就能直接定位。' -ForegroundColor Yellow
   Write-Host '============================================================' -ForegroundColor Red
   try { Add-LogLine ('安装失败：' + $__msg + '（install.ps1 第 ' + $__line + ' 行）') } catch { }
-  try { if (Get-Command Save-InstallReport -ErrorAction SilentlyContinue) { Save-InstallReport -Kind '失败' | Out-Null } } catch { }
+  try {
+    $__rp = ''
+    if (Get-Command Save-InstallReport -ErrorAction SilentlyContinue) { $__rp = [string](Save-InstallReport -Kind '失败') }
+    if ($__rp) { Write-Host ('  安装报告（直接把这个文件发给卖家）：' + $__rp) -ForegroundColor Yellow }
+  } catch { }
+  try { if (Test-Path -LiteralPath (Join-Path $env:TEMP 'lightscreen-install.log')) { Write-Host ('  安装日志：' + (Join-Path $env:TEMP 'lightscreen-install.log')) -ForegroundColor DarkGray } } catch { }
   exit 1
 }
 
@@ -958,6 +963,26 @@ try {
 } catch {
   $script:ConfigSource = $null
 }
+
+# 2026-11-24【包自证·事故教训】：所有测试包都叫 PhoneAccess-Setup-v1.0.28-release.exe，
+# 客户截图里看不出装的是哪一版 —— 出现过"客户说还是老问题、其实是三天前的同名包"扯不清。
+# 所以安装器一开始就把「包版本 + 页面版本」打出来：以后任何一张截图都能自证版本。
+try {
+  $__pv = ''
+  try {
+    $__pg = Join-Path $script:SourceDirFull 'page.mjs'
+    if (Test-Path -LiteralPath $__pg) {
+      $__m = [regex]::Match([System.IO.File]::ReadAllText($__pg), "export const PAGE_VER = '([^']+)'")
+      if ($__m.Success) { $__pv = $__m.Groups[1].Value }
+    }
+  } catch { }
+  $__ver = ''
+  try { if ($script:ConfigSource -and $script:ConfigSource.version) { $__ver = [string]$script:ConfigSource.version } } catch { }
+  Write-Host ''
+  Write-Host ('  ── 轻屏安装器 · 包版本 ' + $(if ($__ver) { $__ver } else { '?' }) + ' · 页面 ' + $(if ($__pv) { $__pv } else { '?' }) + ' ──') -ForegroundColor Cyan
+  Write-Host ('     安装包目录：' + $script:SourceDirFull) -ForegroundColor DarkGray
+  Write-Host ''
+} catch { }
 
 # 2026-11-21：安装位置允许用户自选，所以"装到哪"按下面四级顺序定。
 # 顺序不能乱 —— 尤其第 2 级：本机已经装过时**必须原地升级**，

@@ -280,6 +280,23 @@ static class Sfx
         {
             Console.WriteLine("[!] 安装脚本退出码 " + installRc + "（不是 0，说明安装没有完成）。");
             Console.WriteLine("    把这张截图发给卖家，卖家能看出停在哪一步。");
+            // 2026-11-24：失败时把日志尾巴再打一遍（控制台滚走了也能看到），并明确指出报告文件
+            try
+            {
+                string logPath = Path.Combine(Path.GetTempPath(), "lightscreen-install.log");
+                if (File.Exists(logPath))
+                {
+                    string[] tail = File.ReadAllLines(logPath);
+                    if (tail.Length > 0)
+                    {
+                        Console.WriteLine("    ── 安装日志最后 12 行（" + logPath + "）──");
+                        int from = Math.Max(0, tail.Length - 12);
+                        for (int i = from; i < tail.Length; i++) Console.WriteLine("    " + tail[i]);
+                    }
+                }
+                Console.WriteLine("    完整报告在桌面的「轻屏\\报告」文件夹里：直接把那个 txt 发给卖家即可。");
+            }
+            catch { }
         }
         Console.WriteLine("[i] 安装程序已结束。");
         Pause();
