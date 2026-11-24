@@ -9607,7 +9607,7 @@ bindImg(img);
         + '<span title="' + dotTitle + '" style="flex:0 0 7px;height:7px;border-radius:50%;background:' + dot + '"></span>'
         + '<div style="flex:1;min-width:0;font-size:13px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
         + escHtml(a.name) + ' <span style="color:#6b7079;font-size:11px">:' + a.port + '</span>' + st + '</div>'
-        + '<button data-wa="open" data-id="' + sid + '" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:5px 10px;font:inherit;font-size:12.5px">打开</button>'
+        + '<button data-wa="open" data-id="' + sid + '" data-direct="' + (a.direct ? '1' : '') + '" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:5px 10px;font:inherit;font-size:12.5px">打开</button>'
         + '<button data-wa="more" data-id="' + sid + '" style="background:#2a2d36;color:#C6CCD4;border:1px solid #3a3e4a;border-radius:8px;padding:5px 8px;font:inherit;font-size:12.5px">⋯</button>'
         + '</div>'
         + '<div id="wam-' + sid + '" style="display:none;gap:6px;margin:5px 0 0 13px">'
@@ -9694,9 +9694,10 @@ bindImg(img);
       var act = b.getAttribute('data-wa');
       var id = b.getAttribute('data-id');
       if (act === 'open') {
-        // 2026-11-24：走包装页（带「← 返回画面」条），避免"进得去出不来"
+        // 2026-11-24：direct 条目（如自用控制台）直接顶层打开；其余走带返回条的包装页
+        var _dir = (b.getAttribute('data-direct') === '1');
         // 带上 k：包装页的「返回画面」要用它回到带密钥的轻屏页面
-        var u = '/appwrap/' + encodeURIComponent(id) + '/?k=' + encodeURIComponent(KEY);
+        var u = _dir ? ('/app/' + encodeURIComponent(id) + '/') : ('/appwrap/' + encodeURIComponent(id) + '/?k=' + encodeURIComponent(KEY));
         try { var w = window.open(u, '_blank'); if (!w) location.href = u; }
         catch (e2) { location.href = u; }
         return;

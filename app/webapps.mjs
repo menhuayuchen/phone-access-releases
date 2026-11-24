@@ -47,7 +47,7 @@ function cleanName(s) {
   return String(s || '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 40);
 }
 function pub(a) {
-  return { id: a.id, name: a.name, port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0, qs: String(a.qs || '') };
+  return { id: a.id, name: a.name, port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0, qs: String(a.qs || ''), direct: !!a.direct };
 }
 
 export function initWebApps(here) {
@@ -59,7 +59,7 @@ export function initWebApps(here) {
     APPS = list
       .filter((a) => a && validId(a.id) && validPort(a.port) && cleanName(a.name))
       .slice(0, MAX_APPS)
-      .map((a) => ({ id: String(a.id), name: cleanName(a.name), port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0, qs: String(a.qs || '').slice(0, 400) }));
+      .map((a) => ({ id: String(a.id), name: cleanName(a.name), port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0, qs: String(a.qs || '').slice(0, 400), direct: !!a.direct }));
   } catch { APPS = []; }
 }
 
@@ -128,20 +128,21 @@ export function addWebApp(name, port) {
 
 // 2026-11-24：自用控制台这类需要"进程重启后 token 变了自动改条目"，给一个原子 upsert。
 // 只允许改我们自己的条目：id 必须以 'self-' 开头，避免被远程随意覆盖用户添加的应用。
-export function upsertWebApp(id, name, port, qs) {
+export function upsertWebApp(id, name, port, qs, direct) {
   const sid = String(id || '');
   if (!/^self-/.test(sid)) return { ok: false, error: '只允许自用条目的 upsert' };
   if (!validPort(port)) return { ok: false, error: '端口不合法' };
   const nm = cleanName(name) || sid;
   const q = String(qs || '').replace(/[\r\n]/g, '').slice(0, 400);
+  const dir = !!direct;
   const i = APPS.findIndex((a) => a.id === sid);
   if (i >= 0) {
-    APPS[i] = { ...APPS[i], name: nm, port: Number(port), qs: q, enabled: true };
+    APPS[i] = { ...APPS[i], name: nm, port: Number(port), qs: q, enabled: true, direct: dir };
     save();
     return { ok: true, app: pub(APPS[i]), updated: true };
   }
   if (APPS.length >= MAX_APPS) return { ok: false, error: '最多 ' + MAX_APPS + ' 个网页应用' };
-  const app = { id: sid, name: nm, port: Number(port), enabled: true, addedAt: Date.now(), qs: q };
+  const app = { id: sid, name: nm, port: Number(port), enabled: true, addedAt: Date.now(), qs: q, direct: dir };
   APPS.push(app);
   save();
   STATUS.delete(sid);

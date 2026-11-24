@@ -9381,7 +9381,7 @@ async function handler(req, res) {
             return jreply(r.ok ? { ok: true, removed: r.removed, apps: listWebApps() } : { ok: false, error: r.error });
           }
           if (url.pathname === '/webapps/set') {
-            const r = upsertWebApp(m.id, m.name, m.port, m.qs);
+            const r = upsertWebApp(m.id, m.name, m.port, m.qs, m.direct);
             return jreply(r.ok ? { ok: true, app: r.app, updated: r.updated, apps: listWebApps() } : { ok: false, error: r.error });
           }
           if (url.pathname === '/webapps/toggle') {
