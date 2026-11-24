@@ -7850,8 +7850,7 @@ function tailscaleStatusRaw() {
 }
 // 读 tailscale serve 里 443 -> 本机画面端口 的映射（用于"远程 HTTPS 入口"状态展示）
 let _httpsServeCache = { at: 0, url: '' };
-async function tailscaleHttpsServeUrl(port) {
-  if (Date.now() - _httpsServeCache.at < 10000) return _httpsServeCache.url;
+async function tailscaleHttpsServeUrl(port) {  if (Date.now() - _httpsServeCache.at < 10000) return _httpsServeCache.url;
   let url = '';
   try {
     const exe = resolveTailscaleExe();
@@ -7877,6 +7876,48 @@ async function tailscaleHttpsServeUrl(port) {
   _httpsServeCache = { at: Date.now(), url };
   return url;
 }
+
+// ---- 2026-11-24【外网入口自愈·决定性问题】------------------------------------
+// 事实链：`tailscale serve` 的 443 → 127.0.0.1:<port> 映射只在 start-screen.ps1 里重建一次，
+//   而且带 4s/10s 硬超时（为了"自愈绝不拖死服务启动"，这是 2026-11-23 事故后的约定）——
+//   超时就静默跳过。映射一旦丢了：
+//     · 服务本身健康（/health 走 127.0.0.1 正常）→ 守护进程看不出来，永远不会重启它；
+//     · 手机端：页面能打开（Service Worker 缓存副本），但 /health、/h264-status、/clarity-diag
+//       三个全超时、WS 连不上 → 客户只会说"装完新包就用不了了"。
+// 所以让服务端自己周期性核对：丢了就重建（全异步、带超时，绝不阻塞请求），并把这个状态
+// 写进 /health 与「定位问题」页，下次有截图为证。
+let SERVE_OK = null;            // null=还没查；true=映射在；false=丢了
+let __serveHealBusy = false;
+async function serveHealTick() {
+  if (__serveHealBusy) return;
+  __serveHealBusy = true;
+  try {
+    try { _httpsServeCache.at = 0; } catch { }
+    const url = await tailscaleHttpsServeUrl(port);
+    SERVE_OK = !!url;
+    if (url) return;
+    const exe = resolveTailscaleExe();
+    if (!exe) { SERVE_OK = false; return; }
+    try { console.log('h264: [serve] 外网入口丢失（443 → 127.0.0.1:' + port + '）→ 尝试重建'); } catch { }
+    await new Promise((resolve) => {
+      try {
+        const child = spawn(exe, ['serve', '--bg', '--https=443', 'http://127.0.0.1:' + port], { windowsHide: true });
+        child.on('exit', () => resolve());
+        child.on('error', () => resolve());
+        setTimeout(() => { try { child.kill(); } catch { } resolve(); }, 15000);
+      } catch { resolve(); }
+    });
+    try { _httpsServeCache.at = 0; } catch { }
+    const url2 = await tailscaleHttpsServeUrl(port);
+    SERVE_OK = !!url2;
+    try {
+      console.log('h264: [serve] 重建' + (url2 ? ('成功 → ' + url2) : ('失败（手机端仍打不开）。手动修复：tailscale serve --bg --https=443 http://127.0.0.1:' + port)));
+    } catch { }
+  } catch { }
+  finally { __serveHealBusy = false; }
+}
+try { setTimeout(function () { try { serveHealTick(); } catch { } }, 12000); } catch { }
+try { setInterval(function () { try { serveHealTick(); } catch { } }, 5 * 60 * 1000).unref?.(); } catch { }
 
 // ---- Tailscale 网络体检 / 中继区域 / 公网暴露检测（2026-11-11，B1）-------------
 // 三件事都是**只读**：`netcheck` 只做网络探测，`funnel status` 只读 serve/funnel 配置。
@@ -9173,6 +9214,7 @@ async function handler(req, res) {
         + ' blk=' + st.blocked + ' blkage=' + st.ageMs + ' uq=' + uqField + fgField
         + ' rtc=' + JSON.stringify(rtc.stats()) + ' input=' + JSON.stringify(inForOut)
         + ' pv=' + PAGE_VER + ' pid=' + process.pid
+      + ' serve=' + (SERVE_OK === null ? '?' : (SERVE_OK ? 'ok' : 'missing'))
       // 2026-11-22：Tailscale 巡检状态（ok / 具体问题码），诊断时一眼看到
       + ' ts=' + (function () {
         try {
@@ -12697,6 +12739,12 @@ async function handler(req, res) {
           !_hevcOk ? '老显卡/老驱动常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
         add('最近失败原因', !H264_REASON, H264_REASON || '（无）', '');
         add('设备能力等级', DEVICE.level < 2, (DEVICE.name || '') + ' caps=' + JSON.stringify(DEVICE.caps || {}), DEVICE.level >= 2 ? ((DEVICE.notes || [])[0] || '被审查判为不可用') : '');
+        // 2026-11-24【外网入口】：手机打不开、但服务本身健康时，几乎都是这条映射丢了（重装 Tailscale / 更新后）。
+        add('外网入口（HTTPS）', SERVE_OK !== false,
+          SERVE_OK === false
+            ? ('tailscale serve 443 → 127.0.0.1:' + port + ' 丢失：手机端会打不开（你现在看到的页面多半是缓存副本）。服务端每 5 分钟自动重建')
+            : (SERVE_OK === null ? '还没检查（启动 12 秒后自动检查）' : '正常（tailscale serve 映射在）'),
+          SERVE_OK === false ? ('手动修复：tailscale serve --bg --https=443 http://127.0.0.1:' + port) : '');
         // 侧车是否可用：看配置开关 + exe 是否存在（rtc264Status 里没有 enabled 字段，别读它）
         const _rtcCfg = !!(CFG264 && CFG264.enabled !== false);
         const _rtcExe = fileExists(join(HERE, 'rtc-h264', 'rtc-h264.exe'));
