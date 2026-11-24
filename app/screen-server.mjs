@@ -399,6 +399,49 @@ if (H264_CODEC_CFG === 'hevc' && !HEVC_AVAIL) {
   console.log('h264: HEVC 可用（hevc_nvenc 已就绪），当前编码器 codec=' + H264_CODEC);
 }
 
+// ---- 2026-11-24【HEVC 真实编码能力探针】------------------------------------
+// 为什么需要：上面的 HEVC_AVAIL 只是"这个 ffmpeg 编译了 hevc_nvenc"，**不代表这台 GPU 能编 HEVC**：
+//   · GTX 750（Maxwell 一代）列表里也有 hevc_nvenc，真编必失败（init stream / rc=8）→ 旧口径把它显示成"可用"；
+//   · 反过来，真能编的机器（客户 RTX 3070 Ti）因为我们只认"自研 nvenc.exe"，wsHevc 一直是 0，
+//     页面永远只要 H.264 —— 现场 12:46:07 的「启动: codec=hevc」就是我们自己 30 秒后换掉的。
+// 做法：用合成源（不碰桌面复制）让 ffmpeg 真编 3 帧 HEVC，缓存到进程内；
+//   结果只影响两件事：① wsHevc 判据 ② 定位页/体检里的"HEVC 编码能力"文案。
+let HEVC_ENC_OK = null;        // null=还没探到；true=真能编；false=编不出来
+let HEVC_ENC_WHY = '';
+let HEVC_ENC_AT = 0;
+let __hevcEncProbe = null;     // 并发只跑一只
+function h264HevcEncProbe() {
+  if (HEVC_ENC_OK !== null) return Promise.resolve(HEVC_ENC_OK);
+  if (__hevcEncProbe) return __hevcEncProbe;
+  __hevcEncProbe = new Promise((resolve) => {
+    let fin = false;
+    const done = (ok, why) => {
+      if (fin) return;
+      fin = true;
+      HEVC_ENC_OK = !!ok; HEVC_ENC_WHY = ok ? '' : String(why || ''); HEVC_ENC_AT = Date.now();
+      try { console.log('h264: HEVC 真实编码能力=' + (ok ? '可用' : ('不可用（' + (why || '未知') + '）'))); } catch { }
+      resolve(HEVC_ENC_OK);
+    };
+    try {
+      if (!H264_ENABLED) return done(false, '清晰模式未启用');
+      if (H264_ENCODER !== 'nvenc') return done(false, '没有 NVENC（HEVC 只有 hevc_nvenc 一条硬编路）');
+      if (!fileExists(FFMPEG_EXE)) return done(false, '缺 bin/ffmpeg.exe');
+      const args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', 'color=black:s=640x480:r=30', '-t', '0.5',
+        '-pix_fmt', 'nv12', '-c:v', 'hevc_nvenc', '-preset', 'p1', '-zerolatency', '1',
+        '-b:v', '2000K', '-frames:v', '3', '-f', 'null', '-'];
+      const child = execFile(FFMPEG_EXE, args, { windowsHide: true, timeout: 8000 }, (err, so, se) => {
+        if (err) done(false, String((se || err.message || '')).trim().slice(0, 160) || 'hevc_nvenc 实测失败');
+        else done(true, '');
+      });
+      const t = setTimeout(() => { try { child && child.kill(); } catch { } done(false, 'HEVC 探针超时（8s）'); },
+        9000);
+      if (t.unref) t.unref();
+    } catch (e) { done(false, String((e && e.message) || e)); }
+  }).finally(() => { __hevcEncProbe = null; });
+  return __hevcEncProbe;
+}
+
 // ---- 设备审查（2026-11-10，1.0.21）-----------------------------------------
 // 为什么要有：1.0.21 起发布版和自用版用**同一套**画质上限（帧率/码率/分辨率）。
 // "客户机器扛不住"不能再靠发布版偷偷降档来兜，必须由这台机器自己判断能跑多高：
@@ -1090,6 +1133,22 @@ async function deviceAudit() {
       p.encodeWhy = enc.why || '';
       p.ddagrab = busy ? null : cap.ok;
       p.ddagrabWhy = cap.why || '';
+      // 2026-11-24【硬件编码判据修正·现场事故】：
+      // 以前只有"自研 nvenc 想要"（p.nvenc）才算硬件编码 → 「自研 nvenc 没起来，但 ffmpeg 的
+      // h264_nvenc/h264_mf 明明能硬编」的机器（客户 RTX 3070 Ti）被判成"没有可用的硬件编码"，
+      // 等级压成 basic（1600 宽/30fps/12M），3070 Ti 白跑、画质白亏。
+      // 判据改成：只要探针**真编出帧**（h264_nvenc 或 h264_mf，都是硬件编码），就算硬件可用。
+      try {
+        const _hwProven = !busy && enc.ok;
+        if (level === 1 && _hwProven) {
+          level = 0;
+          const _ni = notes.findIndex(function (n) { return /没有可用的硬件编码/.test(String(n)); });
+          if (_ni >= 0) notes.splice(_ni, 1);
+          notes.push('实测硬件编码可用（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : 'h264_mf') + ' 能编出帧）→ 等级按 good 处理');
+        }
+      } catch { }
+      // 2026-11-24：顺手探一次 HEVC 真编能力（约 1 秒，异步不阻塞审查结论）
+      try { h264HevcEncProbe(); } catch { }
       // 2026-11-11：熄屏/锁屏/刚唤醒时，桌面复制会报 access denied 或直接超时 ——
       // 这是**临时**状态，不是设备能力不足。这种情况绝不降档（以前会永久压成 fallback，
       // 用户的 2560x1600@120 就这么被覆盖掉了）。改成：记一笔、顺手点亮屏幕、稍后重试。
@@ -2732,6 +2791,8 @@ function mfAutoOk() {
 // 服务刚起来时先把探测预热一次（异步，2 秒后），这样第一个观众连进来时
 // wsHevc / backend 判定已经是准的，页面不会因为"探测还没跑"掉到 RTC。
 try { setTimeout(function () { try { h264NvencProbe(true); } catch { } }, 2000); } catch { }
+// 2026-11-24：HEVC 真实能力也一起预热（约 1 秒），否则第一个观众连进来时 wsHevc 还是"探测中"
+try { setTimeout(function () { try { h264HevcEncProbe(); } catch { } }, 2500); } catch { }
 function h264NativeWanted() {
   if (fileExists(join(HERE, 'h264-force-ffmpeg.json'))) return false;   // 测试钩子（2026-11-21 夜）
   if (!H264_ENABLED) return false;
@@ -2878,7 +2939,11 @@ function h264WsHevcCapable() {
   try {
     if (!H264_ENABLED || !HEVC_AVAIL) return false;
     if (h264NativeWanted()) return true;
-    return h264MfCapable();
+    if (h264MfCapable()) return true;
+    // 2026-11-24【关键修复】：ffmpeg 的 hevc_nvenc 也是硬件编码，不能只认自研后端。
+    // 但必须是"真编出过一帧"（HEVC_ENC_OK）—— 否则 GTX 750 这种"列表里有、实际编不了"的机器
+    // 会被告知能 HEVC，然后黑屏重试。所以这里用实测结果，不用 HEVC_AVAIL 的字面能力。
+    return HEVC_ENC_OK === true;
   } catch { return false; }
 }
 // 2026-11-21：为什么在用这个后端（混合显卡/适配器归因）。排障、用户沟通只看这一条。
@@ -12280,6 +12345,20 @@ async function handler(req, res) {
       codecDefault: H264_CODEC_CFG,
       hevcAvailable: !!HEVC_AVAIL,
       hevcWhy: HEVC_WHY,
+      // 2026-11-24【真实 HEVC 编码能力】：null=还没探到；1=真能编；0=编不出来（老显卡）
+      hevcEncOk: (HEVC_ENC_OK === null) ? null : (HEVC_ENC_OK ? 1 : 0),
+      hevcEncWhy: HEVC_ENC_WHY || '',
+      // 2026-11-24：wsHevc=0 时"为什么"—— 以前这一项完全没有，客户截图也看不出原因
+      wsHevcWhy: (function () {
+        try {
+          if (!H264_ENABLED) return '清晰模式未启用';
+          if (!HEVC_AVAIL) return HEVC_WHY || '没有 hevc_nvenc';
+          if (h264NativeWanted() || h264MfCapable()) return '';
+          if (HEVC_ENC_OK === true) return '';
+          if (HEVC_ENC_OK === null) return 'HEVC 编码能力还在探测（约 2 秒）';
+          return 'HEVC 实测编不出帧：' + (HEVC_ENC_WHY || '未知');
+        } catch { return ''; }
+      })(),
       sampleEntry: h264.initInfo ? h264.initInfo.sampleEntry : '',
       codecString: h264.initInfo ? h264.initInfo.codec : '',
       width: H264_W,
@@ -12421,9 +12500,15 @@ async function handler(req, res) {
         add('桌面复制采集', cap.ok, cap.ok ? '可以抓到桌面' : ('失败：' + (humanizeEncoderError(cap.why) || '原因未知')), !cap.ok ? '锁屏/远程桌面/虚拟机/驱动异常时会出现；点亮屏幕或更新显卡驱动后重试' : '');
         add('视频编码器', enc.ok, enc.ok ? ('可以编出帧（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : 'h264_mf') + '）') : ('失败：' + (humanizeEncoderError(enc.why) || '原因未知')), !enc.ok ? '这台电脑的显卡编码器不可用；纯核显机器请更新显卡驱动' : '');
         // 2026-11-23【老显卡可见性】：HEVC 能不能编，客户自己也能看到（GTX 750 这类会显示不可用）
-        add('HEVC 编码能力', !!HEVC_AVAIL,
-          HEVC_AVAIL ? '可用' : ('不可用：' + (HEVC_WHY || '没有 hevc_nvenc')),
-          !HEVC_AVAIL ? '老显卡常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
+        // 2026-11-24【改成真实能力】：HEVC_AVAIL 只是"这个 ffmpeg 编译了 hevc_nvenc"，GTX 750 也会显示可用。
+        // 现在优先拿合成源真编一帧的结果；还没探到才退回旧口径。
+        try { if (HEVC_ENC_OK === null) await h264HevcEncProbe(); } catch { }
+        const _hevcOk = (HEVC_ENC_OK === null) ? !!HEVC_AVAIL : !!HEVC_ENC_OK;
+        const _hevcWhy = (HEVC_ENC_OK === false) ? (HEVC_ENC_WHY || 'hevc_nvenc 实际编不出帧') : (HEVC_WHY || '');
+        add('HEVC 编码能力', _hevcOk,
+          _hevcOk ? (HEVC_ENC_OK === true ? '可用（实测能编出 HEVC 帧）' : '可用')
+            : ('不可用：' + (_hevcWhy || '没有 hevc_nvenc')),
+          !_hevcOk ? '老显卡常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
         add('最近失败原因', !H264_REASON, H264_REASON || '（无）', '');
         add('设备能力等级', DEVICE.level < 2, (DEVICE.name || '') + ' caps=' + JSON.stringify(DEVICE.caps || {}), DEVICE.level >= 2 ? ((DEVICE.notes || [])[0] || '被审查判为不可用') : '');
         // 侧车是否可用：看配置开关 + exe 是否存在（rtc264Status 里没有 enabled 字段，别读它）
@@ -12470,6 +12555,7 @@ async function handler(req, res) {
           ok: true, at: Date.now(), verdict, human, machine,
           adapter: ad, encoderBackend: backend, ffEncoder: H264_ENCODER, mfWhy,
           mfHw: !!H264_MF_HW, hevcAvail: !!HEVC_AVAIL, hevcWhy: HEVC_WHY || '',
+        hevcEncOk: (HEVC_ENC_OK === null) ? null : (HEVC_ENC_OK ? 1 : 0), hevcEncWhy: HEVC_ENC_WHY || '',
           capable: H264_CAPABLE, reason: H264_REASON, reasonRaw: H264_REASON_RAW,
           retryInMs: Math.max(0, H264_DISABLED_UNTIL - Date.now()),
           running: !!h264.proc, codec: H264_CODEC, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,

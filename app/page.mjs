@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-23.30';
+  const PA_PAGE_VER = '2026-11-24.01';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -14384,6 +14384,11 @@ bindImg(img);
             + '  最近帧 ' + Math.round(Number(st.frameAgeMs) || 0) + 'ms');
           P('   丢帧=' + (st.wsDrops || 0) + ' gap=' + (st.wsGaps1 || 0) + ' wsHevc=' + (st.wsHevc | 0) + ' native=' + (st.nativeEncoder ? 1 : 0)
             + ' dual=' + (st.dual ? ((st.dual.w || '?') + 'x' + (st.dual.h || '?')) : '关'));
+          // 2026-11-24：wsHevc=0 时把原因写出来（以前完全没有，客户截图看不出为什么没有 HEVC）
+          try {
+            if (!(st.wsHevc | 0) && st.wsHevcWhy) P('   HEVC 未启用原因 ' + String(st.wsHevcWhy).slice(0, 90));
+            if ((st.hevcEncOk === 0) && st.hevcEncWhy) P('   HEVC 实测编不出帧 ' + String(st.hevcEncWhy).slice(0, 80));
+          } catch (eWH) { }
           // 2026-11-23【IPv6 视角】：这台被控电脑有没有公网 IPv6 —— 决定 "远程时能不能不经 NAT 直连"。
           try {
             const _v6 = String((st && st.ipv6) || '');
@@ -14402,7 +14407,8 @@ bindImg(img);
           P('   ' + (dg.verdict || '?') + '  ' + (dg.human || ''));
           P('   类型=' + (dg.machine || '?') + ' 后端=' + (dg.encoderBackend || '?') + ' 等级=' + ((dg.device && dg.device.name) || '?'));
           var pr = dg.probes || {};
-          P('   采集=' + (pr.capture && pr.capture.ok ? '通过' : '失败') + ' 编码=' + (pr.encode && pr.encode.ok ? '通过' : '失败'));
+          P('   采集=' + (pr.capture && pr.capture.ok ? '通过' : '失败') + ' 编码=' + (pr.encode && pr.encode.ok ? '通过' : '失败')
+            + (pr.encode && pr.encode.ok ? ('（' + (st && st.encKind === 'mf' ? 'h264_mf' : 'h264_nvenc') + '，硬件）') : ''));
           if (dg.reason) P('   上次失败 ' + String(dg.reason).slice(0, 80));
         } else P('   查询失败');
         P('');
@@ -14526,7 +14532,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-23.30';
+export const PAGE_VER = '2026-11-24.01';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
