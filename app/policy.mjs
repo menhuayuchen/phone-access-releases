@@ -8,14 +8,25 @@
 //   · **手动档绝不被强制降档**（要符合人性：用户选了什么就是什么，最多提示风险）；
 //   · **自动档要在当前状态下尽可能发挥这台设备的上限**：不是一刀切压到固定档，
 //     而是「保守起点 + 干净会话逐级抬到设备上限」，链路变差再退一档。
+// 2026-11-24【按实测链路选起点】：现场两端各走一个中继（东京 78ms + 纽伦堡 224ms），
+// 往返 500~800ms、后来涨到 1446/6235ms —— 这种链路按 1920x30 起都是灾难。
+// 所以阶梯**从 720p@20/2M 起**，起点由 RTT 决定，跑干净了再往上抬。
 export const RELAY_AUTO_LADDER = [
-  { w: 1920, fps: 30 },
-  { w: 2048, fps: 30 },
-  { w: 2304, fps: 60 },
-  { w: 2560, fps: 60 },
+  { w: 1280, fps: 20, kbps: 2000 },   // 极远中继（RTT>600ms）或反复拥塞
+  { w: 1600, fps: 24, kbps: 4000 },   // RTT 300~600ms
+  { w: 1920, fps: 30, kbps: 8000 },   // 正常中继
+  { w: 2304, fps: 60, kbps: 8000 },
+  { w: 2560, fps: 60, kbps: 8000 },
 ];
 
-// 中继自动档的码率起步上限（8M）。ABR 仍可在此之下双向自适应；抬档靠阶梯，不靠放开码率。
+export function relayStartTier(rttMs) {
+  const r = Number(rttMs) || 0;
+  if (r > 600) return 0;
+  if (r > 300) return 1;
+  return 2;
+}
+
+// 中继自动档的码率上限（8M）。ABR 仍可在此之下双向自适应；抬档靠阶梯，不靠放开码率。
 export const RELAY_CAP_KBPS = 8000;
 
 export const MANUAL_LINK_HINT =
@@ -95,6 +106,7 @@ export function decide(ctx) {
 
   const s = ladderStep(tier);
   let w = s.w, fps = s.fps;
+  const tierKbps = Math.max(1000, Number(s.kbps) || RELAY_CAP_KBPS);
   if (devCap.w > 0) w = Math.min(w, devCap.w);
   if (devCap.fps > 0) fps = Math.min(fps, devCap.fps);
   why.push('中继链路：自动档按阶梯第 ' + (tier + 1) + '/' + RELAY_AUTO_LADDER.length + ' 级起步（干净会话会自动往上抬）');
@@ -102,7 +114,7 @@ export function decide(ctx) {
   // 2026-11-24【实测修正】：码率必须给一个起步上限。之前写 0（交给 ABR）→ 编码器按配置 80Mbps 起，
   // 一帧能到 137KB，单帧上限形同虚设（真机实测 maxFrameBytes=140KB）。中继上 8Mbps 起步，
   // ABR 仍可在其下双向自适应；抬档靠阶梯，不靠"放开码率"。
-  let kbps = RELAY_CAP_KBPS;
+  let kbps = tierKbps;
   if (devCap.kbps > 0) kbps = Math.min(kbps, devCap.kbps);
   why.push('码率起步上限 ' + Math.round(kbps / 1000) + 'M（ABR 仍可在此之下自适应）');
   return { mode, link, tier, enforce: true, caps: { w, fps, kbps }, hint: '', why };

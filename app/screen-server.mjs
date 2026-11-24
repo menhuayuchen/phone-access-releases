@@ -1,5 +1,5 @@
 import { PAGE, PAGE_VER } from './page.mjs';
-import { decide as policyDecide, nextTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
+import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
 import os from 'node:os';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
@@ -369,15 +369,18 @@ function peerLinkRefresh() {
 // 返回 null = 不干预（手动档 / 直连 / 还没探到）；返回对象 = 自动档在中继上的**起步**上限
 function relayAutoCap() {
   try {
+    // 2026-11-24：起点由**实测 RTT** 决定（远中继直接 720p@20/2M），跑干净了再由阶梯往上抬。
+    const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0;
+    const _tier = Math.max(AUTO_TIER, relayStartTier(_rtt));
     const d = policyDecide({
       mode: H264_MODE_AUTO ? 'auto' : 'manual',
       link: PEER_LINK.kind || 'unknown',
-      tier: AUTO_TIER,
+      tier: _tier,
       devCap: (DEVICE && DEVICE.caps) || null,
       verifyOnly: POLICY_VERIFY,
     });
     if (!d || !d.enforce || !d.caps) return null;
-    return { w: d.caps.w, fps: d.caps.fps, kbps: Number(d.caps.kbps) || 0, relay: PEER_LINK.relay || '', tier: d.tier };
+    return { w: d.caps.w, fps: d.caps.fps, kbps: Number(d.caps.kbps) || 0, relay: PEER_LINK.relay || '', tier: d.tier, rtt: _rtt };
   } catch { return null; }
 }
 // 每 30 秒自己刷一次（异步 execFile + 6 秒超时，绝不阻塞请求路径）；先等 8 秒，避开启动时的探针争抢
@@ -1920,7 +1923,13 @@ function h264SendFrame(ws, tsUs, key, data) {
   // 2026-11-22 深夜（实测抓到）：暂停判定原来放在下面的 else-if 里，一旦进入 __gap（等关键帧）
   // 就永远执行不到 → 客户端不读时 buffer 会一路涨到 19MB、丢 2.6 万帧，ABR 也被拖死。
   // 现在**先**检查"缓冲持续超阈值"，不论是否在等关键帧。
+  // 2026-11-24【止损·决定性】缓冲一超阈值就**立即停止写入本帧**。
+  // 原来要等 1500ms 才判暂停，那 1.5 秒里 8Mbps 链路会再灌进 ~1.5MB ——
+  // 现场就是 100KB → 9.5MB，然后手机端缓冲爆掉主动断开、再重连 → switch-to-h264 刷几十次。
+  // 「暂停 + 冻结 ABR」仍保留 1.5s 判定（区分网络抖动与真暂停），但**写不进去就不写**。
   if (!ws.__paused && ws.bufferedAmount > h264WsHighNow()) {
+    h264WsDropCount++;
+    ws.__dropN = (ws.__dropN | 0) + 1;
     if (!ws.__gapAt) ws.__gapAt = Date.now();
     if (Date.now() - ws.__gapAt > 1500) {
       ws.__paused = true;
@@ -1931,15 +1940,15 @@ function h264SendFrame(ws, tsUs, key, data) {
           + (Date.now() - ws.__gapAt) + 'ms，client=' + String(ws.__cid || '-').slice(0, 12) + '）'
           + ' → 停止发送、冻结自适应');
       } catch { }
-      return;
     }
+    return;   // 本帧丢弃（不发、不排队）；恢复时靠 h264WsNeedKey 补关键帧
   }
-  // 2026-11-22：死客户端硬保护：缓冲 >8MB 持续 5 秒 → 踢掉，让客户端重连（避免 19MB 堆积）
+  // 2026-11-22：死客户端硬保护。2026-11-24：阈值 8MB→2MB、持续 5s→2s（9.5MB 那种堆积必须更早掐断）
   try {
-    if (ws.bufferedAmount > 8 * 1024 * 1024) {
+    if (ws.bufferedAmount > 2 * 1024 * 1024) {
       if (!ws.__kickAt) ws.__kickAt = Date.now();
-      else if (Date.now() - ws.__kickAt > 5000) {
-        console.log('h264: 客户端缓冲 ' + Math.round(ws.bufferedAmount / 1024) + 'KB 持续 5s → 断开重连（client=' + String(ws.__cid || '-').slice(0, 12) + '）');
+      else if (Date.now() - ws.__kickAt > 2000) {
+        console.log('h264: 客户端缓冲 ' + Math.round(ws.bufferedAmount / 1024) + 'KB 持续 2s → 断开重连（client=' + String(ws.__cid || '-').slice(0, 12) + '）');
         try { ws.terminate(); } catch { }
         return;
       }
@@ -3158,6 +3167,13 @@ function h264MfCapable() {
 function h264WsHevcCapable() {
   try {
     if (!H264_ENABLED || !HEVC_AVAIL) return false;
+    // 2026-11-24【远中继先保低延迟】：现场两端各走一个中继（东京 78ms + 纽伦堡 224ms），
+    // 往返 500~800ms；这种链路上要 HEVC 会先黑 5~6 秒（等 RTP/init 超时）再退回 H.264，
+    // 而且退回后编码器还在按 8Mbps 推 → 发送缓冲爆掉。全自动档下干脆不主动要 HEVC。
+    try {
+      const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0;
+      if (H264_MODE_AUTO && PEER_LINK.kind === 'relay' && _rtt > 600) return false;
+    } catch { }
     if (h264NativeWanted()) return true;
     if (h264MfCapable()) return true;
     // 2026-11-24【关键修复】：ffmpeg 的 hevc_nvenc 也是硬件编码，不能只认自研后端。
@@ -12671,9 +12687,17 @@ async function handler(req, res) {
       hevcEncOk: (HEVC_ENC_OK === null) ? null : (HEVC_ENC_OK ? 1 : 0),
       hevcEncWhy: HEVC_ENC_WHY || '',
       // 2026-11-24：wsHevc=0 时"为什么"—— 以前这一项完全没有，客户截图也看不出原因
-      wsHevcWhy: (function () {        try {
+      wsHevcWhy: (function () {
+        try {
           if (!H264_ENABLED) return '清晰模式未启用';
           if (!HEVC_AVAIL) return HEVC_WHY || '没有 hevc_nvenc';
+          // 2026-11-24：远中继（RTT>600ms）全自动档不主动要 HEVC —— 否则每次都要黑 5~6 秒再退回
+          try {
+            const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0;
+            if (H264_MODE_AUTO && PEER_LINK.kind === 'relay' && _rtt > 600) {
+              return '远中继（RTT ' + Math.round(_rtt) + 'ms）：先保低延迟，不主动切 HEVC';
+            }
+          } catch { }
           if (h264NativeWanted() || h264MfCapable()) return '';
           if (HEVC_ENC_OK === true) return '';
           if (HEVC_ENC_OK === null) return 'HEVC 编码能力还在探测（约 2 秒）';
