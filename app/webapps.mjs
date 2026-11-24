@@ -256,73 +256,87 @@ function upstreamHeaders(req, app) {
 }
 
 export function proxyHttp(req, res, app) {
-  // 并发上限：一个卡死的上游不许把主服务拖垮
   const cur = ACTIVE.get(app.id) || 0;
   if (cur >= MAX_CONC) {
-    try {
-      res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-      res.end('这个应用同时请求太多（最多 ' + MAX_CONC + ' 条），稍等再试。');
-    } catch { }
+    try { res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end('这个应用同时请求太多（最多 ' + MAX_CONC + ' 条），稍等再试。'); } catch { }
     return;
   }
   ACTIVE.set(app.id, cur + 1);
   let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    ACTIVE.set(app.id, Math.max(0, (ACTIVE.get(app.id) || 1) - 1));
-  };
+  const release = () => { if (released) return; released = true; ACTIVE.set(app.id, Math.max(0, (ACTIVE.get(app.id) || 1) - 1)); };
   try { res.on('close', release); res.on('finish', release); } catch { }
 
   let done = false;
   const fail = (code, msg) => {
-    if (done) return;
-    done = true;
-    try {
-      if (!res.headersSent) res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(msg);
-    } catch { }
+    if (done) return; done = true;
+    try { if (!res.headersSent) res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(msg); } catch { }
   };
-  let _hasAuth = false;
-  try { _hasAuth = /(^|;\\s*)[A-Za-z0-9_-]*auth[A-Za-z0-9_-]*=/i.test(String(req.headers.cookie || '')); } catch { }
-  const upPath = upstreamPath(req.url, app, _hasAuth);
-  if (upPath === null) return fail(400, '非法路径');
-  const up = http.request({
-    host: '127.0.0.1', port: app.port, method: req.method,
-    path: upPath, headers: upstreamHeaders(req, app),
-  });
-  up.setTimeout(20000, () => { try { up.destroy(); } catch { } fail(504, '上游超时（应用没响应）'); });
-  up.on('response', (r) => {
-    if (done) { try { r.resume(); } catch { } return; }
-    done = true;
-    const h = {};
-    for (const k of Object.keys(r.headers || {})) {
-      const lk = k.toLowerCase();
-      if (lk === 'connection' || lk === 'transfer-encoding' || lk === 'keep-alive') continue;
-      if (lk === 'set-cookie') { h[k] = rewriteSetCookie(r.headers[k], app.id); continue; }
-      if (lk === 'location') { h[k] = rewriteLocation(r.headers[k], app); continue; }
-      // 2026-11-24【真机问题：几乎都打不开】上游普遍带 x-frame-options: DENY /
-      // CSP frame-ancestors（如 Sunshine 的网页面板）→ 被我们的返回条包装页 iframe 挡住。
-      // 这里剥掉"禁止被嵌入"这一条（其它安全头保留），这样包装页才能显示它。
-      if (lk === 'x-frame-options') continue;
-      if (lk === 'content-security-policy') {
-        let csp = String(r.headers[k] || '');
-        csp = csp.replace(/frame-ancestors[^;]*;?/ig, '').trim();
-        if (csp) h[k] = csp;
-        continue;
-      }
-      h[k] = r.headers[k];
-    }
-    try { res.writeHead(r.statusCode || 502, h); } catch { try { res.destroy(); } catch { } return; }
-    r.pipe(res);
-    r.on('error', () => { try { res.destroy(); } catch { } });
-  });
-  up.on('error', (e) => fail(502, '上游不可达（127.0.0.1:' + app.port + '）：' + ((e && e.code) || 'error')));
-  req.on('error', () => { try { up.destroy(); } catch { } });
-  req.pipe(up);
-  try { res.on('close', () => { try { if (!up.destroyed) up.destroy(); } catch { } }); } catch { }
-}
+  const hasAuth = (() => { try { return /(^|;\s*)[A-Za-z0-9_-]*auth[A-Za-z0-9_-]*=/i.test(String(req.headers.cookie || '')); } catch { return false; } })();
+  const tokenInUrl = (() => { try { const q = String(req.url || '').split('?')[1] || ''; return /(^|&)token=/.test(q); } catch { return false; } })();
 
+  const send = (pathOverride, stripAuth) => {
+    const p = pathOverride || upstreamPath(req.url, app, hasAuth);
+    if (p === null) { fail(400, '非法路径'); return; }
+    const headers = upstreamHeaders(req, app);
+    if (stripAuth) {
+      // 2026-11-24：带 token 重试时**不把旧 cookie 发给上游**，让上游重新发一份有效 cookie
+      try {
+        const ck = String(headers.cookie || '').split(';').map((s) => s.trim()).filter((s) => s && !/auth/i.test(s.split('=')[0] || ''));
+        if (ck.length) headers.cookie = ck.join('; '); else delete headers.cookie;
+      } catch { }
+    }
+    return headers && p ? { p, headers } : null;
+  };
+
+  const request = (p, headers, isRetry) => {
+    const up = http.request({ host: '127.0.0.1', port: app.port, method: req.method, path: p, headers });
+    up.setTimeout(20000, () => { try { up.destroy(); } catch { } if (!isRetry) fail(504, '上游超时（应用没响应）'); });
+    up.on('response', (r) => {
+      // 2026-11-24【配对页/登录态过期】：上游 401 且我们有 token →
+      // 用"清掉旧 auth cookie + 补 token"重试一次。这就是手机端一直显示
+      // "Connect to this Host" 的根治办法（不需要用户点重登/清缓存）。
+      if (!isRetry && r.statusCode === 401 && app.qs) {
+        try { r.resume(); } catch { }
+        const tokenPath = (() => { try { const base = upstreamPath(req.url, app, true) || '/'; const q = String(app.qs).startsWith('token=') ? String(app.qs) : ('token=' + String(app.qs)); return base + (base.indexOf('?') >= 0 ? '&' : '?') + q; } catch { return null; } })();
+        if (tokenPath) {
+          const h2 = upstreamHeaders(req, app);
+          try {
+            const ck = String(h2.cookie || '').split(';').map((s) => s.trim()).filter((s) => s && !/auth/i.test(s.split('=')[0] || ''));
+            if (ck.length) h2.cookie = ck.join('; '); else delete h2.cookie;
+          } catch { }
+          request(tokenPath, h2, true);
+          return;
+        }
+      }
+      if (done) { try { r.resume(); } catch { } return; }
+      done = true;
+      const h = {};
+      for (const k of Object.keys(r.headers || {})) {
+        const lk = k.toLowerCase();
+        if (lk === 'connection' || lk === 'transfer-encoding' || lk === 'keep-alive') continue;
+        if (lk === 'set-cookie') { h[k] = rewriteSetCookie(r.headers[k], app.id); continue; }
+        if (lk === 'location') { h[k] = rewriteLocation(r.headers[k], app); continue; }
+        if (lk === 'x-frame-options') continue;
+        if (lk === 'content-security-policy') {
+          let csp = String(r.headers[k] || '').replace(/frame-ancestors[^;]*;?/ig, '').trim();
+          if (csp) h[k] = csp;
+          continue;
+        }
+        h[k] = r.headers[k];
+      }
+      try { res.writeHead(r.statusCode || 502, h); } catch { try { res.destroy(); } catch { } return; }
+      r.pipe(res);
+      r.on('error', () => { try { res.destroy(); } catch { } });
+    });
+    up.on('error', (e) => { if (!isRetry) fail(502, '上游不可达（127.0.0.1:' + app.port + '）：' + ((e && e.code) || 'error')); });
+    req.on('error', () => { try { up.destroy(); } catch { } });
+    req.pipe(up);
+    try { res.on('close', () => { try { if (!up.destroyed) up.destroy(); } catch { } }); } catch { }
+  };
+
+  const first = send(null, false);
+  if (first) request(first.p, first.headers, false);
+}
 // WebSocket 升级透传（很多 Web 应用/控制台靠 WS 推送）
 export function proxyUpgrade(req, socket, head, app) {
   const headers = upstreamHeaders(req, app);
