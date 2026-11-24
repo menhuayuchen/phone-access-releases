@@ -1,7 +1,7 @@
 import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
 import os from 'node:os';
-import { initWebApps, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl } from './webapps.mjs';
+import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl } from './webapps.mjs';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
 //
@@ -42,7 +42,10 @@ import sharp from 'sharp';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // 2026-11-24：网页应用门户（用户自由添加本机 Web 服务，反代到 /app/<id>/）
-try { initWebApps(HERE); } catch { }
+try { initWebApps(HERE); startStatusLoop(); } catch { }
+// 2026-11-24：网页应用功能开关（screen.webApps.enabled）。关掉 = 整条路由 404、UI 显示已关闭。
+let WEBAPPS_ON = true;
+try { const _waCfg = ((cfg && cfg.screen) || {}).webApps || {}; WEBAPPS_ON = (_waCfg.enabled !== false); } catch { }
 
 import { createRtc } from './rtc.mjs';
 import wrtcNs from '@roamhq/wrtc';
@@ -9181,6 +9184,11 @@ async function handler(req, res) {
   // 目标主机写死 127.0.0.1，端口来自用户自己添加的记录 → 不会变成任意跳板。
   try {
     if (url.pathname === '/app' || url.pathname.indexOf('/app/') === 0) {
+      if (!WEBAPPS_ON) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('网页应用功能已关闭（设置里可重新打开）。');
+        return;
+      }
       const _appId = appIdFromUrl(url.pathname + (url.search || ''));
       const _app = _appId ? findWebApp(_appId) : null;
       if (!_app) {
@@ -9228,9 +9236,10 @@ async function handler(req, res) {
           res.end(JSON.stringify(obj));
         } catch { }
       };
+      if (!WEBAPPS_ON) return jreply({ ok: true, enabled: false, apps: [], max: 12, note: '网页应用功能已关闭（screen.webApps.enabled=false）' });
       if (url.pathname === '/webapps' && req.method === 'GET') {
         const apps = listWebApps();
-        return jreply({ ok: true, apps, max: 12 });
+        return jreply({ ok: true, enabled: true, apps, max: 12 });
       }
       if (req.method === 'POST') {
         let body = '';

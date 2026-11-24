@@ -618,6 +618,7 @@ body.ha-right #paHandle {
     <button id="srcBtn" title="播放来源：全部屏幕（点这里切换屏幕/窗口）">播放来源</button>
     <button id="deskBtn" title="最小化所有窗口，露出桌面">桌面</button>
     <button id="cmdBtn">命令</button>
+   <button id="paApps" title="网页应用：把电脑上的网页服务加到手机里">应用</button>
     <!-- 2026-11-21：游戏适配 —— 相对鼠标（3D 视角）。开启后拖动=转动视角（走真光标的相对位移），
          点=左键、长按=右键、两指=滚轮；这条路径**不使用**页面自绘的虚拟光标。 -->
     <button id="gmBtn" title="游戏鼠标：拖动=转视角（真光标相对位移），点=左键，长按=右键">游戏鼠标</button>
@@ -726,7 +727,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.12';
+  const PA_PAGE_VER = '2026-11-24.13';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -9586,8 +9587,12 @@ bindImg(img);
     function msg(t, c) { if (msgEl) { msgEl.textContent = t || ''; msgEl.style.color = c || '#868c96'; } }
     function row(a) {
       var st = a.enabled ? '' : '<span style="color:#e0a03a">（已停用）</span>';
+      var online = a.online && a.online.online;
+      var dot = (online === true) ? '#6bbf7a' : (online === false ? '#c05555' : '#6b7079');
+      var dotTitle = (online === true) ? '在线' : (online === false ? '离线' : '未知');
       return '<div style="display:flex;gap:8px;align-items:center;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.045)">'
         + '<div style="flex:1;min-width:0"><div style="font-size:13.5px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+        + '<span title="' + dotTitle + '" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + dot + ';margin-right:6px;vertical-align:middle"></span>'
         + escHtml(a.name) + ' ' + st + '</div>'
         + '<div style="font-size:11.5px;color:#6b7079">127.0.0.1:' + a.port + ' · /app/' + escHtml(a.id) + '/</div></div>'
         + '<button data-wa="open" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">打开</button>'
@@ -9657,6 +9662,14 @@ bindImg(img);
     });
     load();
   }
+  // 更多菜单里的「应用」入口：直接打开同一套网页应用面板（不用再进设置两层）
+  window.paOpenApps = function () {
+    try {
+      var box = openSheet('网页应用', webAppsInner(), 'waClose');
+      try { webAppsBind(box); } catch (e) { }
+      return true;
+    } catch (e) { return false; }
+  };
   function setKv(k, v) {
     return '<div style="display:flex;gap:12px;padding:4px 0">'
       + '<div style="color:#868c96;font-size:13px;min-width:74px;flex-shrink:0">' + escHtml(k) + '</div>'
@@ -14258,6 +14271,15 @@ bindImg(img);
     var more = document.getElementById('moreBtn');
     var sheet = document.getElementById('paSheet');
     if (!more || !sheet) return;
+    // 2026-11-24：更多菜单里的「应用」→ 打开网页应用面板（和设置里同一套）
+    try {
+      var appsBtn = document.getElementById('paApps');
+      if (appsBtn) appsBtn.addEventListener('click', function (e) {
+        try { e.preventDefault(); e.stopPropagation(); } catch (er) { }
+        try { setOpen(false); } catch (er2) { }
+        try { if (window.paOpenApps) window.paOpenApps(); } catch (er3) { }
+      });
+    } catch (er4) { }
     function setOpen(on) {
       sheet.classList.toggle('on', on);
       more.classList.toggle('on', on);
@@ -14767,7 +14789,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.12';
+export const PAGE_VER = '2026-11-24.13';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

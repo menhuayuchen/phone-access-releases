@@ -21,6 +21,14 @@ import net from 'node:net';
 const FILE_NAME = 'webapps.json';
 const PREFIX = '/app/';
 const MAX_APPS = 12;
+// 2026-11-24【逻辑检查发现】：用户如果把自己的端口填成轻屏自己的端口，就形成"自己代理自己"的死循环。
+// 这些端口一律拒绝（8660 主服务 / 8650 自用控制台 / 8443 serve 备用 / 443 / 80）。
+const RESERVED_PORTS = new Set([80, 443, 8443, 8650, 8660]);
+// 每个应用最多同时 6 条代理连接：一个卡死的上游不许把主服务拖垮
+const MAX_CONC = 6;
+const ACTIVE = new Map();       // id -> 当前并发
+const STATUS = new Map();       // id -> { online, at }
+let statusTimer = null;
 
 let FILE = '';
 let APPS = [];      // 内部结构：{ id, name, port, enabled, addedAt }
@@ -56,23 +64,54 @@ function save() {
   try { writeFileSync(FILE, JSON.stringify({ version: 1, apps: APPS.map(pub) }, null, 2), 'utf8'); } catch { }
 }
 
-export function listWebApps() { return APPS.map(pub); }
+export function listWebApps() { return APPS.map((a) => ({ ...pub(a), online: onlineOf(a.id) })); }
+
+export function onlineOf(id) {
+  const s = STATUS.get(String(id || ''));
+  return s ? { online: s.online, at: s.at } : { online: null, at: 0 };
+}
+
+// 轻量可达性巡检：**只读 TCP，不启停别人的程序**（项目铁律：别人的软件只能读，不能启停）
+export function startStatusLoop() {
+  if (statusTimer) return;
+  const tick = async () => {
+    try {
+      for (const a of APPS) {
+        const ok = await probeWebApp(a.port, 800);
+        STATUS.set(a.id, { online: !!ok, at: Date.now() });
+      }
+    } catch { }
+  };
+  try { setTimeout(tick, 1500).unref?.(); } catch { }
+  try { statusTimer = setInterval(tick, 30000); statusTimer.unref?.(); } catch { statusTimer = null; }
+}
 
 export function webAppCount() { return APPS.length; }
 
 export function addWebApp(name, port) {
   const nm = cleanName(name);
   if (!nm) return { ok: false, error: '名称不能为空' };
-  if (!validPort(port)) return { ok: false, error: '端口要在 1024~65535 之间' };
+  // 2026-11-24【更好操作】：允许直接粘贴 "http://127.0.0.1:8080/xxx" 或 "127.0.0.1:8080"
+  let p = port;
+  if (typeof p === 'string' && /:\/\//.test(p)) {
+    try { p = new URL(p).port || new URL(p).protocol.replace(':', '') === 'https' ? new URL(p).port : p; } catch { p = ''; }
+    if (!p) { try { p = String(new URL(String(port)).port); } catch { } }
+  } else if (typeof p === 'string' && p.indexOf(':') > 0) {
+    p = p.slice(p.lastIndexOf(':') + 1);
+  }
+  p = Number(String(p).replace(/[^0-9]/g, ''));
+  if (!validPort(p)) return { ok: false, error: '端口要在 1024~65535 之间' };
+  if (RESERVED_PORTS.has(p)) return { ok: false, error: '端口 ' + p + ' 是轻屏自己在用的，换一个' };
   if (APPS.length >= MAX_APPS) return { ok: false, error: '最多 ' + MAX_APPS + ' 个网页应用' };
-  const exists = APPS.find((a) => Number(a.port) === Number(port));
+  const exists = APPS.find((a) => Number(a.port) === p);
   if (exists) return { ok: false, error: '这个端口已经添加过了（' + exists.name + '）' };
-  let id = 'port-' + Number(port);
+  let id = 'port-' + p;
   let n = 2;
-  while (APPS.some((a) => a.id === id)) { id = 'port-' + Number(port) + '-' + (n++); }
-  const app = { id, name: nm, port: Number(port), enabled: true, addedAt: Date.now() };
+  while (APPS.some((a) => a.id === id)) { id = 'port-' + p + '-' + (n++); }
+  const app = { id, name: nm, port: p, enabled: true, addedAt: Date.now() };
   APPS.push(app);
   save();
+  STATUS.delete(id);
   return { ok: true, app: pub(app) };
 }
 
@@ -112,6 +151,45 @@ export function probeWebApp(port, timeoutMs) {
 }
 
 // ---------- 反向代理 -------------------------------------------------------
+// 2026-11-24【隔离】Cookie 统一改写到 /app/<id>/ 下：两个应用都是同一个域名，
+// 不隔离的话 A 的登录态会被 B 收到（"各个应用之间要分开"的核心）。
+function rewriteSetCookie(v, id) {
+  const one = (raw) => {
+    let s = String(raw || '');
+    s = s.replace(/;\s*domain=[^;]*/ig, '');
+    if (/;\s*path=/i.test(s)) s = s.replace(/;\s*path=[^;]*/ig, '; Path=/app/' + id + '/');
+    else s += '; Path=/app/' + id + '/';
+    return s;
+  };
+  return Array.isArray(v) ? v.map(one) : one(v);
+}
+// 2026-11-24【隔离】应用把用户重定向到 /login 时不能跳回根目录，否则整个页面白屏/串到别的应用
+function rewriteLocation(v, app) {
+  const pref = '/app/' + app.id;
+  const s = String(v || '');
+  try {
+    const u = new URL(s);
+    if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') return pref + (u.pathname || '/') + (u.search || '');
+    return s;
+  } catch { }
+  if (s[0] === '/' && s.indexOf(pref + '/') !== 0 && s !== pref) return pref + s;
+  return s;
+}
+// 路径穿越：/app/x/../../secret → 拒绝（返回 null），不做"猜一个安全路径"这种模糊处理
+function safeRestPath(rest) {
+  const segs = String(rest || '/').split('/');
+  const out = [];
+  for (const raw of segs) {
+    if (!raw || raw === '.') continue;
+    // 编码过的 .. 也要拦（%2e%2e / %2E%2E）：只看原文会被绕过
+    let dec = raw;
+    try { dec = decodeURIComponent(raw); } catch { return null; }
+    if (dec === '..') { if (out.length) out.pop(); else return null; continue; }
+    if (dec === '.') continue;
+    out.push(raw);
+  }
+  return '/' + out.join('/');
+}
 function upstreamPath(reqUrl, app) {
   const u = String(reqUrl || '/');
   const q = u.indexOf('?');
@@ -119,9 +197,9 @@ function upstreamPath(reqUrl, app) {
   const qs = q >= 0 ? u.slice(q) : '';
   const pref = PREFIX + app.id;
   let rest = p.indexOf(pref) === 0 ? p.slice(pref.length) : p.slice(PREFIX.length);
-  if (!rest) rest = '/';
-  if (rest[0] !== '/') rest = '/' + rest;
-  return rest + qs;
+  const safe = safeRestPath(rest || '/');
+  if (safe === null) return null;
+  return (safe === '/' ? '/' : safe) + qs;
 }
 
 function upstreamHeaders(req, app) {
@@ -140,6 +218,24 @@ function upstreamHeaders(req, app) {
 }
 
 export function proxyHttp(req, res, app) {
+  // 并发上限：一个卡死的上游不许把主服务拖垮
+  const cur = ACTIVE.get(app.id) || 0;
+  if (cur >= MAX_CONC) {
+    try {
+      res.writeHead(429, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('这个应用同时请求太多（最多 ' + MAX_CONC + ' 条），稍等再试。');
+    } catch { }
+    return;
+  }
+  ACTIVE.set(app.id, cur + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    ACTIVE.set(app.id, Math.max(0, (ACTIVE.get(app.id) || 1) - 1));
+  };
+  try { res.on('close', release); res.on('finish', release); } catch { }
+
   let done = false;
   const fail = (code, msg) => {
     if (done) return;
@@ -149,9 +245,11 @@ export function proxyHttp(req, res, app) {
       res.end(msg);
     } catch { }
   };
+  const upPath = upstreamPath(req.url, app);
+  if (upPath === null) return fail(400, '非法路径');
   const up = http.request({
     host: '127.0.0.1', port: app.port, method: req.method,
-    path: upstreamPath(req.url, app), headers: upstreamHeaders(req, app),
+    path: upPath, headers: upstreamHeaders(req, app),
   });
   up.setTimeout(20000, () => { try { up.destroy(); } catch { } fail(504, '上游超时（应用没响应）'); });
   up.on('response', (r) => {
@@ -161,6 +259,8 @@ export function proxyHttp(req, res, app) {
     for (const k of Object.keys(r.headers || {})) {
       const lk = k.toLowerCase();
       if (lk === 'connection' || lk === 'transfer-encoding' || lk === 'keep-alive') continue;
+      if (lk === 'set-cookie') { h[k] = rewriteSetCookie(r.headers[k], app.id); continue; }
+      if (lk === 'location') { h[k] = rewriteLocation(r.headers[k], app); continue; }
       h[k] = r.headers[k];
     }
     try { res.writeHead(r.statusCode || 502, h); } catch { try { res.destroy(); } catch { } return; }
@@ -178,9 +278,11 @@ export function proxyUpgrade(req, socket, head, app) {
   const headers = upstreamHeaders(req, app);
   headers.connection = 'Upgrade';
   headers.upgrade = String((req.headers && req.headers.upgrade) || 'websocket');
+  const upPath = upstreamPath(req.url, app);
+  if (upPath === null) { try { socket.destroy(); } catch { } return; }
   const up = http.request({
     host: '127.0.0.1', port: app.port, method: req.method || 'GET',
-    path: upstreamPath(req.url, app), headers,
+    path: upPath, headers,
   });
   up.setTimeout(20000, () => { try { up.destroy(); } catch { } try { socket.destroy(); } catch { } });
   up.on('upgrade', (upRes, upSocket, upHead) => {
