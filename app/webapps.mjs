@@ -382,7 +382,7 @@ export async function scanLocalWebApps(force) {
   await Promise.all(todo.map(async (port) => {
     const r = await httpTitle(port, 700);
     if (!r.ok) return;
-    found.push({ port, name: r.title || ('网页服务 :' + port), title: r.title || '' });
+    found.push({ port, name: r.title || '网页服务', title: r.title || '' });
   }));
   found.sort((a, b) => a.port - b.port);
   SCAN_CACHE = { at: now, found };

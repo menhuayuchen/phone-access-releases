@@ -727,7 +727,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.15';
+  const PA_PAGE_VER = '2026-11-24.16';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -9570,7 +9570,7 @@ bindImg(img);
     // 2026-11-24【小白友好】：不再让人先想"端口"。先自动列出这台电脑上正在跑的网页，点「添加」即可；
     // 手动填端口收进"知道端口时"的折叠区。
     var h = '<div style="font-size:12px;color:#5F666F;line-height:1.6;margin-bottom:10px">'
-      + '这台电脑上正在运行的网页，会显示在下面。点「添加」就能在手机上一键打开。<br>'
+      + '这台电脑上正在运行的网页会列在下面，点「＋」就能加到手机。<br>'
       + '入口只在 Tailscale 网络内有效，别人扫不到。</div>'
       + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'
       + '<div style="font-size:13px;color:#C6CCD4;flex:1">检测到的网页服务</div>'
@@ -9600,15 +9600,20 @@ bindImg(img);
       var online = a.online && a.online.online;
       var dot = (online === true) ? '#6bbf7a' : (online === false ? '#c05555' : '#6b7079');
       var dotTitle = (online === true) ? '在线' : (online === false ? '离线' : '未知');
-      return '<div style="display:flex;gap:8px;align-items:center;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.045)">'
-        + '<div style="flex:1;min-width:0"><div style="font-size:13.5px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
-        + '<span title="' + dotTitle + '" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + dot + ';margin-right:6px;vertical-align:middle"></span>'
-        + escHtml(a.name) + ' ' + st + '</div>'
-        + '<div style="font-size:11.5px;color:#6b7079">127.0.0.1:' + a.port + ' · /app/' + escHtml(a.id) + '/</div></div>'
-        + '<button data-wa="open" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">打开</button>'
-        + '<button data-wa="toggle" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">' + (a.enabled ? '停用' : '启用') + '</button>'
-        + '<button data-wa="del" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8a0a0;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">删除</button>'
-        + '</div>';
+      // 2026-11-24【紧凑】已添加：一行「状态点 + 名字 :端口 + 打开 + ⋯」，停用/删除收进 ⋯ 里
+      var sid = escHtml(a.id);
+      return '<div style="padding:5px 0">'
+        + '<div style="display:flex;gap:6px;align-items:center">'
+        + '<span title="' + dotTitle + '" style="flex:0 0 7px;height:7px;border-radius:50%;background:' + dot + '"></span>'
+        + '<div style="flex:1;min-width:0;font-size:13px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+        + escHtml(a.name) + ' <span style="color:#6b7079;font-size:11px">:' + a.port + '</span>' + st + '</div>'
+        + '<button data-wa="open" data-id="' + sid + '" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:5px 10px;font:inherit;font-size:12.5px">打开</button>'
+        + '<button data-wa="more" data-id="' + sid + '" style="background:#2a2d36;color:#C6CCD4;border:1px solid #3a3e4a;border-radius:8px;padding:5px 8px;font:inherit;font-size:12.5px">⋯</button>'
+        + '</div>'
+        + '<div id="wam-' + sid + '" style="display:none;gap:6px;margin:5px 0 0 13px">'
+        + '<button data-wa="toggle" data-id="' + sid + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:7px;padding:4px 10px;font:inherit;font-size:12px">' + (a.enabled ? '停用' : '启用') + '</button>'
+        + '<button data-wa="del" data-id="' + sid + '" style="background:#2a2d36;color:#e8a0a0;border:1px solid #3a3e4a;border-radius:7px;padding:4px 10px;font:inherit;font-size:12px">删除</button>'
+        + '</div></div>';
     }
     function render(apps) {
       if (!listEl) return;
@@ -9640,13 +9645,18 @@ bindImg(img);
     function renderFound(found) {
       if (!foundEl) return;
       if (!found || !found.length) { foundEl.innerHTML = '没检测到没添加过的网页服务。若你确定有，用下面的「手动添加」。'; return; }
-      foundEl.innerHTML = found.map(function (f) {
-        return '<div style="display:flex;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.045)">'
-          + '<div style="flex:1;min-width:0;font-size:13px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
-          + escHtml(f.name || ('网页服务 :' + f.port)) + ' <span style="color:#6b7079;font-size:11.5px">:' + f.port + '</span></div>'
-          + '<button data-waf="' + f.port + '" data-name="' + escHtml(f.name || '') + '" style="background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:inherit">添加</button>'
-          + '</div>';
-      }).join('');
+      // 2026-11-24【紧凑】检测结果改成横向胶囊：一条只占一小块，不占整行、不用滑半天
+      foundEl.innerHTML = '<div style="display:flex;flex-wrap:wrap;gap:6px">'
+        + found.map(function (f) {
+          var nm = String(f.name || '网页服务');
+          return '<span style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:4px 4px 4px 9px;'
+            + 'background:#1c2028;border:1px solid #2c313b;border-radius:999px;font-size:12px;color:#C6CCD4">'
+            + '<span style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escHtml(nm) + '</span>'
+            + '<span style="color:#6b7079;font-size:11px">:' + f.port + '</span>'
+            + '<button data-waf="' + f.port + '" data-name="' + escHtml(nm) + '" title="添加" '
+            + 'style="width:22px;height:22px;line-height:20px;padding:0;background:#2f6feb;color:#fff;border:0;border-radius:50%;font-size:13px;font-weight:600">+</button>'
+            + '</span>';
+        }).join('') + '</div>';
     }
     async function scan(force) {
       if (foundEl) foundEl.textContent = '检测中…';
@@ -9688,6 +9698,11 @@ bindImg(img);
         var u = '/appwrap/' + encodeURIComponent(id) + '/';
         try { var w = window.open(u, '_blank'); if (!w) location.href = u; }
         catch (e2) { location.href = u; }
+        return;
+      }
+      if (act === 'more') {
+        var pnl = box.querySelector('#wam-' + id);
+        if (pnl) pnl.style.display = (pnl.style.display === 'flex') ? 'none' : 'flex';
         return;
       }
       if (act === 'toggle') {
@@ -14836,7 +14851,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.15';
+export const PAGE_VER = '2026-11-24.16';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
