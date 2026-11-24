@@ -67,13 +67,20 @@ static class Program
     const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     const uint MOUSEEVENTF_WHEEL = 0x0800;
     const uint MOUSEEVENTF_HWHEEL = 0x01000;
+    const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     const uint KEYEVENTF_KEYUP = 0x0002;
+    const uint KEYEVENTF_SCANCODE = 0x0008;
     const uint KEYEVENTF_UNICODE = 0x0004;
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+    // 2026-11-24【游戏里键盘没反应的根因】：我们原来只填 wVk、不填 wScan 也不带 KEYEVENTF_SCANCODE。
+    // 普通窗口能收到 WM_KEYDOWN，但**游戏（DirectInput/Raw Input）大多只认扫描码**，
+    // VK-only 的合成键会被直接忽略 → "游戏里键盘没效果"。
+    // 现在统一按扫描码注入；扩展键（方向键/Home/End/PgUp/PgDn/右 Ctrl·Alt/NumLock/Win）补 EXTENDEDKEY。
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
     static string logFile;
     static readonly object logLock = new object();
@@ -282,12 +289,40 @@ static class Program
         if (SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))) == 0) Log("sendinput failed err=" + Marshal.GetLastWin32Error());
     }
 
+    static bool IsExtendedKey(int vk)
+    {
+        // 这些键在键盘上有两个物理位置/需要 0xE0 前缀，缺了 EXTENDEDKEY 游戏里会认成别的键
+        switch (vk)
+        {
+            case 0x21: case 0x22: case 0x23: case 0x24:   // PgUp PgDn End Home
+            case 0x25: case 0x26: case 0x27: case 0x28:   // ← ↑ → ↓
+            case 0x2D: case 0x2E:                         // Insert Delete
+            case 0x5B: case 0x5C:                         // Win
+            case 0x6F:                                    // 小键盘 /
+            case 0xA3: case 0xA5:                         // 右 Ctrl / 右 Alt
+                return true;
+            default: return false;
+        }
+    }
     static void Key(int vk, bool down)
     {
+        uint sc = MapVirtualKey((uint)vk, 0);            // MAPVK_VK_TO_VSC
         var inp = new INPUT[1];
         inp[0].type = INPUT_KEYBOARD;
-        inp[0].ki.wVk = (ushort)vk;
-        inp[0].ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+        if (sc != 0)
+        {
+            // 扫描码路径：游戏（Raw Input/DirectInput）只吃这个；wVk 必须留空
+            inp[0].ki.wScan = (ushort)sc;
+            uint flags = KEYEVENTF_SCANCODE | (down ? 0u : KEYEVENTF_KEYUP);
+            if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+            inp[0].ki.dwFlags = flags;
+        }
+        else
+        {
+            // 兜底：极少数没有扫描码的键（多媒体键等）仍然走 VK
+            inp[0].ki.wVk = (ushort)vk;
+            inp[0].ki.dwFlags = down ? 0u : KEYEVENTF_KEYUP;
+        }
         if (SendInput(1, inp, Marshal.SizeOf(typeof(INPUT))) == 0) Log("sendinput failed err=" + Marshal.GetLastWin32Error());
     }
 
