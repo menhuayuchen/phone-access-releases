@@ -156,6 +156,8 @@ $appFiles = @(
   'page.mjs',
   # 2026-11-24：画质策略（链路/模式的唯一决策出口，screen-server 直接 import）
   'policy.mjs',
+  # 2026-11-24：网页应用门户（/app/<id>/ 反代 + 用户自选本机 Web 服务）
+  'webapps.mjs',
   # 2026-11-11：未登录待机页（开机没人登录时 8660 上显示一句人话）+ 它的安装/移除脚本
   'standby.mjs',
   'standby-task.ps1',
@@ -219,7 +221,7 @@ $requiredInStage = @(
   'stop-phone-access.ps1', 'stop-phone-access.cmd',
   'supervise.ps1', 'autostart.ps1', 'run-autostart.vbs', 'install-elevated-input.ps1', 'audio-watchdog.ps1', 'make-entry-html.ps1',
   'install.ps1', 'install.cmd',
-  'screen-server.mjs', 'page.mjs', 'policy.mjs', 'rtc.mjs', 'decode.mjs', 'input.mjs', 'audio.mjs', 'sunshine-integration.ps1',
+  'screen-server.mjs', 'page.mjs', 'policy.mjs', 'webapps.mjs', 'rtc.mjs', 'decode.mjs', 'input.mjs', 'audio.mjs', 'sunshine-integration.ps1',
   'package.json', 'pnpm-lock.yaml',
   'capture.exe', 'input.exe', 'audio.exe', 'sources.exe',
   'lib\NAudio.Core.dll', 'lib\NAudio.Wasapi.dll', 'lib\NAudio.WinMM.dll',

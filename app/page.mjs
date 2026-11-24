@@ -9562,6 +9562,101 @@ bindImg(img);
       + '<div class="secHead"><span class="secTitle">' + escHtml(title) + '</span><span class="secChev">▾</span></div>'
       + '<div class="secBody">' + inner + '</div></div>';
   }
+  // ---- 网页应用（2026-11-24 新增）------------------------------------------
+  // 把电脑上的本机 Web 服务（只允许 127.0.0.1）加进来看：/app/<id>/ 反代到 127.0.0.1:<port>。
+  // 入口复用 tailnet serve（443 → 8660），不给客户再加端口；发布版默认空列表，DSH 也由用户自己加。
+  function webAppsInner() {
+    var h = '<div style="font-size:12px;color:#5F666F;line-height:1.6;margin-bottom:10px">'
+      + '把这台电脑上的网页服务加到手机里，一键打开（例如 AI 网页版、路由器管理页、自建服务）。<br>'
+      + '只能填本机端口（127.0.0.1），访问入口只在 Tailscale 网络内有效。</div>'
+      + '<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">'
+      + '<input id="waName" placeholder="名称（如 AI 网页版）" maxlength="40" style="flex:1;min-width:0;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
+      + '<input id="waPort" placeholder="端口" inputmode="numeric" maxlength="5" style="width:74px;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
+      + '<button id="waAdd" style="background:#2f6feb;color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit">添加</button>'
+      + '</div><div id="waList"></div><div id="waMsg" style="font-size:12.5px;color:#868c96;margin-top:8px"></div>';
+    return h;
+  }
+  function webAppsBind(box) {
+    try { if (!box) return; } catch (e) { }
+    var listEl = box.querySelector('#waList');
+    var msgEl = box.querySelector('#waMsg');
+    var nameEl = box.querySelector('#waName');
+    var portEl = box.querySelector('#waPort');
+    var addEl = box.querySelector('#waAdd');
+    function msg(t, c) { if (msgEl) { msgEl.textContent = t || ''; msgEl.style.color = c || '#868c96'; } }
+    function row(a) {
+      var st = a.enabled ? '' : '<span style="color:#e0a03a">（已停用）</span>';
+      return '<div style="display:flex;gap:8px;align-items:center;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.045)">'
+        + '<div style="flex:1;min-width:0"><div style="font-size:13.5px;color:#E8EAEE;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'
+        + escHtml(a.name) + ' ' + st + '</div>'
+        + '<div style="font-size:11.5px;color:#6b7079">127.0.0.1:' + a.port + ' · /app/' + escHtml(a.id) + '/</div></div>'
+        + '<button data-wa="open" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">打开</button>'
+        + '<button data-wa="toggle" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">' + (a.enabled ? '停用' : '启用') + '</button>'
+        + '<button data-wa="del" data-id="' + escHtml(a.id) + '" style="background:#2a2d36;color:#e8a0a0;border:1px solid #3a3e4a;border-radius:8px;padding:6px 10px;font:inherit">删除</button>'
+        + '</div>';
+    }
+    function render(apps) {
+      if (!listEl) return;
+      if (!apps || !apps.length) { listEl.innerHTML = '<div style="font-size:12.5px;color:#6b7079;padding:6px 0">还没有添加。上面填个名称和端口即可。</div>'; return; }
+      listEl.innerHTML = apps.map(row).join('');
+    }
+    async function load() {
+      try {
+        var r = await fetch('/webapps?k=' + encodeURIComponent(KEY), { cache: 'no-store' });
+        var j = await r.json();
+        render((j && j.apps) || []);
+      } catch (e) { msg('读取失败：' + (e && e.message), '#e08a8a'); }
+    }
+    async function post(p, b) {
+      var r = await fetch(p + '?k=' + encodeURIComponent(KEY), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
+      return await r.json();
+    }
+    if (addEl) addEl.addEventListener('click', async function () {
+      var nm = String((nameEl && nameEl.value) || '').trim();
+      var pt = Number(String((portEl && portEl.value) || '').replace(/[^0-9]/g, ''));
+      if (!nm) return msg('先填名称', '#e0a03a');
+      if (!(pt >= 1024 && pt <= 65535)) return msg('端口要在 1024~65535 之间', '#e0a03a');
+      addEl.disabled = true; msg('添加中…');
+      try {
+        var j = await post('/webapps/add', { name: nm, port: pt });
+        if (!j.ok) { msg(j.error || '添加失败', '#e08a8a'); }
+        else {
+          msg(j.reachable ? '已添加，端口可连 ✅' : '已添加，但 127.0.0.1:' + pt + ' 现在连不上（应用没启动？）', j.reachable ? '#6bbf7a' : '#e0a03a');
+          if (nameEl) nameEl.value = ''; if (portEl) portEl.value = '';
+          await load();
+        }
+      } catch (e) { msg('添加失败：' + (e && e.message), '#e08a8a'); }
+      addEl.disabled = false;
+    });
+    if (listEl) listEl.addEventListener('click', async function (e) {
+      var b = (e.target && e.target.closest) ? e.target.closest('button[data-wa]') : null;
+      if (!b) return;
+      var act = b.getAttribute('data-wa');
+      var id = b.getAttribute('data-id');
+      if (act === 'open') {
+        var u = '/app/' + encodeURIComponent(id) + '/';
+        try { var w = window.open(u, '_blank'); if (!w) location.href = u; }
+        catch (e2) { location.href = u; }
+        return;
+      }
+      if (act === 'toggle') {
+        var cur = b.textContent === '停用';
+        var j2 = await post('/webapps/toggle', { id: id, enabled: !cur });
+        if (!j2.ok) return msg(j2.error || '操作失败', '#e08a8a');
+        return render(j2.apps || []);
+      }
+      if (act === 'del') {
+        msg('确定删除？再点一次删除按钮确认', '#e0a03a');
+        b.setAttribute('data-wa', 'del2');
+      } else if (act === 'del2') {
+        var j3 = await post('/webapps/remove', { id: id });
+        if (!j3.ok) return msg(j3.error || '删除失败', '#e08a8a');
+        msg('已删除');
+        return render(j3.apps || []);
+      }
+    });
+    load();
+  }
   function setKv(k, v) {
     return '<div style="display:flex;gap:12px;padding:4px 0">'
       + '<div style="color:#868c96;font-size:13px;min-width:74px;flex-shrink:0">' + escHtml(k) + '</div>'
@@ -12691,6 +12786,7 @@ bindImg(img);
       + '<input type="checkbox" id="hudToggle"> 显示帧率/分辨率等状态数值</label>';
     body += setSection('连接与画面', connInner);
     // 2026-11-08：个性化——工具条把手位置 + 强调色
+    body += setSection('网页应用', webAppsInner(), 'apps');
     body += setSection('界面', interfaceInner(), 'basic');
     // 2026-11-09：手势说明（双指/三指/长按这些一直没人猜得到）
     body += setSection('手势说明', gestureInner(), 'basic');
@@ -12911,6 +13007,7 @@ bindImg(img);
       + '<button type="button" data-tab="basic" class="on">常用</button>'
       + '<button type="button" data-tab="func">功能</button>'
       + '<button type="button" data-tab="net">网络</button>'
+      + '<button type="button" data-tab="apps">应用</button>'
       + '<button type="button" data-tab="about">关于</button>'
       + '</div>' + body;
 
@@ -12981,6 +13078,8 @@ bindImg(img);
     // 小文件传输：上传/列表/下载
     fileBind(box);
     h264QualityBind(box);
+    // 网页应用门户（添加 / 开关 / 打开 / 删除）
+    webAppsBind(box);
     // 高性能模式（Moonlight）：状态 + 配对
     sunshineBind(box);
 

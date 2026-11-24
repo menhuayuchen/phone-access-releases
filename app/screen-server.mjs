@@ -1,6 +1,7 @@
 import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
 import os from 'node:os';
+import { initWebApps, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl } from './webapps.mjs';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
 //
@@ -40,6 +41,8 @@ import { WebSocketServer } from 'ws';
 import sharp from 'sharp';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// 2026-11-24：网页应用门户（用户自由添加本机 Web 服务，反代到 /app/<id>/）
+try { initWebApps(HERE); } catch { }
 
 import { createRtc } from './rtc.mjs';
 import wrtcNs from '@roamhq/wrtc';
@@ -9172,6 +9175,29 @@ async function handler(req, res) {
     return;
   }
 
+  // 2026-11-24【网页应用门户】：/app/<id>/… 反代到 http://127.0.0.1:<port>/…
+  // 鉴权说明：这里**不做 k 校验** —— 子应用的静态资源（js/css/图片）带不上 k，校验会让页面白屏。
+  // 访问面由上面两道保证：① 只接受 tailnet 100.64/10 与本机来源（否则已 403）；② serve 本身限制 tailnet only。
+  // 目标主机写死 127.0.0.1，端口来自用户自己添加的记录 → 不会变成任意跳板。
+  try {
+    if (url.pathname === '/app' || url.pathname.indexOf('/app/') === 0) {
+      const _appId = appIdFromUrl(url.pathname + (url.search || ''));
+      const _app = _appId ? findWebApp(_appId) : null;
+      if (!_app) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('网页应用不存在（可能已被删除）。回「设置 → 应用」里重新添加。');
+        return;
+      }
+      if (_app.enabled === false) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('这个网页应用已停用。回「设置 → 应用」里打开它。');
+        return;
+      }
+      proxyHttp(req, res, _app);
+      return;
+    }
+  } catch { }
+
   // 收款码等品牌图片：未授权客户要靠它找到购买方式，必须公开
   const isBrandingAsset = url.pathname.startsWith('/branding/') && /\.(png|jpe?g)$/i.test(url.pathname);
   // 明确公开的少量资源（不含任何画面/控制/许可证数据）
@@ -9187,6 +9213,58 @@ async function handler(req, res) {
     rejectAuth(req, res, url, ra);
     return;
   }
+
+  // ---- 网页应用门户 API（需要密钥；上面的统一鉴权已经通过）--------------------
+  // GET  /webapps            → { apps: [...], max, reachable? }
+  // POST /webapps/add        { name, port }
+  // POST /webapps/remove     { id }
+  // POST /webapps/toggle     { id, enabled }
+  // POST /webapps/probe      { id }  → 端口是否可连
+  try {
+    if (url.pathname === '/webapps' || url.pathname.indexOf('/webapps/') === 0) {
+      const jreply = (obj) => {
+        try {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify(obj));
+        } catch { }
+      };
+      if (url.pathname === '/webapps' && req.method === 'GET') {
+        const apps = listWebApps();
+        return jreply({ ok: true, apps, max: 12 });
+      }
+      if (req.method === 'POST') {
+        let body = '';
+        req.on('data', (c) => { body += c; if (body.length > 8192) req.destroy(); });
+        req.on('end', async () => {
+          let m = {};
+          try { m = JSON.parse(body || '{}'); } catch { }
+          if (url.pathname === '/webapps/add') {
+            const r = addWebApp(m.name, m.port);
+            if (!r.ok) return jreply({ ok: false, error: r.error });
+            const reachable = await probeWebApp(r.app.port, 1200);
+            return jreply({ ok: true, app: r.app, reachable });
+          }
+          if (url.pathname === '/webapps/remove') {
+            const r = removeWebApp(m.id);
+            return jreply(r.ok ? { ok: true, removed: r.removed, apps: listWebApps() } : { ok: false, error: r.error });
+          }
+          if (url.pathname === '/webapps/toggle') {
+            const r = setWebAppEnabled(m.id, m.enabled !== false);
+            return jreply(r.ok ? { ok: true, app: r.app, apps: listWebApps() } : { ok: false, error: r.error });
+          }
+          if (url.pathname === '/webapps/probe') {
+            const a = findWebApp(m.id);
+            if (!a) return jreply({ ok: false, error: '没有这个应用' });
+            const reachable = await probeWebApp(a.port, 1500);
+            return jreply({ ok: true, id: a.id, reachable });
+          }
+          return jreply({ ok: false, error: '未知操作' });
+        });
+        return;
+      }
+      return jreply({ ok: false, error: '方法不支持' });
+    }
+  } catch { }
 
   // 跨站写请求一律拒绝（Origin 与 Host 不一致）。读请求不强制，兼容命令行/本地脚本。
   // 2026-11-13：任何带 client 的请求都算一次"这台设备还在"的心跳（主人租约靠它续命）。
@@ -14205,6 +14283,19 @@ for (const host of hosts) {
     }
   }
   if (!s) s = createServer(handler);
+  // 2026-11-24【网页应用门户】：/app/<id>/ 的 WebSocket 也要透传（很多控制台靠 WS 推送）
+  try {
+    s.on('upgrade', (req2, socket2, head2) => {
+      try {
+        const _u2 = String(req2.url || '');
+        if (_u2.indexOf('/app/') !== 0) return;
+        const _id2 = appIdFromUrl(_u2);
+        const _a2 = _id2 ? findWebApp(_id2) : null;
+        if (!_a2 || _a2.enabled === false) { try { socket2.destroy(); } catch { } return; }
+        proxyUpgrade(req2, socket2, head2, _a2);
+      } catch { try { socket2.destroy(); } catch { } }
+    });
+  } catch { }
   wireServer(s);   // 路由/长连接统一由 wireServer 挂（主监听 + 局域网 http 备用共用）
   s.on('listening', () => { started++; });
   bindWithRetry(s, port, host, proto);
