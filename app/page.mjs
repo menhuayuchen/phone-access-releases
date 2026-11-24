@@ -14539,8 +14539,15 @@ bindImg(img);
        }
        try {
          var _ac = Number(nd.peerAddrCount) || 0;
-         if (_ac === 0) P('   手机打洞地址 0 个 → 只能走中继（常见原因：手机上还有别的 VPN/代理接管、UDP 被禁、Tailscale 被电池限制）');
-         else P('   手机打洞地址 ' + _ac + ' 个' + (nd.peerDirect ? ('，已直连（' + String(nd.peerCurAddr || '').slice(0, 40) + '）') : '，但没打成（多为对称 NAT / 防火墙）'));
+         // 2026-11-24【实测修正】：真机出现过 Addrs=[] 但 CurAddr 有值（已经直连）——
+         // 所以"候选 0 个"只在**没直连**时才说明问题，别把已直连的机器误报成只能中继。
+         if (nd.peerDirect) {
+           P('   直连方式 ' + (nd.kind || '?') + '（' + String(nd.peerCurAddr || '').slice(0, 44) + '）→ 不经中继，延迟最低');
+         } else if (_ac === 0) {
+           P('   手机打洞地址 0 个 → 只能走中继（常见原因：手机上还有别的 VPN/代理接管、UDP 被禁、Tailscale 被电池限制）');
+         } else {
+           P('   手机打洞地址 ' + _ac + ' 个，但没打成（多为对称 NAT / 防火墙）');
+         }
        } catch (ea) { }
        var p4 = window.__paV4Probe, p6 = window.__paV6Probe;
        if (p6 === undefined) {
