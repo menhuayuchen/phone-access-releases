@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.13';
+  const PA_PAGE_VER = '2026-11-24.15';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1111,7 +1111,18 @@ const IS_DESKTOP = (function () {
 })();
 // 2026-11-23【线上事故修复】：标记"电脑浏览器"。CSS 用它排除「隐藏本地光标」的规则 ——
 // PC 上隐藏系统光标、靠 overlay 重画远程光标位图，一旦滞后就是"光标看不见/点不准"。
-if (IS_DESKTOP) {
+// 2026-11-24：手机 Chrome 的"桌面版网站"会让 UA 像桌面；只有"有精确指针"才算真桌面。
+const IS_TOUCH_ONLY = (function () {
+  // 2026-11-24【真机实测修正】：这台手机（RMX8899）的 any-pointer:fine 竟然是 true（Chrome 报的），
+  // 只靠 any-pointer 判不出来。改用"有触摸 + 小屏"这个组合：手机横竖都 <700 CSS px，
+  // 触屏笔记本最小边通常 ≥768，不会误伤。
+  try {
+    if (!(navigator.maxTouchPoints > 0)) return false;
+    var mn = Math.min(Number(screen.width) || 9999, Number(screen.height) || 9999);
+    return mn < 700;
+  } catch (e) { return false; }
+})();
+if (IS_DESKTOP && !IS_TOUCH_ONLY) {
   try { document.body.classList.add('pa-desktop'); document.documentElement.classList.add('pa-desktop'); } catch (e) { }
 }
 function hintText() {
@@ -7042,7 +7053,9 @@ try {
 } catch (e) { }
 function paGameOn() {
   try {
-    if (IS_DESKTOP) return false;
+    var _touchOnly = false;
+    try { _touchOnly = IS_TOUCH_ONLY; } catch (eT) { }
+    if (IS_DESKTOP && !_touchOnly && !IS_TOUCH_ONLY) return false;
     // 2026-11-23 逃生门：?nogame=1 强制关掉游戏鼠标（localStorage 被写脏 / 判定失误时也能救）
     try { if (/[?&]nogame=1(&|$)/.test(location.search)) return false; } catch (e1) { }
     return !!(window.__paGameMouse && window.__paGameMouse.on);
@@ -13450,7 +13463,9 @@ bindImg(img);
     } catch (e0) { window.__paPredOff = false; }
     window.__paCurPredict = function (dxScreen, dyScreen) {
       try {
-        if (window.__paPredOff) return;
+        var _gmPred = false;
+        try { _gmPred = (typeof paGameOn === 'function') && paGameOn(); } catch (eGP) { }
+        if (window.__paPredOff && !_gmPred) return;
         if (!st.got || !st.vis) return;                 // 还没拿到过真实位置：先等一次回传
         if (!window.__paExp || !window.__paExp.real) return;
         st.rx += Number(dxScreen) || 0;
@@ -14661,7 +14676,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.13';
+export const PAGE_VER = '2026-11-24.15';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
