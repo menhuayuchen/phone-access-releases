@@ -314,10 +314,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         hud = new TextView(this);
-        hud.setTextColor(Color.parseColor("#B9F6CA"));
-        hud.setTextSize(11f);
-        hud.setPadding(18, 12, 18, 12);
-        hud.setBackgroundColor(0x66000000);
+        // 2026-11-24（P1·UI token）：颜色/圆角照页面 CSS（--s1/--tx/--stroke + 10px 圆角）
+        hud.setTextColor(C_TX);
+        hud.setTextSize(12f);
+        hud.setPadding(dp(10), dp(6), dp(10), dp(6));
+        hud.setBackground(pill(0xCC12141A, C_STROKE, 10));
         hud.setText("原生播放器 · 正在连接…");
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -329,11 +330,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // 工具排不再常驻。平时只有一个半透明把手贴在右边缘，点它才弹出；点画面任意位置收起。
         handle = new TextView(this);
         handle.setText("〈");
-        handle.setTextColor(0x99FFFFFF);
-        handle.setTextSize(16f);
+        handle.setTextColor(C_TX2);
+        handle.setTextSize(15f);
         handle.setGravity(Gravity.CENTER);
         handle.setPadding(0, dp(26), 0, dp(26));
-        handle.setBackgroundColor(0x4D000000);
+        // 2026-11-24（P1·UI token）：把手 = 半透明 s1 + accent-line 描边（页面 #paHandle 的观感）
+        handle.setBackground(pill(0xCC12141A, C_ACCENT_LINE, 12));
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(dp(24), FrameLayout.LayoutParams.WRAP_CONTENT);
         hlp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
         root.addView(handle, hlp);
@@ -413,7 +415,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         barRef = l;   // 缩放时统一调整
         l.setOrientation(LinearLayout.HORIZONTAL);
         l.setGravity(Gravity.CENTER);
-        l.setBackgroundColor(0x99000000);
+        l.setBackground(pill(0xE612141A, C_STROKE, 14));   // 2026-11-24（P1·UI token）：底部工具排＝圆角卡片
+        l.setElevation(dp(6));
         l.setPadding(dp(8), dp(5), dp(8), dp(5));
         l.addView(makeBarButton("键盘", new View.OnClickListener() {
             @Override public void onClick(View v) { openKeyboard(); }
@@ -607,7 +610,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private void buildSheet(FrameLayout root) {
         sheet = new FrameLayout(this);
-        sheet.setBackgroundColor(0xE60A0C10);
+        sheet.setBackgroundColor(C_SCRIM);
         sheet.setVisibility(View.GONE);
         // 点空白关闭（对应网页版"点一下屏幕就关掉"）
         sheet.setOnClickListener(new View.OnClickListener() {
@@ -616,7 +619,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundColor(0xF214161C);
+        box.setBackground(pill(C_S1, C_STROKE, 18));   // 页面 #paSheet 的 18px 圆角 + --stroke 描边
+        box.setElevation(dp(8));
         box.setPadding(dp(14), dp(12), dp(14), dp(12));
         // 拦掉点击，避免点到卡片内部也触发"关闭"
         box.setOnClickListener(new View.OnClickListener() {
@@ -625,8 +629,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         TextView title = new TextView(this);
         title.setText("更多功能");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(16f);
+        title.setTextColor(C_TX);
+        title.setTextSize(15f);
         title.setPadding(dp(2), 0, 0, dp(10));
         box.addView(title);
 
@@ -663,21 +667,72 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.addView(makeSheetBtn("返回网页版", new Runnable() { public void run() { explicitExit = true; finish(); } }));
 
         box.addView(g);
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        // 2026-11-24（P1·UI）：抽屉里 19 个按钮会超过一屏 —— 页面靠"整页滚动"，原生这里包一层 ScrollView，
+        // 高度最多占屏 86%、卡片居中；否则最后几行会被屏幕/底部工具排切掉（实测截图里就看不到"粘贴到电脑"）。
+        android.widget.ScrollView sc = new android.widget.ScrollView(this);
+        sc.setVerticalScrollBarEnabled(false);
+        sc.addView(box, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.86f);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, maxH);
         bp.gravity = Gravity.CENTER;
-        sheet.addView(box, bp);
+        sheet.addView(sc, bp);
+        // 抽屉层级要高于底部工具排（工具排有 elevation，不加这句会被压在下面）
+        sheet.setElevation(dp(12));
         root.addView(sheet, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    // =========================================================================
+    //      设计 token（2026-11-24 P1·UI 移植）
+    //
+    // 量值来源：`app/page.mjs` 的根 CSS 变量（第 222~225 行）—— 不自己编颜色：
+    //   --bg #0A0B0D   --s1 #12141A   --s2 #181B22   --s3 #212530
+    //   --stroke rgba(255,255,255,.09)   --tx #E8EAEE   --tx2 #9AA1AB   --tx3 #697079
+    //   --accent #35D6C4   --accent-soft rgba(53,214,196,.15)   --accent-line rgba(53,214,196,.40)
+    //   #paSheet { border-radius: 18px; padding: 6px 8px 8px } · 面板按钮 font-size: calc(13px * var(--uis))
+    // 说明：CSS px → dp 按 Android 惯例 1:1（同一个产品语言，不追求像素级同尺寸），
+    //       圆角/描边比例照搬；字号保留可读的 12~14sp（页面靠 --uis 放大，这里直接用最终值）。
+    // =========================================================================
+    private static final int C_BG = 0xFF0A0B0D;
+    private static final int C_S1 = 0xFF12141A;
+    private static final int C_S2 = 0xFF181B22;
+    private static final int C_S3 = 0xFF212530;
+    private static final int C_TX = 0xFFE8EAEE;
+    private static final int C_TX2 = 0xFF9AA1AB;
+    private static final int C_ACCENT = 0xFF35D6C4;
+    private static final int C_STROKE = 0x17FFFFFF;      // rgba(255,255,255,.09)
+    private static final int C_SCRIM = 0xCC0A0B0D;       // 抽屉背后的压暗层
+    private static final int C_ACCENT_SOFT = 0x2635D6C4; // 选中/按下态
+    private static final int C_ACCENT_LINE = 0x6635D6C4; // 把手描边
+
+    /** 圆角 + 可选 1dp 描边的实心底（替代各处的 setBackgroundColor，页面里的卡片/按钮都是圆角）。 */
+    private android.graphics.drawable.GradientDrawable pill(int fill, int stroke, int radiusDp) {
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    /** 按钮底：常态 s2 + 描边，按下时 accent-soft（页面 `:active` 的感觉）。 */
+    private android.graphics.drawable.Drawable btnBg(int radiusDp) {
+        android.graphics.drawable.StateListDrawable sl = new android.graphics.drawable.StateListDrawable();
+        sl.addState(new int[] { android.R.attr.state_pressed }, pill(C_ACCENT_SOFT, C_ACCENT_LINE, radiusDp));
+        sl.addState(new int[] { android.R.attr.state_focused }, pill(C_ACCENT_SOFT, C_ACCENT_LINE, radiusDp));
+        sl.addState(new int[] { }, pill(C_S2, C_STROKE, radiusDp));
+        return sl;
     }
 
     private Button makeSheetBtn(String text, final Runnable cb) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(14f);
-        b.setTextColor(Color.WHITE);
+        b.setTextSize(13f);
+        b.setTextColor(C_TX);
         b.setAllCaps(false);
-        b.setBackgroundColor(0x331A1D25);
+        b.setBackground(btnBg(10));
+        try { b.setStateListAnimator(null); } catch (Throwable ignored) { }
         b.setMinWidth(0); b.setMinimumWidth(0);
         b.setMinHeight(0); b.setMinimumHeight(0);
         b.setPadding(dp(6), dp(10), dp(6), dp(10));
@@ -1155,6 +1210,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     setHud("原生播放器 · 已发 right/middle 按下抬起");
                     break;
                 case "mousecap": toggleMouseCapture(); break;
+                // UI 自检：直接打开「更多」抽屉（点按路径容易被"打开即被同一次抬手关掉"干扰）
+                case "sheet": openSheet(); break;
                 case "sound": toggleAudio(); break;
                 case "zoom-reset": resetZoom(); break;
                 default: setHud("原生播放器 · 未知测试动作 " + act); break;
@@ -1493,10 +1550,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private Button makeBarButton(String text, View.OnClickListener cb) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(15f);
-        b.setTextColor(Color.WHITE);
+        b.setTextSize(14f);
+        b.setTextColor(C_TX);
         b.setAllCaps(false);
-        b.setBackgroundColor(0x33FFFFFF);
+        b.setBackground(btnBg(12));
+        try { b.setStateListAnimator(null); } catch (Throwable ignored) { }
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setMinHeight(0);
@@ -2277,7 +2335,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             Log.i(TAG, "init codec=" + codec + " kind=" + k + " " + w + "x" + h + " desc=" + (desc == null ? 0 : desc.length));
             // 2026-11-23（高刷才是原生播放器存在的意义）：按流帧率请求面板刷新率。
             // 以前从来没请求过 → 面板一直停在自己的当前档（这台手机默认 60Hz），120fps 的流被 60Hz 吃掉。
-            try { applyRefreshRate(streamFps > 0 ? streamFps : 60); } catch (Throwable ignored) { }
+            // 2026-11-24（真机抓到）：handleInit 跑在 **WebSocket 读线程** 上，而这里要改 Window 属性 /
+            // Display 模式 → 必须回 UI 线程。以前偶发能成，所以一直没暴露；出错时是
+            // ViewRootImpl$CalledFromWrongThreadException（被 catch 吞掉 = 面板留在 60Hz，没人知道）。
+            try {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        try { applyRefreshRate(streamFps > 0 ? streamFps : 60); } catch (Throwable ignored) { }
+                    }
+                });
+            } catch (Throwable ignored) { }
             // 2026-11-23（像素率预算）：服务端给的宽度比屏幕小时（用户手选 1920 / 带宽上限压宽），
             // 这个尺寸下还能跑更高帧率 → 补提一次。宽度不动，只提帧率。
             try { maybeRaiseFpsForResolution(); } catch (Throwable ignored) { }
