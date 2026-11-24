@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.17';
+  const PA_PAGE_VER = '2026-11-24.11';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1111,21 +1111,6 @@ const IS_DESKTOP = (function () {
 })();
 // 2026-11-23【线上事故修复】：标记"电脑浏览器"。CSS 用它排除「隐藏本地光标」的规则 ——
 // PC 上隐藏系统光标、靠 overlay 重画远程光标位图，一旦滞后就是"光标看不见/点不准"。
-// 2026-11-24：手机 Chrome 的"桌面版网站"会让 UA 像桌面；只有"有精确指针"才算真桌面。
-const IS_TOUCH_ONLY = (function () {
-  // 2026-11-24【真机实测修正】：这台手机（RMX8899）的 any-pointer:fine 竟然是 true（Chrome 报的），
-  // 只靠 any-pointer 判不出来。改用"有触摸 + 小屏"这个组合：手机横竖都 <700 CSS px，
-  // 触屏笔记本最小边通常 ≥768，不会误伤。
-  try {
-    if (!(navigator.maxTouchPoints > 0)) return false;
-    var mn = Math.min(Number(screen.width) || 9999, Number(screen.height) || 9999);
-    return mn < 700;
-  } catch (e) { return false; }
-})();
-// 2026-11-24【回归修复】：上一版把 pa-desktop 去掉了，结果这台手机在"真光标"模式下
-// 系统光标被 cursor:none 藏掉、只能等跨网络回传的位图 → 真光标和游戏光标一样卡。
-// 结论：pa-desktop **继续按 UA 加**（负责"显示本地光标"的 CSS），
-// 游戏模式能不能开由 IS_TOUCH_ONLY 单独决定（两个问题不要绑在一起）。
 if (IS_DESKTOP) {
   try { document.body.classList.add('pa-desktop'); document.documentElement.classList.add('pa-desktop'); } catch (e) { }
 }
@@ -5264,7 +5249,7 @@ async function startH264() {
       _stTimedOut = true;
       try {
         _fetchStatusOnce(8000).then(function (s2) {
-          try { window.__paLastSt = { at: Date.now(), st: s2 }; window.__paLink = String(s2 && (s2.linkKind || (s2.policy && s2.policy.link)) || ''); } catch (e2b) { }
+          try { window.__paLastSt = { at: Date.now(), st: s2 }; } catch (e2b) { }
         }).catch(function () { });
       } catch (e2) { }
       if (_stLast && _stLast.enabled) { st = _stLast; _stStale = true; }
@@ -7057,9 +7042,7 @@ try {
 } catch (e) { }
 function paGameOn() {
   try {
-    var _touchOnly = false;
-    try { _touchOnly = IS_TOUCH_ONLY; } catch (eT) { }
-    if (IS_DESKTOP && !_touchOnly && !IS_TOUCH_ONLY) return false;
+    if (IS_DESKTOP) return false;
     // 2026-11-23 逃生门：?nogame=1 强制关掉游戏鼠标（localStorage 被写脏 / 判定失误时也能救）
     try { if (/[?&]nogame=1(&|$)/.test(location.search)) return false; } catch (e1) { }
     return !!(window.__paGameMouse && window.__paGameMouse.on);
@@ -7196,17 +7179,10 @@ function paQueueRel(rawDx, rawDy) {
       // 2026-11-22 深夜（对照 Moonlight 源码 moonlight-common-c/src/InputStream.c）：
       // 它的合并窗口是 MOUSE_BATCHING_INTERVAL_MS = 1（1ms），并解释"这种等待反而降低有效延迟，
       // 因为避免了底层队列堆积"。我们原来是 2ms，这里对齐成 1ms。
-      // 2026-11-24【游戏鼠标卡顿真因修复】：原来"距上次 >=1ms 就立刻发"，触屏高采样时可达每秒 500~1000 条。
-      // 每条 = 一次 WS 帧 + 一次 SendInput；中继（200~600ms）下立刻在链路里堆积 → 越划越滞后。
-      // 现在**固定节拍合并**（位移全部累加，不丢精度）：
-      //   直连 4ms（250Hz，接近真实鼠标手感） / 中继 16ms（62Hz，先保住跟手）
-      // 大幅甩动（|dx|+|dy| > 180）不等节拍，立即发，保证快速转身不粘。
-      var _iv = (window.__paLink === 'relay' || !window.__paLink) ? 8 : 4;
-      var _big = (Math.abs(_paMmAcc.dx) + Math.abs(_paMmAcc.dy)) > 180;
-      if (_big) { paFlushMm(); }
+      if (_nowMs - (_paMmAcc.last || 0) >= 1) { paFlushMm(); }
       else if (!_paMmAcc.sched) {
         _paMmAcc.sched = 1;
-        setTimeout(paFlushMm, _iv);
+        setTimeout(paFlushMm, 1);
       }
     } catch (e2) {
       if (!_paMmAcc.sched) { _paMmAcc.sched = 1; try { setTimeout(paFlushMm, 1); } catch (e3) { } }
@@ -13467,9 +13443,7 @@ bindImg(img);
     } catch (e0) { window.__paPredOff = false; }
     window.__paCurPredict = function (dxScreen, dyScreen) {
       try {
-        var _gmPred = false;
-        try { _gmPred = (typeof paGameOn === 'function') && paGameOn(); } catch (eGP) { }
-        if (window.__paPredOff && !_gmPred) return;
+        if (window.__paPredOff) return;
         if (!st.got || !st.vis) return;                 // 还没拿到过真实位置：先等一次回传
         if (!window.__paExp || !window.__paExp.real) return;
         st.rx += Number(dxScreen) || 0;
@@ -14195,16 +14169,6 @@ bindImg(img);
       e.stopPropagation();
     }, true);
 
-    // 2026-11-24：指针锁定丢失 = 游戏模式马上会"到边缘动不了"，必须让用户知道怎么恢复。
-    try {
-      document.addEventListener('pointerlockchange', function () {
-        try {
-          if (window.__paGameMouse && window.__paGameMouse.on && !document.pointerLockElement) {
-            setNote('指针锁定已释放：点一下「电脑画面」恢复（否则鼠标到屏幕边缘会停住）', 6000);
-          }
-        } catch (e) { }
-      });
-    } catch (e) { }
     // 2026-11-21（游戏适配）：游戏鼠标开关。开 = 拖动转视角（相对位移/真光标）；关 = 原来的触摸语义。
     var gmBtn = document.getElementById('gmBtn');
     if (gmBtn) {
@@ -14222,21 +14186,6 @@ bindImg(img);
         } catch (er) { }
         paintGm();
         try { if (window.__paApplyCursorUI) window.__paApplyCursorUI(); } catch (eg) { }
-        // 2026-11-24【真机问题：安卓系统指针到边缘后相对位移变 0】：
-        // 游戏模式的相对位移依赖 pointer lock；不锁的话物理指针跑到屏幕边缘就停住，
-        // movementX 变 0 → 我们的光标停在原地（用户看到"我们的光标在中间、安卓的在边上"）。
-        // 开启时立刻申请（点击=用户手势，浏览器才允许）；失败就明确提示，不让用户白折腾。
-        try {
-          if (window.__paGameMouse.on) {
-            var _ov = document.getElementById('overlay');
-            if (_ov && _ov.requestPointerLock) {
-              var _pr = _ov.requestPointerLock();
-              if (_pr && _pr.catch) _pr.catch(function () {
-                try { setNote('游戏鼠标需要指针锁定：请在「电脑画面」区域点一下再开（浏览器限制）；App 内一般可直接开', 6000); } catch (e) { }
-              });
-            }
-          }
-        } catch (el0) { }
         // 2026-11-21（用户要求）：开启时用 toast 提示，**不写 HUD**（太碍眼）。
         // 游戏鼠标的操作对象是"电脑真实光标"，所以没选它就先告诉用户去哪儿开。
         try {
@@ -14551,17 +14500,6 @@ bindImg(img);
           P('   控制开关 ' + ((typeof state !== 'undefined' && state && state.control) ? '开' : '关')
             + '  最近输入 ' + (window.__paLastInputAt ? (Math.round((Date.now() - window.__paLastInputAt) / 1000) + 's 前') : '从未'));
           P('   输入通道 ' + (_vw ? ('走视频 WS（readyState=' + _vw.readyState + '）') : 'WS 未建立 → 会退回 /input POST'));
-        try {
-          var _gm = (typeof paGameOn === 'function') ? !!paGameOn() : false;
-          var _pred = window.__paPredOff ? '关（__paPredOff）' : '开';
-          var _real = (window.__paExp && window.__paExp.real) ? 'real 已就绪' : (window.__paExp ? '无 real 位图' : '未连接 /ws-exp');
-          P('   游戏模式 ' + (_gm ? '开' : '关') + '   本地预测 ' + _pred + '   真实光标通道 ' + _real);
-          var _mm = window.__paMmStat || {};
-          P('   相对位移 发送 ' + (_mm.sent | 0) + ' / 原始 ' + (_mm.n | 0) + ' / 丢 ' + (_mm.dropped | 0)
-            + '（节拍 ' + ((window.__paLink === 'relay') ? '125Hz 中继' : '250Hz 直连') + '，采样最大 ' + (_mm.maxRaw | 0) + 'px）');
-          var _j = window.__paMmJit;
-          if (_j && _j.n) P('   合并间隔 最大 ' + Math.round(_j.max) + 'ms，>80ms ' + (_j.over80 | 0) + ' 次（越大越顿）');
-        } catch (eG) { }
         } catch (e12) { P('   读取失败'); }
         // ⑨ 版本 / 地址 / 缓存（"改了没生效"的头号原因）
         P('');
@@ -14705,7 +14643,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.17';
+export const PAGE_VER = '2026-11-24.11';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
