@@ -118,6 +118,22 @@ Head '6/8 pack.ps1（目录 + zip）'
 if ($LASTEXITCODE -ne 0) { throw 'pack.ps1 失败' }
 
 Head '7/8 后处理 dist + 断言'
+# 2026-11-24【事故闸门】：input.exe 改完必须走 install-elevated-input.ps1（提权目录），
+# 否则"改了用户目录那份、游戏实际用的是 Program Files 那份"→ 修了等于没修（真发生过）。
+try {
+  $pfRoot2 = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+  $elevExe = Join-Path $pfRoot2 'PhoneAccessInput\input.exe'
+  $stgExe = Join-Path $stg 'input.exe'
+  if ((Test-Path $elevExe) -and (Test-Path $stgExe)) {
+    $h1 = (Get-FileHash $elevExe -Algorithm SHA256).Hash
+    $h2 = (Get-FileHash $stgExe -Algorithm SHA256).Hash
+    if ($h1 -ne $h2) {
+      throw ('提权注入器与包内不一致：' + $elevExe + ' ≠ 包内 input.exe。' + "`n" +
+        '请以管理员运行 install-elevated-input.ps1（否则游戏里键盘/鼠标注入用的是旧二进制，修了等于没修）。')
+    }
+    Write-Host '  [OK] 提权注入器与包内 input.exe 一致'
+  }
+} catch [System.Management.Automation.RuntimeException] { throw } catch { Write-Host ('  [WARN] 提权注入器校验跳过：' + $_.Exception.Message) }
 $pkg = Join-Path $dist ('PhoneAccess-Basic-' + $Version)
 if (-not (Test-Path -LiteralPath $pkg)) { throw ('找不到产物目录: ' + $pkg) }
 Copy-Item (Join-Path $stg 'run-autostart.vbs') (Join-Path $pkg 'run-autostart.vbs') -Force
