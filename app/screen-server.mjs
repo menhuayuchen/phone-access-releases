@@ -9183,6 +9183,55 @@ async function handler(req, res) {
   // 访问面由上面两道保证：① 只接受 tailnet 100.64/10 与本机来源（否则已 403）；② serve 本身限制 tailnet only。
   // 目标主机写死 127.0.0.1，端口来自用户自己添加的记录 → 不会变成任意跳板。
   try {
+    // 2026-11-24【小白友好·能回到画面】：/appwrap/<id> 是"带返回条的包装页"，
+    // 里面用 iframe 嵌应用；应用禁止被嵌入（X-Frame-Options/CSP）时给出"新窗口打开"按钮。
+    if (url.pathname.indexOf('/appwrap/') === 0) {
+      if (!WEBAPPS_ON) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('网页应用功能已关闭。');
+        return;
+      }
+      const _wid = appIdFromUrl('/app/' + String(url.pathname.slice('/appwrap/'.length) || '').split('/')[0]);
+      const _wapp = _wid ? findWebApp(_wid) : null;
+      if (!_wapp || _wapp.enabled === false) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('网页应用不存在或已停用。');
+        return;
+      }
+      const _nm = String(_wapp.name || _wapp.id).replace(/[<>&"]/g, function (c) { return ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]; });
+      const _base = '/app/' + _wapp.id + '/';
+      const _html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        + '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+        + '<title>' + _nm + '</title><style>'
+        + 'html,body{margin:0;height:100%;background:#0f1115;color:#e8eaee;font:14px system-ui,"Microsoft YaHei",sans-serif}'
+        + '#bar{position:fixed;top:0;left:0;right:0;height:auto;display:flex;align-items:center;gap:8px;'
+        + 'padding:calc(env(safe-area-inset-top,0px) + 8px) 10px 8px;background:#171a20;border-bottom:1px solid #262a33;z-index:10}'
+        + '#bar button{background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:9px;padding:8px 12px;font:inherit}'
+        + '#bar .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#C6CCD4;font-size:13px}'
+        + '#warn{display:none;padding:16px;line-height:1.7;font-size:13px;color:#C6CCD4}'
+        + '#warn a{color:#7ea6ff}'
+        + 'iframe{position:absolute;left:0;right:0;bottom:0;border:0;width:100%;background:#0f1115}'
+        + '</style></head><body>'
+        + '<div id="bar"><button id="back">← 返回画面</button><div class="nm">' + _nm + '</div>'
+        + '<button id="rl">刷新</button><button id="ext">新窗口</button></div>'
+        + '<div id="warn">这个网页不允许被嵌入显示。<br><br>'
+        + '<a id="openNew" href="' + _base + '">点这里在新窗口打开</a>（用浏览器/手机返回键回到画面）。</div>'
+        + '<iframe id="fr" src="' + _base + '"></iframe>'
+        + '<script>(function(){'
+        + 'var bar=document.getElementById("bar"),fr=document.getElementById("fr"),warn=document.getElementById("warn");'
+        + 'function lay(){var h=bar.getBoundingClientRect().height;fr.style.top=h+"px";}'
+        + 'lay();window.addEventListener("resize",lay);'
+        + 'setTimeout(lay,300);'
+        + 'document.getElementById("back").onclick=function(){try{history.length>1?history.back():location.href="/";}catch(e){location.href="/";}};'
+        + 'document.getElementById("rl").onclick=function(){try{fr.src=fr.src;}catch(e){}};'
+        + 'document.getElementById("ext").onclick=function(){try{window.open(fr.src,"_blank");}catch(e){}};'
+        + 'var t=setTimeout(function(){try{warn.style.display="block";fr.style.display="none";}catch(e){}},4500);'
+        + 'fr.onload=function(){try{clearTimeout(t);warn.style.display="none";fr.style.display="";}catch(e){}};'
+        + '})();</script></body></html>';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(_html);
+      return;
+    }
     if (url.pathname === '/app' || url.pathname.indexOf('/app/') === 0) {
       if (!WEBAPPS_ON) {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
