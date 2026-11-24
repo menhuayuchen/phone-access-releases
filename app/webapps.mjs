@@ -47,7 +47,7 @@ function cleanName(s) {
   return String(s || '').replace(/[\r\n\t]/g, ' ').trim().slice(0, 40);
 }
 function pub(a) {
-  return { id: a.id, name: a.name, port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0 };
+  return { id: a.id, name: a.name, port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0, qs: String(a.qs || '') };
 }
 
 export function initWebApps(here) {
@@ -59,7 +59,7 @@ export function initWebApps(here) {
     APPS = list
       .filter((a) => a && validId(a.id) && validPort(a.port) && cleanName(a.name))
       .slice(0, MAX_APPS)
-      .map((a) => ({ id: String(a.id), name: cleanName(a.name), port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0 }));
+      .map((a) => ({ id: String(a.id), name: cleanName(a.name), port: Number(a.port), enabled: a.enabled !== false, addedAt: Number(a.addedAt) || 0, qs: String(a.qs || '').slice(0, 400) }));
   } catch { APPS = []; }
 }
 
@@ -96,13 +96,20 @@ export function addWebApp(name, port) {
   if (!nm) return { ok: false, error: '名称不能为空' };
   // 2026-11-24【更好操作】：允许直接粘贴 "http://127.0.0.1:8080/xxx" 或 "127.0.0.1:8080"
   let p = port;
+  let qs = '';
   if (typeof p === 'string' && /:\/\//.test(p)) {
-    try { p = new URL(p).port || new URL(p).protocol.replace(':', '') === 'https' ? new URL(p).port : p; } catch { p = ''; }
-    if (!p) { try { p = String(new URL(String(port)).port); } catch { } }
+    // 2026-11-24【App 上最省事】：直接粘贴完整地址（含 ?token=…），端口和入口参数一起收下。
+    // 之后从「应用」点打开时自动带上，用户不用再拼 token。
+    try {
+      const u = new URL(String(port).trim());
+      p = u.port || (u.protocol === 'https:' ? '443' : '80');
+      qs = String(u.search || '').replace(/^\?/, '').slice(0, 400);
+    } catch { p = ''; }
   } else if (typeof p === 'string' && p.indexOf(':') > 0) {
     p = p.slice(p.lastIndexOf(':') + 1);
   }
   p = Number(String(p).replace(/[^0-9]/g, ''));
+  qs = String(qs || '').replace(/[\r\n]/g, '');
   if (!validPort(p)) return { ok: false, error: '端口要在 1024~65535 之间' };
   if (RESERVED_PORTS.has(p)) return { ok: false, error: '端口 ' + p + ' 是轻屏自己在用的，换一个' };
   if (APPS.length >= MAX_APPS) return { ok: false, error: '最多 ' + MAX_APPS + ' 个网页应用' };
@@ -111,7 +118,7 @@ export function addWebApp(name, port) {
   let id = 'port-' + p;
   let n = 2;
   while (APPS.some((a) => a.id === id)) { id = 'port-' + p + '-' + (n++); }
-  const app = { id, name: nm, port: p, enabled: true, addedAt: Date.now() };
+  const app = { id, name: nm, port: p, enabled: true, addedAt: Date.now(), qs: qs };
   APPS.push(app);
   save();
   STATUS.delete(id);
@@ -203,7 +210,10 @@ function upstreamPath(reqUrl, app) {
   let rest = p.indexOf(pref) === 0 ? p.slice(pref.length) : p.slice(PREFIX.length);
   const safe = safeRestPath(rest || '/');
   if (safe === null) return null;
-  return (safe === '/' ? '/' : safe) + qs;
+  // 2026-11-24：应用记录了入口参数（如一次性 token）且这次是入口请求 → 自动补上
+  let extra = '';
+  if (app && app.qs && !qs && (safe === '/' || safe === '/index.html')) extra = '?' + app.qs;
+  return (safe === '/' ? '/' : safe) + (qs || extra);
 }
 
 function upstreamHeaders(req, app) {

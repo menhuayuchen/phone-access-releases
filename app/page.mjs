@@ -727,7 +727,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.16';
+  const PA_PAGE_VER = '2026-11-24.17';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -9581,7 +9581,7 @@ bindImg(img);
       + '<details style="margin-top:10px"><summary style="font-size:12.5px;color:#7d838d;cursor:pointer">知道端口？手动添加</summary>'
       + '<div style="display:flex;gap:8px;align-items:center;margin-top:8px">'
       + '<input id="waName" placeholder="名称（如 AI 网页版）" maxlength="40" style="flex:1;min-width:0;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
-      + '<input id="waPort" placeholder="端口或地址" inputmode="numeric" maxlength="60" style="width:104px;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
+      + '<input id="waPort" placeholder="端口 或 完整地址（含 token）" inputmode="numeric" maxlength="60" style="width:132px;background:#14161c;color:#e8eaee;border:1px solid #34383f;border-radius:9px;padding:9px 11px;font:inherit">'
       + '<button id="waAdd" style="background:#2f6feb;color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit">添加</button>'
       + '</div></details>'
       + '<div id="waMsg" style="font-size:12.5px;color:#868c96;margin-top:8px"></div>';
@@ -14851,7 +14851,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.16';
+export const PAGE_VER = '2026-11-24.17';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

@@ -9243,7 +9243,8 @@ async function handler(req, res) {
         return;
       }
       const _nm = String(_wapp.name || _wapp.id).replace(/[<>&"]/g, function (c) { return ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]; });
-      const _base = '/app/' + _wapp.id + '/' + (url.search || '');
+      const _qs = url.search || (_wapp.qs ? ('?' + String(_wapp.qs)) : '');
+      const _base = '/app/' + _wapp.id + '/' + _qs;
       const _html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         + '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
         + '<title>' + _nm + '</title><style>'
