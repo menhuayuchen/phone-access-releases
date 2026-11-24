@@ -1,4 +1,5 @@
 import { PAGE, PAGE_VER } from './page.mjs';
+import { decide as policyDecide, nextTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT } from './policy.mjs';
 import os from 'node:os';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
@@ -302,6 +303,12 @@ let H264_MODE_AUTO = true;
 // 而"全自动"用户并不知道自己该降档。所以在**全自动档**下主动压到 1080p@30/8M；
 // 手动档一律不动（AGENTS：画质优化只许作用在全自动档），直连后就自动放开（缓存 30 秒刷新）。
 const RELAY_CAP = { w: 1920, fps: 30, kbps: 8000 };
+// 2026-11-24【策略收口】：链路/模式层的决策全部走 app/policy.mjs（纯函数，可测、可回显）。
+// 自动档在中继上不是"一刀切 1080p"，而是「保守起点 + 干净会话逐级抬到设备上限」；
+// 手动档**绝不强制降档**（用户 2026-11-24 明确要求：手动挡不能被锁死上限）。
+let AUTO_TIER = 0;             // 中继自动档当前阶梯（0 最保守，进到最后一格=设备上限）
+// 只验证不执行（排障/灰度用）：PA_POLICY_VERIFY=1 时策略只回显、不改任何参数
+const POLICY_VERIFY = process.env.PA_POLICY_VERIFY === '1';
 let PEER_LINK = { at: 0, kind: '', relay: '' };
 let __peerLinkBusy = false;
 function peerLinkRefresh() {
@@ -342,17 +349,19 @@ function peerLinkRefresh() {
 // ⚠ 2026-11-24【收口】：这个函数只读缓存，**绝不在请求路径里触发子进程** ——
 // 原来它会顺手 peerLinkRefresh()（spawn tailscale），结果页面每秒轮询 /h264-status 都可能碰一次
 // 子进程/磁盘，服务端一忙客户就"三个接口全超时"。刷新改由独立的定时器负责（见下面的 setInterval）。
+// 返回 null = 不干预（手动档 / 直连 / 还没探到）；返回对象 = 自动档在中继上的**起步**上限
 function relayAutoCap() {
-  if (PEER_LINK.kind !== 'relay') return null;
-  return {
-    w: RELAY_CAP.w,
-    fps: RELAY_CAP.fps,
-    // 2026-11-24【修正】: 分辨率/帧率是**链路约束**，任何画质模式都必须压（否则中继上 2560@60
-    // 一遇到全屏/最小化这种整屏变化就发巨帧 → 队列堵 → 客户看到"卡/慢"）；
-    // 码率属于用户的选择，只在全自动档才压（手动档尊重用户）。
-    kbps: H264_MODE_AUTO ? RELAY_CAP.kbps : 0,
-    relay: PEER_LINK.relay || '',
-  };
+  try {
+    const d = policyDecide({
+      mode: H264_MODE_AUTO ? 'auto' : 'manual',
+      link: PEER_LINK.kind || 'unknown',
+      tier: AUTO_TIER,
+      devCap: (DEVICE && DEVICE.caps) || null,
+      verifyOnly: POLICY_VERIFY,
+    });
+    if (!d || !d.enforce || !d.caps) return null;
+    return { w: d.caps.w, fps: d.caps.fps, kbps: Number(d.caps.kbps) || 0, relay: PEER_LINK.relay || '', tier: d.tier };
+  } catch { return null; }
 }
 // 每 30 秒自己刷一次（异步 execFile + 6 秒超时，绝不阻塞请求路径）；先等 8 秒，避开启动时的探针争抢
 try { setTimeout(function () { try { peerLinkRefresh(); } catch { } }, 8000); } catch { }
@@ -991,6 +1000,22 @@ function bwCapSessionEnd(st) {
     } catch { }
     if (sustained >= ceil * 0.6) bwCapNoteGood(cid);
     else if (sustained < ceil * 0.3) bwCapNotePinned(cid, sustained, Number(H264_FPS) || 60);
+    // 2026-11-24【自动档阶梯·用户要求"自动挡尽可能发挥设备上限"】：
+    // 干净的一整场（中位码率达到允许上限的 60%）→ 自动档抬一级（下次连接生效，不中途重建）；
+    // 上一场拥塞 → 退一级。只在自动档 + 中继生效 —— **手动档绝不改用户的选择**。
+    try {
+      if (H264_MODE_AUTO && PEER_LINK.kind === 'relay') {
+        const clean = sustained >= ceil * 0.6;
+        const before = AUTO_TIER;
+        AUTO_TIER = nextTier(AUTO_TIER, clean);
+        if (AUTO_TIER !== before) {
+          const s = RELAY_AUTO_LADDER[AUTO_TIER];
+          console.log('h264: [policy] 中继自动档' + (clean ? '抬档' : '退档') + '：第 ' + (before + 1) + ' → 第 ' + (AUTO_TIER + 1)
+            + ' 级（' + (clean ? '上一场跑满' : '上一场拥塞') + '，下次连接生效；' + (s ? (s.w + 'x?@' + s.fps) : '') + '）');
+          try { h264LogEvent('策略: 中继自动档 ' + (before + 1) + '→' + (AUTO_TIER + 1) + ' 级'); } catch { }
+        }
+      }
+    } catch { }
   } catch { }
 }
 function devProfNoteDecodeFail(cid, failedW) {
@@ -12596,6 +12621,22 @@ async function handler(req, res) {
       linkKind: (function () { try { return PEER_LINK.kind || ''; } catch { return ''; } })(),
       // 2026-11-24：画质模式（全自动=1）。排障时能一眼看出"用户是不是全自动"，免得好几轮对不上。
       modeAuto: H264_MODE_AUTO ? 1 : 0,
+      // 2026-11-24【策略回显】：当前模式/链路/阶梯/是否强制 + 为什么（一条可读的决策链）
+      policy: (function () {
+        try {
+          const d = policyDecide({
+            mode: H264_MODE_AUTO ? 'auto' : 'manual',
+            link: PEER_LINK.kind || 'unknown',
+            tier: AUTO_TIER,
+            devCap: (DEVICE && DEVICE.caps) || null,
+            verifyOnly: POLICY_VERIFY,
+          });
+          return {
+            mode: d.mode, link: d.link, tier: d.tier, ladder: RELAY_AUTO_LADDER.length,
+            enforced: !!d.enforce, caps: d.caps, note: d.hint || '', why: d.why || [],
+          };
+        } catch { return null; }
+      })(),
       relayCap: (function () {
         try {
           const c = relayAutoCap();
