@@ -1944,7 +1944,9 @@ float4 ps_main(VToP i) : SV_Target
         bool cbr = args.Length > 7 && args[7].ToLowerInvariant() == "cbr";
         wsMode = args.Length > 8 && args[8] == "ws";
         dualMode = args.Length > 9 && args[9] == "dual";
-        // 2026-11-24：--vbv-bits N / --vbv-bits=N（单帧上限，单位 bit；只缩小 VBV）
+        // 2026-11-24：参数错位保护 —— 如果 args[10] 是 --xxx（附加参数被插到位置参数中间），
+        // 就别按 dual 解析（否则 int.Parse 抛异常 → 进程退出 → HEVC/H.264 都起不来）。
+        if (dualMode && args.Length > 10 && args[10] != null && args[10].StartsWith("--")) dualMode = false;        // 2026-11-24：--vbv-bits N / --vbv-bits=N（单帧上限，单位 bit；只缩小 VBV）
         for (int ai = 0; ai < args.Length; ai++)
         {
             string a = args[ai] == null ? "" : args[ai];

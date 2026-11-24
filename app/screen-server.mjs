@@ -4086,7 +4086,6 @@ function h264Start() {
         const _fb = frameBudgetBytes({ kbps: H264_KBPS, fps: H264_FPS, queueBytes: h264WsHighNow(), link: PEER_LINK.kind });
         const _fbBits = Math.round(_fb * 8);
         if (_fbBits > 0) {
-          nargs.push('--vbv-bits', String(_fbBits));
           h264.frameBudget = _fb;
           h264.frameBudgetBits = _fbBits;
           try { console.log('h264: [frame-cap] 单帧上限 ' + Math.round(_fb / 1024) + 'KB（' + Math.round(_fbBits / 1000) + 'kbit；队列 ' + Math.round(h264WsHighNow() / 1024) + 'KB，' + H264_KBPS + 'kbps@' + H264_FPS + '）'); } catch { }
@@ -4098,6 +4097,11 @@ function h264Start() {
       const __p2 = __dualNat ? h264EffectiveDualProfile() : null;
       if (__p2) { h264.lastDualProfile = __p2; }
       if (__p2) nargs.push('dual', String(__p2.w), String(__p2.h), String(__p2.fps), String(__p2.kbps), h264DualS2Codec());
+      // 2026-11-24【真故障修复】：--vbv-bits 原来插在 dual 参数**前面**，把位置参数全错位：
+      // args[9] 不再是 'dual'（dualMode=false）、args[10] 变成 '--vbv-bits' 会被当 w2 解析 →
+      // 双路配置全乱 → [s1] init stream 1 失败 → HEVC 连败 3 次进冷却 → 永远 H.264。
+      // 附加参数只能放**最后**（位置参数固定在 0..14）。
+      try { if (Number(h264.frameBudgetBits) > 0) nargs.push('--vbv-bits', String(h264.frameBudgetBits)); } catch { }
       h264.dualProfile = __p2 || null;
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
       // 2026-11-19（A 方案）：把源裁剪矩形交给编码器（具名参数，位置无关）
