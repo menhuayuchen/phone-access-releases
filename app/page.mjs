@@ -165,9 +165,16 @@ body.mini #stage { position:fixed; inset:0; flex:none; }
           font:12px/1.45 ui-monospace,Consolas,monospace; white-space:pre-wrap; word-break:break-all; }
 #cmdout.on { display:block; }
 /* 2026-11-07：真光标/外接鼠标模式下隐藏系统光标，只显示我们自己画的光标 */
-body.mouse-real #overlay, body.mouse-real #vid, body.mouse-real #stage, body.mouse-real canvas { cursor: none !important; }
+/* 2026-11-23【线上事故修复】：**电脑浏览器一律不隐藏本地光标**。
+   真光标是靠 CSS 隐藏本地光标 + overlay 重画跨网络回来的光标位图；PC 的鼠标是绝对定位、
+   本该即时跟手，overlay 一旦滞后或没收到位图，用户看到的就是"光标不见了 / 点不准"
+   （客户 PC 控 PC 的真实事故）。用 body.pa-desktop 排除。 */
+body.mouse-real:not(.pa-desktop) #overlay, body.mouse-real:not(.pa-desktop) #vid,
+body.mouse-real:not(.pa-desktop) #stage, body.mouse-real:not(.pa-desktop) canvas { cursor: none !important; }
 /* 2026-11-21（用户反馈"像两个指针在抢鼠标"）：游戏鼠标开着时把本机指针也藏掉 */
-body.gm-on, body.gm-on *, html.gm-on, html.gm-on * { cursor: none !important; }
+/* 2026-11-23：同上 —— 电脑浏览器不藏（游戏模式在桌面已被禁用，这里再兜一层） */
+body.gm-on:not(.pa-desktop), body.gm-on:not(.pa-desktop) *,
+html.gm-on:not(.pa-desktop), html.gm-on:not(.pa-desktop) * { cursor: none !important; }
 /* 2026-11-21：真实光标叠加层在用时，旧的 #mcur / 黄点一律不显示（避免"两个光标"） */
 body.mouse-real #mcur, body.mouse-real #dot, body.gm-on #mcur, body.gm-on #dot { display: none !important; }
 @media (max-width: 960px) {
@@ -630,6 +637,7 @@ body.ha-right #paHandle {
   <!-- 2026-11-09：断线时原来只能刷新页面；给一个明确入口 -->
   <div class="paSheetFoot">
     <button id="paReconnect" type="button" title="重新建立连接">重新连接</button>
+    <button id="paSelfTest" type="button" title="连接自检：依次测 HTTP 通路 / WebSocket 握手 / 服务端编码器状态，并把结论显示出来（不上报、不改任何设置）">连接自检</button>
   </div>
 </div>
 <div id="srcSheet" role="dialog" aria-label="选择显示来源">
@@ -718,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-22.09';
+  const PA_PAGE_VER = '2026-11-23.30';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1088,12 +1096,24 @@ const btnKb = document.getElementById('kbBtn');
 // 2026-11-07：电脑浏览器适配——有精确指针且没有触摸设备 = 桌面
 const IS_DESKTOP = (function () {
   try {
+    // 2026-11-23【线上事故修复】：加 UA 兜底。
+    // 老判定只看 (pointer: fine) 且非 (pointer: coarse) —— **带触摸屏的 Windows 笔记本**
+    // 可能两条都命中（主指针被报成 coarse），于是被当成手机；电脑上的"游戏鼠标(pointer lock)"
+    // 就不会被禁用，结果是：锁一开光标消失、又点不到任何按钮，而电脑没有触屏可以替代。
+    const ua = navigator.userAgent || '';
+    if (/Android|iPhone|iPad|iPod|Mobile|HarmonyOS|MicroMessenger/i.test(ua) && !/Windows NT/i.test(ua)) return false;
+    if (/Windows NT|Macintosh|X11|CrOS|Linux x86_64/i.test(ua)) return true;
     // 主指针是精确指针（鼠标/触控板）且不是触摸主指针 = 电脑浏览器。
     // 注意不能用 any-pointer: coarse —— 带触屏的电脑会同时命中，会被误判成手机。
     return window.matchMedia('(pointer: fine)').matches
       && !window.matchMedia('(pointer: coarse)').matches;
   } catch (e) { return false; }
 })();
+// 2026-11-23【线上事故修复】：标记"电脑浏览器"。CSS 用它排除「隐藏本地光标」的规则 ——
+// PC 上隐藏系统光标、靠 overlay 重画远程光标位图，一旦滞后就是"光标看不见/点不准"。
+if (IS_DESKTOP) {
+  try { document.body.classList.add('pa-desktop'); document.documentElement.classList.add('pa-desktop'); } catch (e) { }
+}
 function hintText() {
   return IS_DESKTOP
     ? '鼠标：点=左键 · 拖动=拖拽 · 双击=双击 · 右键=右键 · 滚轮=滚动 · Ctrl+滚轮=缩放'
@@ -1460,6 +1480,7 @@ async function postMode(patch) {
 // 全分辨率一张约 390KB、2 帧/秒 = 780KB/s；1280 宽 q45 只有几十 KB，省一个数量级。
 // 省流量的轮询间隔（毫秒）。HUD 文案引用它，避免改了间隔界面还骗人。
 const LOWBW_MS = 200;
+let lowBwErrs = 0;   // 2026-11-23：/frame.jpg 连续失败计数（防黑屏：要能看到提示并自动重试）
 function lowBwWidth() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssW = window.innerWidth || 1280;
@@ -1488,6 +1509,20 @@ function stopLowBw() {
 function startLowBw() {
   stopLowBw();
   if (!img.classList.contains('show')) return;
+  // 2026-11-23（防黑屏）：/frame.jpg 连续拉不到时不能静默留一块黑屏。
+  // 客户现场就是"低频画面 + 怎么操作都不动"，我们连"拉不到帧"都没有任何提示。
+  try {
+    img.onerror = function () {
+      try {
+        lowBwErrs = (lowBwErrs || 0) + 1;
+        if (lowBwErrs >= 3) {
+          setStat('低频画面拉不到画面（连续 ' + lowBwErrs + ' 次）：正在自动重试…');
+          if (lowBwErrs >= 6) { lowBwErrs = 0; setTimeout(function () { if (state.mode === 'mjpeg') startLowBw(); }, 1500); }
+        }
+      } catch (e) { }
+    };
+    img.onload = function () { try { lowBwErrs = 0; } catch (e) { } };
+  } catch (e) { }
   img.src = lowBwUrl();
   // 2026-11-17（用户反馈"兜底很卡"）：改成**动态帧率**。
   //   静止：5fps（省流量，跟以前一样）
@@ -1662,6 +1697,17 @@ function hqApply(j) {
       }
     }
   } catch (e) { }
+  // 2026-11-23【超级兜底·告知用户】：服务端发现"手动设的档位超出这台设备/网络能力、一直黑屏"
+  // 会自动降一档。降档必须告诉用户，否则他会以为"我自己改的怎么被改了"。
+  try {
+    if (j && Number(j.rescueAt) > 0 && Number(j.rescueAt) !== Number(window.__paLastRescueAt || 0)) {
+      window.__paLastRescueAt = Number(j.rescueAt);
+      if (Date.now() - Number(j.rescueAt) < 120000) {
+        setNote('你的画质设置超出这台设备/网络的能力，已自动降到当前可用档位'
+          + '（设置里仍可手动改回去；也可以先选「全自动」让它自己找最优）', 14000);
+      }
+    }
+  } catch (eR) { }
   if (!j || !j.ok) return;
   HQMODE.effFps = Number(j.fps) || 0; HQMODE.effKbps = Number(j.kbps) || 0;
   // 2026-11-17（换档提示）：记住服务端**实际发送宽度**，切档前用来判断"这次会不会真的变档"。
@@ -3815,7 +3861,9 @@ window.__hevcState = function () {
     return {
       caps: { wc: __hevcCap.wc | 0, hw: __hevcCap.hw | 0, main10: __hevcCap.main10 | 0, rtp: __hevcCap.rtp | 0, done: __hevcCap.done | 0 },
       ready: hevcCapReady(), blocked: hevcFallbackBlocked(), negFail: !!HEVC_NEG_FAIL_AT,
-      retryInMs: left > 0 ? left : 0, codec: cur, chan: chan, wsFailed: (window.__paWsHevcFailed === 1), native: (window.__paNativeEncoder === true)
+      retryInMs: left > 0 ? left : 0, codec: cur, chan: chan, wsFailed: (window.__paWsHevcFailed === 1), native: (window.__paNativeEncoder === true),
+      // 2026-11-23：实际后端（nvenc/mf/ffmpeg）。标签与诊断都用它，别用 native
+      backend: String(window.__paEncBackend || '')
     };
   } catch (e) { return { caps: {}, ready: false, blocked: false, retryInMs: 0, codec: "" }; }
 };
@@ -3854,7 +3902,11 @@ function hevcRowBind(box) {
         var s = window.__hevcState();
         var cur = s.codec === "hevc" ? "HEVC" : (s.codec === "h264" ? "H.264" : "未连接");
         var chTxt = s.chan === "ws" ? "（WebSocket·页面解码）" : (s.chan === "rtc" ? "（WebRTC）" : "");
-        st.textContent = cur + chTxt + (s.blocked ? "（HEVC 已暂停）" : "") + (s.native ? " · 零拷贝编码" : "");
+        // 2026-11-23：标签改用**实际后端**（nvenc/mf/ffmpeg）。原来读 native（= 下一个会不会用
+        // nvenc），会把跑着 ffmpeg 的机器显示成"零拷贝编码"，排查时被它带偏过。
+        var _bt = String(s.backend || '');
+        var _btTag = _bt === 'nvenc' ? " · 零拷贝" : (_bt === 'mf' ? " · 核显硬编" : (_bt === 'ffmpeg' ? " · 通用编码" : ""));
+        st.textContent = cur + chTxt + (s.blocked ? "（HEVC 已暂停）" : "") + _btTag;
         st.style.color = s.codec === "hevc" ? "#8CE58C" : (s.blocked ? "#ffb454" : "#c9ccd1");
         if (s.blocked) {
           msg.textContent = "HEVC 遇到问题后页面自动停用了它" + (s.retryInMs > 0 ? ("（约 " + Math.ceil(s.retryInMs / 1000) + " 秒后会自动再试）") : "") + "；网络恢复后可以点右边按钮立刻重试";
@@ -3881,6 +3933,15 @@ function hevcRowBind(box) {
         } else {
           msg.textContent = "本机支持 HEVC，当前是 H.264；点右边可切回 HEVC";
         }
+        // 2026-11-23：在这一行末尾统一挂「定位问题」入口（不改上面任何原有文案）。
+        // 点进去就是 /clarity-diag：显卡归属 / 采集与编码两道探针 / 最近失败原因 / 一句话结论。
+        try {
+          var _dtxt = String(msg.textContent || '');
+          if (_dtxt && _dtxt.indexOf('定位问题') < 0) {
+            var _safe = _dtxt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            msg.innerHTML = _safe + ' · <a href="/clarity-diag?k=' + encodeURIComponent(KEY) + '" target="_blank" style="color:#7cc4ff;text-decoration:underline">定位问题</a>';
+          }
+        } catch (e3) { }
       } catch (e) { }
     }
     paint();
@@ -4894,6 +4955,21 @@ function paClientId() {
 }
 
 function rtc264Wanted() {
+  // 2026-11-23（防黑屏）：回落标记先看**内存**。原来只写 URL + sessionStorage，
+  // WebView / 隐私模式 / 被清理的 PWA 里这两处都可能写失败 → 这里继续返回 true →
+  // "RTC 失败 → 回落 → 没有 WebCodecs → 再试 RTC" 的死循环，客户看到的就是黑屏/卡死。
+  try {
+    if (window.__paRtc264OffMem) {
+      // 2026-11-23：调试开关优先 —— ?rtc264=1 / relay 是"强制走 RTC"，
+      // 不能被之前那次回落标记挡住（否则排障时怎么加参数都进不去）。
+      var _fm = '';
+      try { _fm = String(new URLSearchParams(location.search).get('rtc264') || ''); } catch (e2) { }
+      if (_fm !== '1' && _fm !== 'relay') {
+        if (Date.now() - Number(window.__paRtc264OffMem) < 10 * 60 * 1000) return false;
+        window.__paRtc264OffMem = 0;
+      }
+    }
+  } catch (e) { }
   // 2026-11-21（http 入口掉 5fps 兜底的真因）：下面那条"原生编码器只喂 WS，所以不许走 RTC"
   // 只对**能用 WS 的通道**成立。没有 WebCodecs 的通道（http / 老浏览器）根本用不了 WS 通道，
   // 对它来说 RTC 是唯一的高清路 —— 而服务端在硬 H.264 规则里已经为它把主路切成 H.264 了。
@@ -4943,11 +5019,22 @@ function rtc264Wanted() {
 function rtc264Fallback(why) {
   try { console.log('rtc264 fallback: ' + why); } catch (e) { }
   stopRtc264('fallback:' + why);
+  // 2026-11-23（防黑屏）：内存里也记一份（原因见 rtc264Wanted 顶部注释）
+  try { window.__paRtc264OffMem = Date.now(); } catch (e) { }
   try {
     const u = new URL(location.href);
     u.searchParams.set('rtc264', '0');      // 记住这次失败，别在重连循环里反复试 WebRTC
     history.replaceState(null, '', u.toString());
   } catch (e) { }
+  // 2026-11-23：没有 WebCodecs（http 入口）时 WS 那条路根本不存在 —— 再 startH264() 只会
+  // 绕一圈回到"没有 WebCodecs"，最后掉 5fps。这里直接给低频画面并把原因说清楚。
+  let _hasWc = false;
+  try { _hasWc = !!(window.VideoDecoder && window.EncodedVideoChunk); } catch (e) { }
+  if (!_hasWc) {
+    try { setNote('这台设备走不了高清：http 地址没有 WebCodecs，WebRTC 也没连上 → 已切到低频画面。换成 https 地址可恢复高清。', 15000); } catch (e) { }
+    startMjpeg('http 地址：WebRTC 没连上，没有其他高清通道');
+    return;
+  }
   setNote('WebRTC 没连上，已回到高清模式', 5000);
   startH264();
 }
@@ -5102,6 +5189,16 @@ function updateWsHud() {
     const fps = Number(h264.fps) || 0;
     // 2026-11-17：标签跟着**实际 codec** 走（以前写死 H.264，WS+HEVC 时误导排障）
     const _codecTag = (String(h264.codec || '').toLowerCase() === 'hevc') ? 'HEVC' : 'H.264';
+    // 2026-11-23【HUD 自相矛盾修复】：第一段（模式徽标 #stat）原来只在建连时写一次，
+    // 之后一旦 codec 变了（回退 H.264 / 服务端反向切 / init 带回来的 kind 不同）就停在旧值 ——
+    // 客户实拍：第一段「HEVC（WebSocket·页面解码）」、第二段「H.264 连接中」，两条信息互相打架。
+    // 现在由 HUD 每秒顺手把第一段校准到**实际 codec**，两段永远一致。
+    try {
+      if (window.__paStatCodec !== _codecTag) {
+        window.__paStatCodec = _codecTag;
+        setStat('高清 · ' + _codecTag + '（WebSocket·页面解码）' + ((h264.stream === 2) ? ' · 流2' : ''));
+      }
+    } catch (eSt) { }
     // 2026-11-17：统一口径「模式/编码 · 分辨率 · 帧率 · 码率」，手机端换行也不丢字段
     // 2026-11-21（HUD 修正）：WS 没有"直连/中继"（那是 WebRTC 的 ICE 用词），这里写编码事实：
     // nvenc 零拷贝 / mf 核显硬编 / 纯 ffmpeg 不写后缀。
@@ -5128,7 +5225,16 @@ async function startH264() {
   try { syncWin264(); } catch (e) { }  // 单窗口采集开关：切到清晰模式时把当前窗口/全屏重新告诉服务端
   try { sendCaptureArgs(false); } catch (e) { }   // 显示器序号 + 裁剪矩形；2026-11-14：不再强制（force=true 会每次重连都重复下发）
   let st = null;
-  try { st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })).json(); } catch (e) { st = null; }
+  // 2026-11-23【现场：服务端被软编打满时 /h264-status 要 4 秒】——页面干等会让「点清晰像没反应」，
+  // 而且建 WS 被推迟到 4 秒之后（客户体感就是反复重连）。3 秒拿不到就用 null 继续，
+  // codec 稍后由 h264-init 里的真实 kind 校正，不会错。
+  try {
+    var _sc = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var _scT = setTimeout(function () { try { if (_sc) _sc.abort(); } catch (e0) { } }, 3000);
+    try {
+      st = await (await fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store', signal: _sc ? _sc.signal : undefined })).json();
+    } finally { clearTimeout(_scT); }
+  } catch (e) { st = null; }
   h264.rtcEnabled = !!(st && st.rtc && st.rtc.enabled);
   // 2026-11-17（阶段 2）：服务端如果开了原生编码器（零拷贝 NVENC，只喂 WS 通道），
   // 那所有客户端都要走 WS —— 因为原生编码器一条流服务所有人，不能和 ffmpeg/RTC 并存。
@@ -5136,6 +5242,9 @@ async function startH264() {
   // ① HUD 的"零拷贝"后缀；② _isWv（要不要走 WS）。只置 true 不清零的话，主路从 nvenc
   // 切成 ffmpeg H.264 之后，HUD 会继续谎报"零拷贝"，下次判 _isWv 也会被带偏。
   try { window.__paNativeEncoder = !!(st && st.nativeEncoder === true); } catch (e) { }
+  // 2026-11-23：把**实际在用的后端**也存下来。设置面板的标签必须用它，不能用 nativeEncoder
+  //（后者只表示"下一个会不会用 nvenc"，拿它当标签会把 ffmpeg 机器显示成"零拷贝编码"，误导排查）。
+  try { window.__paEncBackend = String((st && (st.encoder || st.ffEncoder)) || ''); } catch (e) { }
   // 2026-11-21（混合显卡 / mf 后端）：mf（核显硬编）也**只喂 WS 通道**，但它不是"零拷贝"，
   // 所以单开一个标记，别去污染 __paNativeEncoder（那个还管 HUD 文案）。
   // 页面据此让 HEVC 走 WS —— 否则会走 RTC，而 WebRTC 不认 H.265，只能退 H.264 低分辨率。
@@ -5499,7 +5608,7 @@ async function startH264() {
           // 我们接的是**运行中的实时流**，连上的瞬间多半是 delta 帧 —— 所以这里标记"等关键帧"，
           // 收到第一个 key 帧之前把 delta 全丢掉（关键帧间隔 0.5 秒，最多等半秒）。
           h264.needKey = true;
-          h264.configured = true; h264.bootTries = 0; h264.errCount = 0; setNote('HD init ok', 4000);
+          h264.configured = true; h264.bootTries = 0; h264.errCount = 0; h264.rcTries = 0; setNote('HD init ok', 4000);
         } catch (e) {
           console.log('h264 configure failed', e && e.message);
           // 2026-11-17：WS+HEVC 试点失败 → 先回 H.264（同一条通道，只换 codec），
@@ -5629,10 +5738,28 @@ async function startH264() {
       }
     }
   };
-  sock.onclose = function () {
+  sock.onclose = function (ev) {
+    // 2026-11-23（现场定位：远端客户"一直连接中 / HD 连接关闭"）：把关闭码/原因报回服务端日志。
+    // 1006 = 握手被拒（403/401/503）或网络断；1000/1001 = 正常关闭；服务端踢人会带自己的码。
+    // 限频 60 秒一条，避免重连风暴刷屏。
+    try {
+      var _n0 = Date.now();
+      if (!window.__paWsCloseRepAt || _n0 - window.__paWsCloseRepAt > 60000) {
+        window.__paWsCloseRepAt = _n0;
+        wsFailReport('close code=' + ((ev && ev.code) | 0) + ' reason=' + String((ev && ev.reason) || '').slice(0, 60)
+          + ' codec=' + String(h264.codec || '') + ' stream=' + (h264.stream | 0)
+          + ' wss=' + (location.protocol === 'https:' ? 1 : 0));
+      }
+    } catch (e1) { }
     setNote('HD 连接关闭', 5000);
     if (state.mode !== 'h264' || stopped) return;
-    setTimeout(function () { if (state.mode === 'h264') restartH264(); }, 1500);
+    // 2026-11-23【客户反馈"点一下卡几分钟/直接黑屏"的真因】：编码器起不来时，WS 建了又断，
+    // 原来**固定 1.5 秒**重连 → 每秒打一轮 /h264-status + /h264-stream-pick + 重建解码器 +
+    // 服务端反复尝试起编码器 → 手机主线程被拖死（点击要等几分钟）。
+    // 改成指数退避：1.5s → 3s → 6s → 12s → 30s 封顶；真正收到 init 后复位（见 onmessage 里成功分支）。
+    try { h264.rcTries = (h264.rcTries || 0) + 1; } catch (e0) { }
+    var _rcDelay = Math.min(30000, Math.round(1500 * Math.pow(2, Math.min(4, Math.max(0, (h264.rcTries || 1) - 1)))));
+    setTimeout(function () { if (state.mode === 'h264') restartH264(); }, _rcDelay);
   };
   h264.failTimer = setTimeout(function () {
     if (state.mode === 'h264' && !h264.configured) {
@@ -5655,7 +5782,10 @@ async function startH264() {
       setNote('高清模式多次连不上，已切到低频画面', 6000);
       startMjpeg();
     }
-  }, 5000);  };
+  // 2026-11-23【低延迟】：原来 5 秒才判"没有 init"。高 RTT 链路（实测客户 rtt=3.8s）下
+  // 5 秒只够一个往返，误判/干等都会让"点清晰像没反应"。缩到 3.5 秒：更早放弃并重试，
+  // 但留足一个半 RTT 的余量，不误杀慢链路。
+  }, 3500);  };
 
   connectWs();
 }function restartH264() { if (h264Supported()) startH264(); else startMjpeg(); }
@@ -5882,6 +6012,8 @@ function startMjpeg(why) {
   }
   try { window.__paLowWhy = _lw; } catch (e) { }
   setStat('低频画面 · ' + _lw);
+  // 2026-11-23：掉兜底时必须告诉客户"去哪看原因"，否则只能来问我们。
+  try { setNote('低频画面：' + _lw + '。具体原因可在「设置 → 画质与流量 → 定位问题」查看。', 12000); } catch (e) { }
 }
 // 2026-11-17（真机实测踩到）：**服务端重启 6 秒就能把设备打进"低频画面 5fps"，而且回不来。**
 // 原因：落到兜底要靠 pollStats 里的"服务端恢复（wasDown）"才会切回高清，可是 6 秒的重启里
@@ -5890,6 +6022,11 @@ function startMjpeg(why) {
 // 现在改成主动重试：只要还停在兜底模式、且这台设备本来就有 WebCodecs，就每 20 秒试一次回高清，
 // 最多 6 次；回到高清后计数清零（下次再掉还有 6 次机会）。
 let _fbRetryAt = 0, _fbRetryN = 0;
+// 2026-11-23【审计修复·判死无恢复】：原来「_fbRetryN」到 6 就**永久放弃**重试回高清，
+// 唯一的恢复路径是用户手动点「清晰」——但服务端明明可能早就恢复了（重启/编码器自己好了）。
+// 现在加一条有界恢复：放弃后**每 5 分钟**清零一次，重新给一轮 6 次机会。
+// 规则来源：项目 AGENTS 的 10287a02「任何缓存 false/失败状态都必须有恢复路径」，我这两天违反了两次。
+let _fbResetAt = 0;
 setInterval(function () {
   try {
     if (state.mode !== 'mjpeg') { if (_fbRetryN) _fbRetryN = 0; return; }
@@ -5897,7 +6034,13 @@ setInterval(function () {
     if (window.__paSrvDown === 1) return;                             // 服务端还没回来，别浪费次数
     const now = Date.now();
     if (now - _fbRetryAt < 20000) return;
-    if (_fbRetryN >= 6) return;
+    // 2026-11-23【恢复路径】：放弃（≥6 次）之后每 5 分钟重来一轮，别永久停在低频画面。
+    if (_fbRetryN >= 6) {
+      if (now - _fbResetAt < 300000) return;
+      _fbResetAt = now;
+      _fbRetryN = 0;
+      try { console.log('低频画面：本轮重试用尽 → 5 分钟后重新开一轮'); } catch (eFR) { }
+    }
     _fbRetryAt = now; _fbRetryN++;
     try { window.__paWsHevcFailed = 0; window.__paWsHevcTriedH264 = 0; h264.bootTries = 0; h264.errs = 0; } catch (e) { }
     try { console.log('低频画面重试回高清（第 ' + _fbRetryN + ' 次）'); } catch (e) { }
@@ -6422,6 +6565,9 @@ btnCrisp.addEventListener('click', async () => {
   state.mode = 'h264';
   btnCrisp.classList.add('on');
   btnSmooth.classList.remove('on');
+  // 2026-11-23【审查修复】：重连退避（rcTries）是给"自动重连"用的；用户**手动**点清晰属于明确意图，
+  // 必须立刻重来，否则退避已经涨到 30 秒时，用户点了还要干等半分钟（体验上等于"没反应"）。
+  try { h264.rcTries = 0; } catch (eRc) { }
   applyRect();
   stopRtc();
   try { await fetch('/rtc-off', { method: 'POST' }); } catch (e) {}
@@ -6820,8 +6966,28 @@ cmdtext.addEventListener('keydown', (e) => {
 // 光标位置由游戏自己锁定/隐藏；我们只负责把手指位移换算成系统级的相对位移。
 // 状态挂 window：页面有多个 <script> 块，局部变量跨块读不到（实测踩过）。
 window.__paGameMouse = window.__paGameMouse || { on: false, last: { x: 0, y: 0 }, sens: 1.6, stat: { n: 0, dx: 0, dy: 0 } };
-try { if (localStorage.getItem('paGameMouse') === '1') { window.__paGameMouse.on = true; document.body.classList.add('gm-on'); document.documentElement.classList.add('gm-on'); } } catch (e) { }
-function paGameOn() { try { return !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e) { return false; } }
+// 2026-11-23【线上事故修复】：**电脑浏览器一律不启用"游戏鼠标"**。
+// 它的核心是 requestPointerLock()：锁定后浏览器隐藏光标、坐标变成相对位移、滚轮改派到 document。
+// PC 用户本来就有真实鼠标，这三条全是负收益，实测表现为「光标看不见 + 点不准 + 滚轮失效」。
+// 手机/平板（外接鼠标或触屏）继续保留这个功能。
+try {
+  if (localStorage.getItem('paGameMouse') === '1' && !IS_DESKTOP) {
+    window.__paGameMouse.on = true;
+    document.body.classList.add('gm-on'); document.documentElement.classList.add('gm-on');
+  } else if (IS_DESKTOP) {
+    // 电脑浏览器上把历史遗留的开启状态清掉（否则每次打开都进锁定态）
+    try { localStorage.removeItem('paGameMouse'); } catch (e0) { }
+    try { document.body.classList.remove('gm-on'); document.documentElement.classList.remove('gm-on'); } catch (e0) { }
+  }
+} catch (e) { }
+function paGameOn() {
+  try {
+    if (IS_DESKTOP) return false;
+    // 2026-11-23 逃生门：?nogame=1 强制关掉游戏鼠标（localStorage 被写脏 / 判定失误时也能救）
+    try { if (/[?&]nogame=1(&|$)/.test(location.search)) return false; } catch (e1) { }
+    return !!(window.__paGameMouse && window.__paGameMouse.on);
+  } catch (e) { return false; }
+}
 // 2026-11-22（用户：为什么按一下右键就一直开镜？）：游戏模式右键原来只有"开关式"（点一下一直按住），
 // 那是 2026-11-21 为了绕开"系统不投递第二个鼠标键、没法边瞄准边开火"做的权宜。
 // 现在改成**可选语义**，默认 hold = 物理语义：按下开镜、**松开就结束**。
@@ -7480,6 +7646,19 @@ function paDbg(s) {
 try {
   document.addEventListener('pointerlockchange', function () {
     paDbg('LOCKCHG ' + (document.pointerLockElement ? 'locked' : 'free'));
+    // 2026-11-23【线上事故修复】：不该锁定的时候（电脑浏览器 / 非游戏模式）立刻解锁。
+    // 锁定态下光标被浏览器藏掉、坐标变成相对位移 → 用户表现为"光标没了 + 点不准 + 滚轮失效"，
+    // 而页面自己没有任何退出入口（只能按 Esc 或刷新），必须自动兜底。
+    try {
+      if (document.pointerLockElement && (IS_DESKTOP || !paGameOn())) {
+        document.exitPointerLock();
+        paDbg('LOCK-AUTO-EXIT');
+      } else if (document.pointerLockElement) {
+        // 2026-11-23：手机外接鼠标进游戏模式后，**只有触屏能点 UI**（鼠标被锁在画面上）。
+        // 给用户一个明确出口，别让它像卡死。
+        try { setNote('游戏鼠标已锁定（鼠标只控制电脑画面）：按 Esc 或点屏幕退出', 6000); } catch (e2) { }
+      }
+    } catch (e) { }
   });
   document.addEventListener('pointerlockerror', function () { paDbg('LOCKERR'); });
   setInterval(function () {
@@ -7780,7 +7959,10 @@ overlay.addEventListener('pointerdown', (e) => {
     // 游戏模式下把右键改成**开关式按住**：点一下 = 一直按住（ADS/瞄准保持），再点一下 = 松开。
     // 这样左手右键开关瞄准、右手左键随时开火，不再需要同时按住两个键。
     // （按键已经在上面按位掩码处理完）
-    try { overlay.setPointerCapture(e.pointerId); } catch (err) { }
+    // 2026-11-23【用户要求·关键）：**普通模式不要捕获指针**。
+    // 捕获后鼠标虽然能移出画面，但所有事件仍派发给 overlay → 移到工具栏上点不动任何按钮；
+    // 电脑没有触屏可以替代（手机有）。捕获只在游戏模式（相对视角需要连续位移）保留。
+    if (paGameOn()) { try { overlay.setPointerCapture(e.pointerId); } catch (err) { } }
     e.preventDefault();
     return;
   }
@@ -7959,12 +8141,16 @@ overlay.addEventListener('pointermove', (e) => {
       try { document.body.classList.add('ext-mouse'); } catch (e) { }
       try { hideMouseCur(); } catch (e) { }
       try { if (window.__paCurLocal) window.__paCurLocal(pm.x, pm.y); } catch (e) { }
+      // 真光标模式：黄点不显示（否则两个光标）
+      const dd = document.getElementById('dot');
+      if (dd) dd.style.display = 'none';
     } else {
       try { document.body.classList.remove('ext-mouse', 'mouse-real'); } catch (e) { }
       try { hideMouseCur(); } catch (e) { }
+      // 2026-11-23【用户要求】：黄点模式下鼠标悬停必须画黄点 ——
+      // 画面里系统光标已经被藏掉，这里不画就是"屏幕上什么都没有"。
+      try { showDot(qm.x, qm.y); } catch (e) { }
     }
-    const dd = document.getElementById('dot');
-    if (dd) dd.style.display = 'none';
     return;
   }
   if (!state.control || !ptr || ptr.up) return;
@@ -8357,11 +8543,21 @@ window.__paWheelStat = { ev: 0, sent: 0, dy: 0, dm: 0, noc: 0, t: 0 };
 function onWheelAny(e) {
   if (e && e.__paWheelHandled) return;      // 同一事件被多条监听拿到时只处理一次
   try { e.__paWheelHandled = true; } catch (e0) { }
+  // 2026-11-23【用户实测·滚轮对 UI 无效】：滚轮落在页面自己的 UI（设置面板/抽屉/工具栏）上时
+  // **必须完全交给浏览器** —— 不能 preventDefault、也不能发给电脑，否则界面里的列表滚不动，
+  // 用户只会觉得"滚轮坏了"。判据：事件目标是否还在画面容器 #stage 里（UI 都是它的兄弟节点）。
+  var _inStage = true;
+  try {
+    var _t = e && e.target;
+    _inStage = !!(_t && _t.closest && _t.closest('#stage'));
+  } catch (e0) { _inStage = true; }
   try {
     var W = window.__paWheelStat;
     W.ev++; W.dy = Math.round(Number(e.deltaY) || 0); W.dm = e.deltaMode || 0; W.t = Date.now();
+    if (!_inStage) W.noui = (W.noui | 0) + 1;
     if (!state.control) W.noc++;
   } catch (e1) { }
+  if (!_inStage) { wheelAcc = 0; return; }   // 界面里滚动：一律交给浏览器（也顺手清掉累积，免得回画面跳格）
   if (!state.control) {
     // 2026-11-22 深夜：滚轮被"控制未开启"吞掉时，给一次提示（3 秒内只提示一次），
     // 否则用户只会觉得"滚轮坏了"，根本不知道是控制没开。
@@ -9569,19 +9765,76 @@ bindImg(img);
     if (r.busy) return '<span style="color:#868c96">' + escHtml(r.hint || '正在体检…') + '</span>';
     if (!r.ok) return '<span style="color:#ff6b6b">体检没成功：' + escHtml(r.error || '未知原因') + '</span>' + retryBtn;
     const rows = [];
-    rows.push(setKv('UDP', r.udp === true
-      ? '<span style="color:#8CE58C">可以出（打洞有戏）</span>'
-      : (r.udp === false ? '<span style="color:#ffb454">出不去（只能走中继）</span>' : '<span style="color:#868c96">—</span>')));
-    rows.push(setKv('NAT', r.symmetric === true
-      ? '<span style="color:#ffb454">对称 NAT（打洞成功率低）</span>'
-      : (r.symmetric === false ? '<span style="color:#8CE58C">锥形 NAT（能打洞）</span>' : '<span style="color:#868c96">—</span>')));
+    // 2026-11-23【专业名 + 白话同时保留】：技术支持要能按术语排查（NAT 对称型 / DERP 中继 /
+    // UPnP 未开），普通用户要看得懂"这对我是好是坏"。所以标签留术语，值给白话 + 关键时附原值。
+    rows.push(setKv('UDP（打洞用）', r.udp === true
+      ? '<span style="color:#8CE58C">通 · 能尝试直连</span>'
+      : (r.udp === false ? '<span style="color:#ffb454">不通 · 只能走中继</span>' : '<span style="color:#868c96">—</span>')));
+    // 2026-11-23【IPv6 视角·最关键的一行】：IPv6 是"对称 NAT 下还能直连"的真正原因。
+    // IPv6 是点对点、天然没有 NAT，不需要打洞；有它就不必再折腾端口映射。
+    try {
+      const _v6 = String(r.ipv6 || '').trim();
+      rows.push(setKv('本机 IPv6', _v6
+        ? '<span style="color:#8CE58C">有 · 可以不走 NAT 直接点对点（最稳）</span>'
+        : '<span style="color:#ffb454">没有 · 只能靠 IPv4 打洞，对称 NAT 下大概率走中继</span>'));
+    } catch (e6) { }
+    rows.push(setKv('NAT 类型', r.symmetric === true
+      ? '<span style="color:#ffb454">对称型 SymmetricNAT · 远距离很难直接连上</span>'
+      : (r.symmetric === false ? '<span style="color:#8CE58C">普通型 ConeNAT · 可以直接连上</span>' : '<span style="color:#868c96">—</span>')));
     rows.push(setKv('端口映射', r.portMapping
-      ? '<span style="color:#8CE58C">' + escHtml(r.portMapping) + '</span>'
-      : '<span style="color:#ffb454">没开 UPnP / NAT-PMP</span>'));
+      ? '<span style="color:#8CE58C">已开（' + escHtml(r.portMapping) + '）</span>'
+      : '<span style="color:#ffb454">未开（无 UPnP / NAT-PMP）· 外部设备不能主动连入</span>'));
     if (r.nearest) {
-      rows.push(setKv('最近中继', '<span style="color:#aeb3bb">' + escHtml(String(r.nearest.zh || r.nearest.city || ''))
-        + '（' + escHtml(String(r.nearest.code || '').toUpperCase()) + '） ' + escHtml(String(r.nearest.ms)) + ' ms</span>'));
+      rows.push(setKv('最近 DERP 中继', '<span style="color:#aeb3bb">' + escHtml(String(r.nearest.zh || r.nearest.city || ''))
+        + '（' + escHtml(String(r.nearest.code || '').toUpperCase()) + '）延迟 ' + escHtml(String(r.nearest.ms)) + ' ms</span>'));
     }
+    // 2026-11-23【用户反馈"每次测都一样，这有用吗"】：上面几项（UDP/NAT/端口映射/最近中继）都是
+    // **网络固有属性**，不换网络本来就不会变。真正会变、也是用户最关心的是这一项：
+    // 当前这台手机/平板和电脑之间到底走直连还是中继。
+    if (r.peers && r.peers.length) {
+      try {
+        const _onp = r.peers.filter(function (p) { return p && p.host; });
+        if (_onp.length) {
+          const _txt = _onp.map(function (p) {
+            const _k = String(p.kind || '');
+            let _tag;
+            if (_k === 'ipv6') _tag = ' <span style="color:#8CE58C">IPv6 直连 Direct（最稳）</span>';
+            else if (_k === 'ipv4') _tag = ' <span style="color:#8CE58C">IPv4 直连 Direct（打洞）</span>';
+            else if (p.direct) _tag = ' <span style="color:#8CE58C">直连 Direct</span>';
+            else _tag = (' <span style="color:#ffb454">走中继 Relay' + (p.relayZh ? ('（' + escHtml(p.relayZh) + '）') : '') + '</span>');
+            return escHtml(p.host) + _tag;
+          }).join(' · ');
+          rows.push(setKv('当前设备链路', _txt));
+        }
+      } catch (eP) { }
+    }
+    // 2026-11-23【一句话结论】：上面四行看不懂没关系，这一行才是答案。
+    try {
+      const _ons = (r.peers || []).filter(function (p) { return p && p.host; });
+      const _anyDirect = _ons.some(function (p) { return p.direct; });
+      const _allRelay = _ons.length > 0 && !_anyDirect;
+      let _verdict = '';
+      if (!_ons.length) {
+        _verdict = '<span style="color:#868c96">电脑上还没有手机/平板联机，先连一次再体检。</span>';
+      } else if (_anyDirect) {
+        _verdict = '<span style="color:#8CE58C">现在至少有一台是直连 —— 延迟最低，上面那几项不用管。</span>';
+      } else if (_allRelay) {
+        // 2026-11-23【IPv6 视角】：走中继时，先看"本机有没有 IPv6"——
+        // 有 → 说明是手机那侧没走 IPv6（去 APN 开 IPv4/IPv6，比端口映射有效得多）
+        // 没有 → 才轮到"局域网直连 / 端口映射"这两条
+        const _hasV6 = !!String(r.ipv6 || '').trim();
+        _verdict = '<span style="color:#ffb454">现在走的是中继 —— 所以会比直连慢。</span>'
+          + (_hasV6
+            ? '<br>这台电脑<b>有公网 IPv6</b>，问题多半在手机那侧没走 IPv6：'
+              + '去手机「设置 → 移动网络 → APN → APN 协议」选 <b>IPv4/IPv6</b>，开关一次飞行模式再试。'
+            : '<br>这台电脑也没有公网 IPv6：同一个 Wi-Fi 下用「设置 → 离线/局域网」直连；'
+              + '在外面用则让路由器开 UPnP 或做 UDP 41641 端口映射。');
+      }
+      if (_verdict) {
+        rows.push('<div style="margin-top:10px;padding:9px 11px;border-radius:9px;background:#171d24;border:1px solid #2a3440;'
+          + 'font-size:12.5px;line-height:1.75">' + _verdict + '</div>');
+      }
+    } catch (eV) { }
     if (r.regions && r.regions.length > 1) {
       const nearCode = (r.nearest && r.nearest.code) || '';
       const others = r.regions.slice(0, 6).filter((x) => x.code !== nearCode);
@@ -11372,8 +11625,10 @@ bindImg(img);
     return { label: '已授权', trial: false, color: '#8CE68C', bg: 'rgba(140,230,140,.13)', border: 'rgba(140,230,140,.4)' };
   }
   function licencePill(lic, licensed) {
+    // 2026-11-23【一致性修复】：产品已全面免费，没许可证不该显示成"免费版（像是受限）"，
+    // 更不能让人以为要买。统一显示"完全免费 · 全部功能"。
     const k = licensed ? licenceKind(lic)
-      : { label: '免费版', color: '#ffb454', bg: 'rgba(255,180,84,.13)', border: 'rgba(255,180,84,.45)' };
+      : { label: '完全免费 · 全部功能', color: '#8CE58C', bg: 'rgba(140,229,140,.13)', border: 'rgba(140,229,140,.45)' };
     return '<span style="display:inline-flex;align-items:center;gap:6px;background:' + k.bg + ';color:' + k.color
       + ';border:1px solid ' + k.border + ';border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600">'
       + '<span style="width:6px;height:6px;border-radius:50%;background:' + k.color + '"></span>'
@@ -13565,7 +13820,13 @@ bindImg(img);
 
   var EXP_MODE_KEY = 'pa.exp.mode';
   function expMode() {
-    try { return localStorage.getItem(EXP_MODE_KEY) === 'real' ? 'real' : 'dot'; } catch (e) { return 'dot'; }
+    try {
+      var v = localStorage.getItem(EXP_MODE_KEY);
+      if (v === 'real' || v === 'dot') return v;
+      // 2026-11-23：没选过时的默认值 —— 电脑浏览器用真光标（画面里显示"电脑上的箭头"，最接近原系统鼠标）；
+      // 手机/平板用黄点（手指点哪看哪）。用户可在 设置→个性化→光标显示 里切换并记住。
+      return IS_DESKTOP ? 'real' : 'dot';
+    } catch (e) { return 'dot'; }
   }
   // 2026-11-22 深夜（用户：切光标时安卓光标出现且不消失）——根因是"谁负责画光标"没有单一出口：
   // 隐藏系统光标的规则只覆盖 #overlay/#vid/#stage/canvas（真光标模式）或 body.gm-on（游戏模式），
@@ -13575,16 +13836,23 @@ bindImg(img);
   function applyCursorUI() {
     try {
       var real = false;
-      try { real = (localStorage.getItem(EXP_MODE_KEY) === 'real'); } catch (e0) { }
+      try { real = (expMode() === 'real'); } catch (e0) { }
       var game = false;
       try { game = !!(window.__paGameMouse && window.__paGameMouse.on); } catch (e1) { }
-      var pageOwnsCursor = real || game;      // 页面自己画光标 → 系统光标必须全局隐藏
+      // 2026-11-23【用户要求】：电脑浏览器也要「**进画面隐藏系统光标 / 出画面显示系统光标**」。
+      // 画面里由页面画光标（桌面默认真光标；手机默认黄点），指针一移到工具栏/抽屉/设置上就交还系统光标。
+      if (IS_DESKTOP) { game = false; }        // 游戏模式仍禁用（pointer lock 会藏光标 + 错坐标）
+      var outside = false;
+      try { outside = document.body.classList.contains('outside-stage'); } catch (e2) { }
+      // 桌面：画面内一律不让系统光标露脸（画面里由我们画）；手机：按 real/game 决定
+      var pageOwnsCursor = IS_DESKTOP ? !outside : ((real || game) && !outside);
       document.documentElement.classList.toggle('pa-hidecursor', pageOwnsCursor);
       document.documentElement.classList.toggle('gm-on', game);
       document.body.classList.toggle('gm-on', game);
       document.body.classList.toggle('mouse-real', real);
+      // 电脑浏览器：real 模式下黄点不显示（真光标已画）；dot 模式必须保留黄点，否则画面里什么都没有
       document.body.classList.toggle('expNoDot', real);
-      if (real) document.body.classList.remove('ext-mouse');
+      if (real || IS_DESKTOP) document.body.classList.remove('ext-mouse');
       if (window.__paExp) { window.__paExp.real = real; window.__paExp.mode = real ? 'real' : 'dot'; }
     } catch (e) { }
   }
@@ -13592,12 +13860,13 @@ bindImg(img);
   function expApplyMode(m) {
     var real = (m === 'real');
     if (window.__paExp) { window.__paExp.mode = m; window.__paExp.real = real; }
-    try { document.body.classList.toggle('mouse-real', !!real); } catch (e) { }
+    // 2026-11-23：电脑浏览器不接管光标（见 applyCursorUI 里的说明）——这里也不能把类加回来
+    try { document.body.classList.toggle('mouse-real', !!real && !IS_DESKTOP); } catch (e) { }
     try { applyCursorUI(); } catch (e2) { }
     // 2026-11-07：切回「跟随手指」时必须把 ext-mouse 也清掉。
     // body.ext-mouse #dot { display:none !important } —— 之前只 toggle 了 expNoDot，
     // 这两个类留着，于是「先用真光标再切回来」黄点永远不显示（用户实测复现）。
-    if (!real) { try { document.body.classList.remove('ext-mouse'); } catch (e) { } }
+    if (!real || IS_DESKTOP) { try { document.body.classList.remove('ext-mouse'); } catch (e) { } }
     document.body.classList.toggle('expNoDot', real);
     var row = document.getElementById('expModeRow');
     if (row) {
@@ -13619,10 +13888,13 @@ bindImg(img);
     var css = document.createElement('style');
     css.textContent = 'html.pa-hidecursor, html.pa-hidecursor * { cursor: none !important; }'
       + ' body.expNoDot #dot, body.expNoDot #mcur { display:none !important; }'
-      + ' body.ext-mouse #overlay, body.ext-mouse #stage, body.ext-mouse #vid, body.ext-mouse canvas { cursor: none !important; }'
+      // 2026-11-23【线上事故修复】：电脑浏览器不隐藏本地光标（否则 overlay 滞后=光标看不见/点不准）
+      + (IS_DESKTOP ? '' : ' body.ext-mouse #overlay, body.ext-mouse #stage, body.ext-mouse #vid, body.ext-mouse canvas { cursor: none !important; }')
       + ' body.ext-mouse #mcur, body.ext-mouse #dot { display:none !important; }'
       // real 模式下黄点的形状/大小/颜色没意义：置灰并禁点（CSS 跟着 body class 自动生效，不用重开面板）
-      + ' body.expNoDot #p13nShapes, body.expNoDot #p13nImgRow, body.expNoDot #p13nSize, body.expNoDot #p13nColors { opacity:.3; pointer-events:none; }';
+      + ' body.expNoDot #p13nShapes, body.expNoDot #p13nImgRow, body.expNoDot #p13nSize, body.expNoDot #p13nColors { opacity:.3; pointer-events:none; }'
+      // 2026-11-23【用户要求】：鼠标移到 UI 上时，一切"隐藏光标"的规则都被这一条压掉（放在最后 = 同优先级里最后生效）
+      + ' body.outside-stage, body.outside-stage *, body.outside-stage #overlay, body.outside-stage #stage, body.outside-stage canvas { cursor: auto !important; }';
     document.head.appendChild(css);
     expApplyMode(expMode());
     try { applyCursorUI(); } catch (e) { }
@@ -13661,6 +13933,34 @@ bindImg(img);
     window.addEventListener('pointermove', onPtr, true);
     window.addEventListener('pointerdown', onPtr, true);
   }
+
+  // ============================================================================
+  // 2026-11-23【用户要求】：鼠标移到页面 UI 上 → 立刻交还系统光标；回到画面 → 立刻复原。
+  // 画面里继续用我们自己的光标（真光标/黄点/游戏），画面外用系统光标点按钮 —— 两边都不打架。
+  // 为什么不用 pointerleave 判"离开画面"：overlay 是全屏的，鼠标永远在它几何范围内，leave 不触发。
+  // 用 pointerover 看真正命中的 target 是否还在 #stage 里（UI 的 z-index 更高，会先命中 UI）。
+  // ============================================================================
+  try {
+    document.addEventListener('pointerover', function (e) {
+      try {
+        if (!e || e.pointerType !== 'mouse') return;
+        var t = e.target;
+        var inStage = !!(t && t.closest && t.closest('#stage'));
+        var b = document.body;
+        if (inStage) {
+          if (b.classList.contains('outside-stage')) {
+            b.classList.remove('outside-stage');
+            // 回到画面：按原逻辑恢复（真光标/黄点/游戏模式的类由 applyCursorUI 统一决定）
+            try { if (window.__paApplyCursorUI) window.__paApplyCursorUI(); } catch (e1) { }
+          }
+        } else if (!b.classList.contains('outside-stage')) {
+          b.classList.add('outside-stage');
+          // 交还系统光标：先摘掉"全局隐藏"那一层，其余隐藏规则由 CSS 的 outside-stage 压住
+          try { document.documentElement.classList.remove('pa-hidecursor'); } catch (e1) { }
+        }
+      } catch (e2) { }
+    }, true);
+  } catch (e) { }
 
   (function expInit() {
     var raw = '';
@@ -13874,6 +14174,343 @@ bindImg(img);
       });
     }
 
+    // ========================================================================
+    // 2026-11-23【连接自检】客户点一下就知道断在哪一段：HTTP 通路 / WebSocket 握手 / 服务端出帧。
+    // 只读：不加入观众、不改设置、不上报；结果用浮层显示，点一下关闭。
+    // ========================================================================
+    function paSelfTestShow(txt) {
+      var d = document.getElementById('paSelfTestBox');
+      if (!d) {
+        d = document.createElement('div');
+        d.id = 'paSelfTestBox';
+        d.style.cssText = 'position:fixed;z-index:10000;left:4%;right:4%;top:8%;max-height:70vh;overflow:auto;'
+          + 'background:rgba(12,14,18,.97);border:1px solid rgba(255,255,255,.14);border-radius:12px;'
+          + 'padding:12px 14px;color:#dfe4ea;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;'
+          + 'box-shadow:0 10px 40px rgba(0,0,0,.6);-webkit-user-select:text;user-select:text;';
+        // 2026-11-23【客户反馈"打开了关不掉"】：右上角给一个明确的「× 关闭」按钮。
+        // 原来只有底部一行"（点这里关闭）"文字提示，很多人不知道点哪，尤其悬浮在画面上时。
+        var bar = document.createElement('div');
+        bar.style.cssText = 'position:sticky;top:0;display:flex;justify-content:space-between;align-items:center;'
+          + 'margin:-4px 0 8px;padding:2px 0;background:rgba(12,14,18,.97);white-space:nowrap;';
+        var ttl = document.createElement('span');
+        ttl.textContent = '连接体检';
+        ttl.style.cssText = 'color:#8b939d;font-size:12px;';
+        var x = document.createElement('button');
+        x.type = 'button';
+        x.textContent = '× 关闭';
+        x.style.cssText = 'padding:7px 12px;border-radius:9px;border:1px solid rgba(255,255,255,.22);'
+          + 'background:#2a3340;color:#e6e8eb;font:13px/1 -apple-system,"PingFang SC",sans-serif;cursor:pointer;';
+        x.addEventListener('click', function (ev) {
+          try { ev.stopPropagation(); } catch (e1) { }
+          try { d.style.display = 'none'; } catch (e2) { }
+        });
+        bar.appendChild(ttl); bar.appendChild(x);
+        d.appendChild(bar);
+        var inner = document.createElement('div');
+        inner.id = 'paSelfTestTxt';
+        d.appendChild(inner);
+        document.body.appendChild(d);
+      }
+      var c = document.getElementById('paSelfTestTxt');
+      if (c) c.textContent = txt; else d.textContent = txt;
+      d.style.display = 'block';
+    }
+    function paSelfTestOld() {
+      var L = [];
+      var t0 = Date.now();
+      try { paSelfTestShow('自检中…（最多 8 秒）'); } catch (e0) { }
+      function finish(wsOk, wsWhy, probe, extra) {
+        var verdict = '';
+        var httpOk = L.length && L[0].indexOf('：通') > 0;
+        if (!httpOk) verdict = '页面根本连不上电脑：先查地址、密钥、以及手机是否连着 Tailscale。';
+        else if (!wsOk) verdict = '页面能连、但视频流握手失败：多半是网络/代理/浏览器拦了，或服务端拒绝（看服务端日志里的 [ws-deny] / [ws-fail]）。';
+        else if (probe && !probe.hasInit) verdict = '链路是通的，但服务端编码器还没产出参数集：等 2~3 秒再点一次，或打开「定位问题」看采集/编码两道探针。';
+        else verdict = '链路正常。若画面仍不出，问题在解码侧：换浏览器或清站点数据再试。';
+        L.push('');
+        L.push('结论：' + verdict);
+        if (extra) L.push('附注：' + extra);
+        L.push('');
+        L.push('（点这里关闭）');
+        try { paSelfTestShow(L.join('\n')); } catch (e1) { }
+      }
+      // ① HTTP 通路
+      fetch('/health', { cache: 'no-store' }).then(function (r) {
+        L.push('① HTTP 通路   ：' + (r.ok ? '通' : ('失败 HTTP ' + r.status)) + '  ' + (Date.now() - t0) + 'ms');
+      }).catch(function (e) {
+        L.push('① HTTP 通路   ：不通（' + String((e && e.message) || e).slice(0, 60) + '）');
+      }).then(function () {
+        // ② WebSocket 握手（probe=1：服务端只回一条状态就关，不加入观众、不启动编码器）
+        var done = false;
+        function fin(v) {
+          if (done) return;
+          done = true;
+          if (v.ok) {
+            var p = v.probe || {};
+            L.push('② WS 握手     ：通（服务端已接受）');
+            L.push('   服务端编码器：' + (p.running ? ('在跑 ' + (p.encoder || '')) : '没在跑（没人观看时正常）'));
+            L.push('   init 参数集 ：' + (p.hasInit ? ('有（' + (p.codec || '') + '）') : '还没有（编码器未起来）'));
+            L.push('   当前观众数  ：' + (p.viewers | 0));
+          } else {
+            L.push('② WS 握手     ：失败 —— ' + (v.why || '未知'));
+          }
+          // ③ 出帧状态
+          fetch('/h264-status', { cache: 'no-store' }).then(function (r2) { return r2.json(); }).then(function (hs) {
+            var age = Number(hs && hs.frameAgeMs) || 0;
+            L.push('③ 出帧状态    ：' + ((hs && hs.running === false) ? '编码器未运行'
+              : (age > 0 ? ('最后帧 ' + Math.round(age) + 'ms 前') : '无数据'))
+              + '  能力=' + ((hs && hs.capable === false) ? '暂不可用' : '可用')
+              + '  后端=' + ((hs && hs.encoder) || ''));
+            // 2026-11-23【关键补充】：前三项测的是"新建的干净连接"，测不到页面自己那条。
+            // 这里把本页 WS 的真实状态报出来 —— 才能区分"根本没建连"还是"建了但没 init"。
+            try {
+              var _w = (typeof h264 !== 'undefined' && h264) ? h264.ws : null;
+              var _rs = _w ? _w.readyState : -1;
+              var _mAge = (typeof h264 !== 'undefined' && h264 && h264.lastMsgAt) ? Math.round((Date.now() - h264.lastMsgAt) / 1000) : -1;
+              var _mode = (typeof state !== 'undefined' && state) ? String(state.mode) : '?';
+              L.push('④ 本页通道   ：readyState=' + _rs + '（1=已连/-1=没建）'
+                + ' ' + ((typeof h264 !== 'undefined' && h264 && h264.configured) ? '已配置' : '未配置')
+                + '  最近收数据=' + (_mAge >= 0 ? (_mAge + 's 前') : '从未')
+                + '  模式=' + _mode);
+              if (_rs === 1 && !(h264 && h264.configured) && _mAge >= 3) {
+                L.push('   → 连接在、但 3 秒以上没收到数据：服务端可能没发 init（看日志 [codec-switch-fallback]）');
+              } else if (_rs === 3) {
+                L.push('   → 连接已关闭：正在重连循环里（看服务端 [ws-deny] / [ws-fail]）');
+              }
+            } catch (e9) { L.push('④ 本页通道   ：读取失败'); }
+            finish(v.ok, v.why, v.probe, '');
+          }).catch(function (e2) {
+            L.push('③ 出帧状态    ：查询失败（' + String((e2 && e2.message) || e2).slice(0, 40) + '）');
+            finish(v.ok, v.why, v.probe, '');
+          });
+        }
+        var sock = null, timer = null;
+        try {
+          var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+          sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&probe=1');
+        } catch (e3) { fin({ ok: false, why: 'new WebSocket 抛错：' + String(e3) }); return; }
+        timer = setTimeout(function () { try { sock.close(); } catch (e4) { } fin({ ok: false, why: '8 秒没有响应（握手被中间设备卡住）' }); }, 8000);
+        sock.onmessage = function (ev) {
+          if (typeof ev.data !== 'string') return;
+          var m = null;
+          try { m = JSON.parse(ev.data); } catch (e5) { return; }
+          if (m && m.type === 'probe') { try { clearTimeout(timer); } catch (e6) { } try { sock.close(); } catch (e7) { } fin({ ok: true, probe: m }); }
+        };
+        sock.onclose = function (ev) {
+          try { clearTimeout(timer); } catch (e8) { }
+          fin({ ok: false, why: '连接被关闭 code=' + ((ev && ev.code) | 0) + ((ev && ev.reason) ? (' reason=' + ev.reason) : '') });
+        };
+      });
+    }
+
+    // ========================================================================
+    // 2026-11-23【全面体检】一次点完：页面环境 / 三条 HTTP 链路 / 本页通道 /
+    // 服务端编码器 / 服务端机器 / 已知问题标记 / 独立 WS 握手 / 综合结论。
+    // 全部只读（probe=1 不加入观众、不启动编码器、不改设置）。旧版 paSelfTestOld 保留做对照。
+    // ========================================================================
+    function paSelfTest() {
+      var L = [];
+      // 2026-11-23【第二个用户·体检结论误导】：他的 ② 三个接口全「Failed to fetch」、⑩ WS 1006，
+      // 说明"页面到电脑这条路根本不通"（页面能打开多半是 Service Worker 缓存里的旧副本）。
+      // 但原结论让他"看服务端日志 [ws-deny]" —— 他连不上，根本看不到日志。
+      // 这个变量记"三个接口里有没有一个通"，结论据此分流。
+      var _serverReach = true;
+      function P(s) { L.push(String(s)); try { paSelfTestShow(L.join('\n')); } catch (e) { } }
+      function withTimeout(p, ms) {
+        return Promise.race([p, new Promise(function (res) { setTimeout(function () { res(null); }, ms); })]);
+      }
+      function timedFetch(url, ms) {
+        var s = Date.now();
+        var pr = fetch(url, { cache: 'no-store' }).then(function (r) {
+          return r.text().then(function (txt) { return { ok: r.ok, status: r.status, ms: Date.now() - s, body: txt }; });
+        }).catch(function (e) { return { ok: false, status: 0, ms: Date.now() - s, err: String((e && e.message) || e) }; });
+        return withTimeout(pr, ms).then(function (v) { return v || { ok: false, status: 0, ms: Date.now() - s, err: '超时' }; });
+      }
+      var ver = '?';
+      try { ver = PA_PAGE_VER; } catch (e1) { }
+      P('轻屏 · 连接体检   ' + new Date().toLocaleTimeString());
+      P('页面 ' + ver);
+      P('────────────────────');
+      P('① 页面环境');
+      try {
+        P('   协议 ' + (window.isSecureContext ? 'HTTPS（有 WebCodecs）' : 'HTTP（没有 WebCodecs）'));
+        var hc = window.__hevcCap || {};
+        P('   WebCodecs ' + (window.VideoDecoder ? '有' : '无') + '  硬解HEVC wc=' + (hc.wc | 0) + '/hw=' + (hc.hw | 0) + '/m10=' + (hc.main10 | 0));
+        P('   屏幕 ' + (window.screen ? (screen.width + 'x' + screen.height) : '?') + ' @' + ((window.devicePixelRatio || 1).toFixed(2)) + 'x'
+          + '  rtt=' + ((typeof rttMs === 'number') ? rttMs : '?') + 'ms');
+        P('   设备判定 ' + ((typeof IS_DESKTOP !== 'undefined' && IS_DESKTOP) ? '电脑浏览器' : '手机/平板'));
+      } catch (e2) { P('   读取失败'); }
+      Promise.all([
+        timedFetch('/health', 8000),
+        timedFetch('/h264-status', 8000),
+        timedFetch('/clarity-diag?fmt=json', 20000)
+      ]).then(function (arr) {
+        var hr = arr[0], sr = arr[1], dr = arr[2];
+        var st = null, dg = null;
+        try { st = sr.ok ? JSON.parse(sr.body) : null; } catch (e4) { st = null; }
+        try { dg = dr.ok ? JSON.parse(dr.body) : null; } catch (e5) { dg = null; }
+        P('');
+        P('② 页面→服务端');
+        // 2026-11-23：三接口全失败 = "这条路不通"，不是"服务端拒绝"。
+        // 页面本身还能显示，多半是 Service Worker 里缓存的旧副本（⑨ 里能看到 SW 是否接管）。
+        _serverReach = !!(hr.ok || sr.ok || dr.ok);
+        P('   /health       ' + (hr.ok ? ('200 ' + hr.ms + 'ms') : ('失败 ' + (hr.err || hr.status))));
+        if (hr.ok && hr.body) {
+          try {
+            var hb = hr.body;
+            var pick = function (k) { var m = new RegExp(k + '=([^\\s]+)').exec(hb); return m ? m[1] : '?'; };
+            P('   观众 viewers=' + pick('viewers') + ' jv=' + pick('jv') + ' s264=' + pick('s264'));
+            P('   source=' + pick('source') + ' age=' + pick('age') + ' lag=' + pick('lag') + ' drop10=' + pick('drop10'));
+          } catch (e6) { }
+        }
+        P('   /h264-status  ' + (sr.ok ? ('200 ' + sr.ms + 'ms') : ('失败 ' + (sr.err || sr.status))));
+        P('   /clarity-diag ' + (dr.ok ? ('200 ' + dr.ms + 'ms') : ('失败 ' + (dr.err || dr.status))));
+        P('');
+        P('③ 本页通道');
+        try {
+          var w = (typeof h264 !== 'undefined' && h264) ? h264.ws : null;
+          var rs = w ? w.readyState : -1;
+          var mAge = (typeof h264 !== 'undefined' && h264 && h264.lastMsgAt) ? Math.round((Date.now() - h264.lastMsgAt) / 1000) : -1;
+          P('   WS readyState=' + rs + '（1连/3关/-1没建） ' + ((h264 && h264.configured) ? '已配置' : '未配置')
+            + '  最近数据 ' + (mAge >= 0 ? (mAge + 's 前') : '从未'));
+          P('   模式=' + ((typeof state !== 'undefined' && state) ? state.mode : '?')
+            + ' 编码=' + ((h264 && h264.codec) || '?') + ' 流=' + ((((h264 && h264.stream) | 0) || 1))
+            + ' 解码fps=' + Math.round((h264 && h264.fps) || 0) + ' 呈现fps=' + Math.round((h264 && h264.dispFps) || 0));
+        } catch (e7) { P('   读取失败'); }
+        P('');
+        P('④ 服务端编码器');
+        if (st) {
+          P('   ' + (st.enabled ? '启用' : '未启用') + ' ' + (st.capable === false ? ('暂不可用(' + (st.reason || '') + ')') : '可用') + '  后端=' + (st.encoder || '?'));
+          P('   ' + (st.width || 0) + 'x' + (st.height || 0) + '@' + (st.fps || 0) + ' ' + (st.kbps || 0) + 'k  abr=' + (st.abrKbps || 0)
+            + '  最近帧 ' + Math.round(Number(st.frameAgeMs) || 0) + 'ms');
+          P('   丢帧=' + (st.wsDrops || 0) + ' gap=' + (st.wsGaps1 || 0) + ' wsHevc=' + (st.wsHevc | 0) + ' native=' + (st.nativeEncoder ? 1 : 0)
+            + ' dual=' + (st.dual ? ((st.dual.w || '?') + 'x' + (st.dual.h || '?')) : '关'));
+          // 2026-11-23【IPv6 视角】：这台被控电脑有没有公网 IPv6 —— 决定 "远程时能不能不经 NAT 直连"。
+          try {
+            const _v6 = String((st && st.ipv6) || '');
+            P('   被控端 IPv6  ：' + (_v6
+              ? ('有（' + _v6 + '）—— 手机也走 IPv6 就能直连，不需要打洞')
+              : '没有 —— 远程只能靠 IPv4 打洞，对称 NAT 下会走中继'));
+          } catch (eV6) { }
+          if (dg && dg.rtc) {
+            P('   RTC会话=' + (dg.rtc.sessions | 0) + ' 第二路=' + (((dg.s2 && dg.s2.sessions) | 0))
+              + ' 服务已运行 ' + (dg.uptimeSec || 0) + 's');
+          }
+        } else P('   查询失败');
+        P('');
+        P('⑤ 服务端机器');
+        if (dg) {
+          P('   ' + (dg.verdict || '?') + '  ' + (dg.human || ''));
+          P('   类型=' + (dg.machine || '?') + ' 后端=' + (dg.encoderBackend || '?') + ' 等级=' + ((dg.device && dg.device.name) || '?'));
+          var pr = dg.probes || {};
+          P('   采集=' + (pr.capture && pr.capture.ok ? '通过' : '失败') + ' 编码=' + (pr.encode && pr.encode.ok ? '通过' : '失败'));
+          if (dg.reason) P('   上次失败 ' + String(dg.reason).slice(0, 80));
+        } else P('   查询失败');
+        P('');
+        P('⑥ 已知标记');
+        try {
+          P('   HEVC暂停=' + (window.__hevcBlocked ? '是' : '否')
+            + ' WS-HEVC失败=' + (window.__paWsHevcFailed === 1 ? '是' : '否')
+            + ' RTC已关=' + (window.__paRtc264OffMem ? '是' : '否')
+            + ' 原生接管=' + (window.__paNativeSusp ? '是' : '否'));
+          if (window.__paLowWhy) P('   低频原因 ' + window.__paLowWhy);
+          if (window.__paHevcSrvWhy) P('   电脑端原因 ' + window.__paHevcSrvWhy);
+        } catch (e8) { }
+        // ⑦ 音频（客户反馈"声音变怪/没声音"时唯一能看的地方）
+        P('');
+        P('⑦ 音频');
+        try {
+          var pcm = window.__pcm || null;
+          var ac = pcm && pcm.ctx;
+          P('   AudioContext ' + (ac ? (ac.state + ' ' + (ac.sampleRate | 0) + 'Hz') : '未建立')
+            + '  引擎 ' + (pcm ? (pcm.worklet ? 'AudioWorklet' : 'ScriptProcessor(兼容模式)') : '-'));
+          P('   已收块 ' + ((pcm && pcm.chunks) | 0) + '  声音开关 ' + ((typeof state !== 'undefined' && state && state.audio) ? '开' : '关'));
+        } catch (e11) { P('   读取失败'); }
+        // ⑧ 输入
+        P('');
+        P('⑧ 输入');
+        try {
+          // 输入实际走的是视频那条 WS（{"t":"in"}）或 /input POST，没有独立通道
+          var _vw = (typeof h264 !== 'undefined' && h264) ? h264.ws : null;
+          P('   控制开关 ' + ((typeof state !== 'undefined' && state && state.control) ? '开' : '关')
+            + '  最近输入 ' + (window.__paLastInputAt ? (Math.round((Date.now() - window.__paLastInputAt) / 1000) + 's 前') : '从未'));
+          P('   输入通道 ' + (_vw ? ('走视频 WS（readyState=' + _vw.readyState + '）') : 'WS 未建立 → 会退回 /input POST'));
+        } catch (e12) { P('   读取失败'); }
+        // ⑨ 版本 / 地址 / 缓存（"改了没生效"的头号原因）
+        P('');
+        P('⑨ 版本与地址');
+        try {
+          var sv = (st && st.pv) ? String(st.pv) : '?';
+          P('   页面 ' + ver + '   服务端 ' + sv + ((sv !== '?' && sv !== ver) ? '  ⚠ 不一致：页面是旧缓存，强制刷新一次' : '  一致'));
+          P('   地址 ' + location.host + '  ' + (function () {
+            var h = location.hostname || '';
+            if (/^(127\.|localhost)/.test(h)) return '本机';
+            if (/^100\./.test(h)) return 'Tailscale IP';
+            if (/ts\.net$/i.test(h)) return 'Tailscale 域名';
+            if (/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(h)) return '局域网';
+            return '未知';
+          })());
+          P('   Service Worker ' + ((navigator.serviceWorker && navigator.serviceWorker.controller) ? '已接管（旧缓存常见来源）' : '未接管')
+            + '  App壳=' + (window.paAppBridge ? '是' : '否') + '  原生接管=' + (window.__paNativeSusp ? '是' : '否'));
+        } catch (e13) { P('   读取失败'); }
+        P('');
+        P('⑩ 独立 WS 握手（不影响正在看的连接）…');
+        var sock = null, timer = null, done = false;
+        function conclude(s) { if (done) return; done = true; P(''); P('结论：' + s); P(''); P('（点这里关闭）'); }
+        var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        try { sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&probe=1'); }
+        catch (e9) { conclude('浏览器无法创建 WebSocket：' + String(e9)); return; }
+        timer = setTimeout(function () { try { sock.close(); } catch (e) { } conclude('WS 握手 8 秒无响应：被网络/代理卡住了。'); }, 8000);
+        sock.onmessage = function (ev) {
+          if (typeof ev.data !== 'string') return;
+          var m = null; try { m = JSON.parse(ev.data); } catch (e) { }
+          if (!m || m.type !== 'probe') return;
+          try { clearTimeout(timer); } catch (e) { }
+          try { sock.close(); } catch (e) { }
+          if (done) return;
+          P('   握手 通（服务端已接受）');
+          P('   服务端编码器 ' + (m.running ? ('在跑 ' + (m.encoder || '')) : '没在跑') + '  init=' + (m.hasInit ? ('有 ' + (m.codec || '')) : '无'));
+          var httpOk = hr.ok && sr.ok;
+          var myWs = (typeof h264 !== 'undefined' && h264) ? h264.ws : null;
+          var myRs = myWs ? myWs.readyState : -1;
+          var myCfg = !!(typeof h264 !== 'undefined' && h264 && h264.configured);
+          var v;
+          if (!httpOk) v = '页面连不上电脑（HTTP 就失败）→ 查地址/密钥/Tailscale。';
+          else if (!m.hasInit) v = '服务端编码器还没产出参数集 → 打开「定位问题」看采集/编码探针，或等几秒再测。';
+          else if (myRs !== 1) v = '本页 WebSocket 没连上（readyState=' + myRs + '）→ 看服务端日志 [ws-deny] / [ws-fail]。';
+          else if (!myCfg) v = '本页已连但解码器没配置 → 服务端没发 init（看日志 [codec-switch-fallback]）。';
+          else v = '链路正常、正在收流。若画面不出，属解码/渲染侧：清站点数据或换浏览器。';
+          conclude(v);
+        };
+        sock.onclose = function (ev) {
+          try { clearTimeout(timer); } catch (e) { }
+          if (done) return;
+          P('   握手 失败 code=' + ((ev && ev.code) | 0) + ((ev && ev.reason) ? (' reason=' + ev.reason) : ''));
+          // 2026-11-23【第二个用户】：等 ② 的结果落定再下结论（1006 往往比 ② 先到）。
+          // ② 全失败 → 这台电脑现在压根连不上，首要是查 Tailscale / 电脑是否睡眠，而不是看日志。
+          setTimeout(function () {
+            if (done) return;
+            if (_serverReach === false) {
+              conclude('这台电脑现在**连不上**（页面能打开多半是缓存的旧副本）。'
+                + '按顺序查：①电脑没睡眠/关机 ②电脑右下角 Tailscale 在运行且已登录（不是灰色/未登录）'
+                + ' ③手机装的是同一个 Tailscale 账号。这三样都好了还不行，再点「重新连接」。');
+            } else {
+              conclude('视频流握手被拒或被网络阻断（1006 最常见）→ 看服务端日志 [ws-deny]，并试无痕模式。');
+            }
+          }, 600);
+        };
+      }).catch(function (e10) {
+        P('');
+        P('自检异常：' + String((e10 && e10.message) || e10));
+        P('（点这里关闭）');
+      });
+    }
+
+    var stBtn = document.getElementById('paSelfTest');
+    if (stBtn) stBtn.addEventListener('click', function (e) {
+      try { e.preventDefault(); e.stopPropagation(); } catch (e0) { }
+      try { paSelfTest(); } catch (e1) { }
+    });
+
     // 2026-11-09：抽屉里的「重新连接」——重新加载页面即重建 WebRTC 会话
     var rc = document.getElementById('paReconnect');
     if (rc) rc.addEventListener('click', function (e) {
@@ -13889,7 +14526,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-22.09';
+export const PAGE_VER = '2026-11-23.30';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
