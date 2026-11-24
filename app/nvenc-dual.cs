@@ -1,4 +1,4 @@
-﻿// nvenc.cs —— 原生编码器（DXGI 抓帧 → GPU 缩放 NV12 → NVENC 直接编码 → 服务端 WS 协议）
+// nvenc.cs —— 原生编码器（DXGI 抓帧 → GPU 缩放 NV12 → NVENC 直接编码 → 服务端 WS 协议）
 //
 // 2026-11-17（阶段 3 / 两路）：重构为**一次采集、两路编码**。
 //   - 为什么必须在一个进程里：DXGI Desktop Duplication 是**单消费者**，第二个进程再抓同一块桌面会
@@ -246,6 +246,8 @@ class NvEncSpike
     static string codecName = "hevc";
     static bool wsMode = false;
     static bool dualMode = false;
+    // 2026-11-24：单帧上限（bit）。0 = 不限制（沿用 kbps/4 的 250ms 预算）。
+    static int vbvOverrideBits = 0;
     static IntPtr picBufShared = IntPtr.Zero, lockBufShared = IntPtr.Zero;
 
     // =====================================================================
@@ -1942,6 +1944,19 @@ float4 ps_main(VToP i) : SV_Target
         bool cbr = args.Length > 7 && args[7].ToLowerInvariant() == "cbr";
         wsMode = args.Length > 8 && args[8] == "ws";
         dualMode = args.Length > 9 && args[9] == "dual";
+        // 2026-11-24：--vbv-bits N / --vbv-bits=N（单帧上限，单位 bit；只缩小 VBV）
+        for (int ai = 0; ai < args.Length; ai++)
+        {
+            string a = args[ai] == null ? "" : args[ai];
+            if (a == "--vbv-bits" && ai + 1 < args.Length)
+            {
+                int vv; if (int.TryParse(args[ai + 1], out vv) && vv > 0) vbvOverrideBits = vv;
+            }
+            else if (a.StartsWith("--vbv-bits="))
+            {
+                int vv; if (int.TryParse(a.Substring(11), out vv) && vv > 0) vbvOverrideBits = vv;
+            }
+        }
 
         try { timeBeginPeriod(1); } catch { }
         try { Console.SetOut(Console.Error); } catch { }   // stdout 只放二进制协议，日志走 stderr
@@ -2207,6 +2222,10 @@ float4 ps_main(VToP i) : SV_Target
     {
         int v = (int)(kbps * 1000L / VBV_DIV);
         if (v < 200000) v = 200000;                 // 下限 200kbit，避免极低码率下 VBV 太小
+        // 2026-11-24【单帧上限】：服务端按"发送队列 + 平均帧字节"算出单帧上限（--vbv-bits N，单位 bit），
+        // 只**缩小** VBV。全屏/最小化这类整屏变化会吐巨帧，在中继/弱网上能一帧堵满队列。
+        if (vbvOverrideBits > 0 && v > vbvOverrideBits) v = vbvOverrideBits;
+        if (v < 200000) v = 200000;
         return v;
     }
 

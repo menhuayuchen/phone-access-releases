@@ -1,5 +1,5 @@
 import { PAGE, PAGE_VER } from './page.mjs';
-import { decide as policyDecide, nextTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT } from './policy.mjs';
+import { decide as policyDecide, nextTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
 import os from 'node:os';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
 // multipart MJPEG stream, bound ONLY to private interfaces (Tailscale / LAN), never 0.0.0.0.
@@ -1897,6 +1897,11 @@ function h264WsHighNow() {
   } catch { return 96 * 1024; }
 }
 function h264SendFrame(ws, tsUs, key, data) {
+  // 2026-11-24【单帧上限·B 的计量】：记录本场最大单帧字节，供 /h264-status 与验收使用
+  try {
+    const _n = (data && (data.length || data.byteLength)) || 0;
+    if (_n > (Number(h264.maxFrameBytes) || 0)) h264.maxFrameBytes = _n;
+  } catch { }
   // 2026-11-21：**暂停的观众不许拖垮自适应**。
   // 缓冲退到低水位 → 解除暂停，请求一个 IDR 再放行（避免花屏）。
   if (ws.__paused) {
@@ -2821,8 +2826,15 @@ function nvencRcArgs(kbps, kind) {
     if (kind === 'hevc') return ['-rc', 'cbr', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2', '-b:v', String(k) + 'K'];
     return ['-rc', 'cbr_ld_hq', '-rc-lookahead', '0', '-delay', '0', '-surfaces', '2', '-b:v', String(k) + 'K'];
   }
+  // 2026-11-24【单帧上限·B】：bufsize 收紧到"单帧上限"（原来 k*0.5K 是 0.5 秒预算，允许巨帧）
+  let _bsK = Math.round(k * 0.5);
+  try {
+    const _fb = frameBudgetBytes({ kbps: k, fps: H264_FPS, queueBytes: h264WsHighNow(), link: PEER_LINK.kind });
+    const _fbK = Math.max(16, Math.round(_fb * 8 / 1000));
+    if (_fbK < _bsK) _bsK = _fbK;
+  } catch { }
   return ['-rc', 'vbr', '-cq', String(H264_CQ), '-b:v', String(k) + 'K',
-    '-maxrate', String(Math.round(k * 1.5)) + 'K', '-bufsize', String(Math.round(k * 0.5)) + 'K'];
+    '-maxrate', String(Math.round(k * 1.5)) + 'K', '-bufsize', String(_bsK) + 'K'];
 }
 
 // 编码参数（ddagrab 全屏采集和单窗口采集共用）。只含编码器部分，不含封装尾巴。
@@ -2869,6 +2881,8 @@ function h264ResetCounters() {
   h264.bytes = 0;
   h264.tsUs = 0;
   h264.frames = 0;
+  // 2026-11-24：单帧上限验收用的"本场最大单帧"也要按场清零
+  h264.maxFrameBytes = 0;
   // 2026-11-17（体检）：双路的每流计数也要一起复位，否则重启后旧数字会一直累加（排障时误导）
   h264.frames1 = 0;
   h264.frames2 = 0;
@@ -4022,6 +4036,19 @@ function h264Start() {
       } catch { }
       const nargs = ['x', String(H264_W), String(H264_H), '86400', String(H264_FPS), String(H264_KBPS), String(H264_CODEC),
         (H264_RC === 'cbr' ? 'cbr' : 'vbr'), 'ws'];
+      // 2026-11-24【单帧上限·B】：按"当前队列 + 平均帧字节"算出单帧上限，交给 NVENC 的 VBV。
+      // 全屏/最小化这类整屏变化会吐巨帧 —— 一帧就能堵满 64KB 的中继队列（客户体感"卡几秒"）。
+      // 只缩小、不放大：编码器内部的 kbps/4 预算更大时以这个为准。
+      try {
+        const _fb = frameBudgetBytes({ kbps: H264_KBPS, fps: H264_FPS, queueBytes: h264WsHighNow(), link: PEER_LINK.kind });
+        const _fbBits = Math.round(_fb * 8);
+        if (_fbBits > 0) {
+          nargs.push('--vbv-bits', String(_fbBits));
+          h264.frameBudget = _fb;
+          h264.frameBudgetBits = _fbBits;
+          try { console.log('h264: [frame-cap] 单帧上限 ' + Math.round(_fb / 1024) + 'KB（' + Math.round(_fbBits / 1000) + 'kbit；队列 ' + Math.round(h264WsHighNow() / 1024) + 'KB，' + H264_KBPS + 'kbps@' + H264_FPS + '）'); } catch { }
+        }
+      } catch { }
       // 2026-11-17（两路）：同一进程再开一路编码（不同分辨率/帧率），帧在同一条 stdout 上打 stream 标签
       const __dualNat = h264NativeDualOn();
       // 2026-11-17（第二路换档）：启动时用"当前第二路观众的最弱档"，没人看就沿用上次的档位
@@ -12657,6 +12684,17 @@ async function handler(req, res) {
       linkKind: (function () { try { return PEER_LINK.kind || ''; } catch { return ''; } })(),
       // 2026-11-24：画质模式（全自动=1）。排障时能一眼看出"用户是不是全自动"，免得好几轮对不上。
       modeAuto: H264_MODE_AUTO ? 1 : 0,
+      // 2026-11-24【单帧上限·B】：本场最大单帧 vs 预算（验收口径：maxFrameBytes ≤ budgetBytes）
+      frameCap: (function () {
+        try {
+          return {
+            budgetBytes: Number(h264.frameBudget) || 0,
+            vbvBits: Number(h264.frameBudgetBits) || 0,
+            maxFrameBytes: Number(h264.maxFrameBytes) || 0,
+            queueBytes: h264WsHighNow(),
+          };
+        } catch { return null; }
+      })(),
       // 2026-11-24【策略回显】：当前模式/链路/阶梯/是否强制 + 为什么（一条可读的决策链）
       policy: (function () {
         try {

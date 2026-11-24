@@ -15,6 +15,9 @@ export const RELAY_AUTO_LADDER = [
   { w: 2560, fps: 60 },
 ];
 
+// 中继自动档的码率起步上限（8M）。ABR 仍可在此之下双向自适应；抬档靠阶梯，不靠放开码率。
+export const RELAY_CAP_KBPS = 8000;
+
 export const MANUAL_LINK_HINT =
   '你在走中继（延迟高）：手动档不会被强制改，但 2K 或高帧率在中继上容易卡；'
   + '切「全自动」会按链路自动挑一个能跑满的档位。';
@@ -29,6 +32,26 @@ export function ladderStep(tier) {
 export function nextTier(tier, clean) {
   const i = Math.max(0, Math.min(RELAY_AUTO_LADDER.length - 1, Number(tier) || 0));
   return clean ? Math.min(RELAY_AUTO_LADDER.length - 1, i + 1) : Math.max(0, i - 1);
+}
+
+// 2026-11-24【单帧上限·B】全屏/最小化这类整屏变化会吐出一个"巨帧"，
+// 在 200ms 中继/弱网上一帧就能堵满发送队列 → 客户体感"卡住几秒"。
+// 事前把**单帧字节上限**算出来交给编码器（NVENC VBV / ffmpeg bufsize），
+// 比事后丢帧 + 等关键帧治本。依据：队列能放 3 帧，单帧最多占队列的一半；
+// 再按"平均帧字节 × 2.5"兜一层，防止码率很低的链路上 VBV 过小把编码器压花。
+export function frameBudgetBytes(ctx) {
+  const c = ctx || {};
+  const kbps = Math.max(500, Number(c.kbps) || 0);
+  const fps = Math.max(10, Number(c.fps) || 30);
+  const queue = Math.max(32 * 1024, Number(c.queueBytes) || 96 * 1024);
+  const avg = (kbps * 1000 / 8) / fps;              // 平均帧字节
+  const byQueue = Math.floor(queue * 0.5);           // 单帧不许超过队列一半
+  let cap = Math.min(Math.max(avg * 2.5, 24 * 1024), byQueue);
+  if (String(c.link || '') !== 'relay') {
+    // 直连链路队列更大（320KB），允许到 avg×4，别把画质压死
+    cap = Math.min(Math.max(avg * 4, 24 * 1024), queue * 0.5);
+  }
+  return Math.max(16 * 1024, Math.round(cap));
 }
 
 // 决策入口。返回 { enforce, caps, tier, hint, why[] }
@@ -76,6 +99,11 @@ export function decide(ctx) {
   if (devCap.fps > 0) fps = Math.min(fps, devCap.fps);
   why.push('中继链路：自动档按阶梯第 ' + (tier + 1) + '/' + RELAY_AUTO_LADDER.length + ' 级起步（干净会话会自动往上抬）');
   if (devCap.w > 0 && devCap.w < s.w) why.push('设备上限 ' + devCap.w + ' 宽，压到设备上限');
-  // 码率不在这里一刀切：ABR 会按实际链路自己找稳定值（按像素率算的自动上限本来就约 7~8M）
-  return { mode, link, tier, enforce: true, caps: { w, fps, kbps: 0 }, hint: '', why };
+  // 2026-11-24【实测修正】：码率必须给一个起步上限。之前写 0（交给 ABR）→ 编码器按配置 80Mbps 起，
+  // 一帧能到 137KB，单帧上限形同虚设（真机实测 maxFrameBytes=140KB）。中继上 8Mbps 起步，
+  // ABR 仍可在其下双向自适应；抬档靠阶梯，不靠"放开码率"。
+  let kbps = RELAY_CAP_KBPS;
+  if (devCap.kbps > 0) kbps = Math.min(kbps, devCap.kbps);
+  why.push('码率起步上限 ' + Math.round(kbps / 1000) + 'M（ABR 仍可在此之下自适应）');
+  return { mode, link, tier, enforce: true, caps: { w, fps, kbps }, hint: '', why };
 }
