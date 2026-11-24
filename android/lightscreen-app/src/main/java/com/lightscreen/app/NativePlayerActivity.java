@@ -88,19 +88,58 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private String wantCodec = "hevc";
 
     private VideoSurface surfaceView;
-    // 2026-11-22（P0·真光标）：客户端自己画一个光标叠加层（服务端 /cursor 给采集坐标）。
+    // =========================================================================
+    //   光标显示（2026-11-24 夜）—— **逐行照抄** `app/page.mjs` 的光标子系统
+    //
+    // 页面里只有两个"光标作者"，不许再加第三条路：
+    //   ① `expCursorStart()`（真光标）：/ws-exp 推 {t:"cur",x,y,s,v,cw,ch,chx,chy,img}，
+    //      按**归一化热点**（hxr = chx/cw）贴系统位图，缩放用 `image-rendering:auto`（双线性）；
+    //   ② p13n 的 `#dot`（圆点）：**本地跟随**手指/鼠标，不依赖服务端；五种内置形状
+    //      （dot/ring/cross/arrow/square，页面 CURSOR_SHAPES，大小 6~24、可调色）+ 自定义图片
+    //      （页面 localStorage['pa.cursorImg'] → 原生存私有目录里的一张 PNG）。
+    // 用户可切（页面：设置 → 个性化 → 光标显示）：real=真光标 / dot=圆点（含自定义图片）。
+    //
+    // 两条最容易抄漏的规则：
+    //   · **尺寸**（页面 `drawnSize()`）：clamp(位图宽 × cssScale × 1.2, 10, 46) **CSS px**。
+    //     不是"位图宽 × 缩放倍数"—— 线性放大是页面 2026-11-07 就否决的做法（放大 4 倍变半个屏）。
+    //   · **本地落位**（页面 `__paCurLocal` + onmessage 的 `_age > 1500`）：我们自己发出去的
+    //     那组坐标必须**立刻画上**；之后 1500ms 内的服务端回传一律忽略。少了这条就是
+    //     "本地动一次 + 回传再动一次"= 重影/抖（交接文档怀疑的正是这个）。
+    //   · 预测开关 `paPredOn`（页面默认**关**）：只管捕获模式（相对位移 mm）的本地外推，
+    //     以及"按误差校正"（>400px 吸附 / 停手 250ms 收敛 35%）。默认关 = 以服务端回传为准。
+    // =========================================================================
     private CursorOverlay cursorView;
-    private volatile float cursorCx = -1, cursorCy = -1;
-    private volatile long cursorAt = 0;
-    private volatile boolean cursorRunning = false;
-    private volatile boolean cursorLogged = false;
-    private volatile int curMsgN = 0;
-    // 2026-11-22（P0·真光标同源移植）：/ws-exp 推 {t:"cur",x,y,s,img(base64 PNG)}，与网页版同图。
+    // 2026-11-22：/ws-exp（与网页版同一图源）。2026-11-24：旧 /cursor 轮询那条已删（死代码，且是第二条路）。
     private WsClient expWs;
     private final java.util.Map<String, Bitmap> cursorImgs = new java.util.HashMap<String, Bitmap>();
+    private volatile String curMode = "real";        // real（系统真光标）/ dot（圆点）
+    private volatile String dotShape = "dot";        // dot|ring|cross|arrow|square|custom（页面 CURSOR_SHAPE_KEYS）
+    private volatile int dotSize = 10;               // 页面 DOT_DEFAULT.size（6..24）
+    private volatile int dotColor = 0xFFFFD166;      // 页面 DOT_DEFAULT.color #ffd166
+    private volatile boolean predOn = false;         // 页面 paPredOn（默认关）
+    private volatile Bitmap dotCustomImg = null;     // 自定义图片 = 页面 localStorage['pa.cursorImg']
+    private volatile int curMsgN = 0;
+    private volatile int expFails = 0;          // /ws-exp 连续失败次数（重连间隔用，页面同款）
+    // ---- 服务端回传（/ws-exp 的 {t:"cur"}，坐标是**采集坐标**）----
+    private volatile float cursorCx = -1, cursorCy = -1;
+    private volatile long cursorAt = 0;
     private volatile String cursorShape = "arrow";
-    private volatile float curHx = 0, curHy = 0;   // 光标热点（属于位图像素，不是归一化值）
-    private volatile int curCw = 0, curCh = 0;     // 光标位图尺寸（服务端 cw/ch，用来归一化热点）
+    private volatile int curCw = 0, curCh = 0;       // 位图尺寸（服务端 cw/ch，用来归一化热点）
+    private volatile float curChx = 0, curChy = 0;   // 热点（位图像素，服务端 chx/chy）
+    private volatile boolean curSrvVisible = false;  // 页面 v 的**迟滞**结果（连续 8 次 v=0 才隐藏）
+    private volatile int curHideN = 0;
+    private volatile long curDtEma = 0, curLastMsgAt = 0;   // 回传间隔的指数平均（决定直接落位/补间）
+    // ---- 本地落位（页面 window.__paCurLocal）----
+    private volatile float locX = 0, locY = 0;       // 采集坐标
+    private volatile long locAt = 0;
+    private volatile boolean locValid = false;
+    // ---- 绘制状态（页面 st.x / st.y / st.pw / st.ph / st.hxr / st.hyr / st.snap）----
+    private volatile float drawX = 0, drawY = 0;
+    private volatile boolean drawInited = false, curSnap = true;
+    private volatile float curSizeW = 0, curSizeH = 0, curHxr = 0, curHyr = 0;
+    // ---- dot 模式的本地点（叠加层画布坐标）----
+    private volatile float dotX = 0, dotY = 0;
+    private volatile long dotAt = 0;
     // 2026-11-22（稳定性）：缓存 Surface 屏幕偏移（不再每帧 IPC）
     private volatile int surfOffX = 0, surfOffY = 0;
     // 2026-11-23（光标对位真凶）：光标叠加层**自己也在屏幕上有偏移** —— 横屏时窗口被挖孔裁掉左边
@@ -312,6 +351,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         cursorView.setFocusable(false);
         root.addView(cursorView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // 2026-11-24（光标显示 · 页面 `html.pa-hidecursor` / `cursor:none` 的等价物）：
+        // Android 自己会画一个系统指针图标，和我们叠层画的远端光标是**两个东西**——
+        // 鼠标一动，系统箭头立刻到、我们画的还在路上 → 屏幕上两个箭头，就是"显示很奇怪"。
+        // 把视频区的指针图标换成 TYPE_NULL（不可见）；工具排/抽屉不设，鼠标移到按钮上仍有系统箭头
+        // （页面也是"画面里藏，出了画面交还"）。
+        hideSystemPointer();
+        loadCursorPrefs();   // 光标样式（页面 p13n 那套）+ 预测开关，都记住
 
         hud = new TextView(this);
         // 2026-11-24（P1·UI token）：颜色/圆角照页面 CSS（--s1/--tx/--stroke + 10px 圆角）
@@ -651,6 +697,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.addView(makeSheetBtn("设置", new Runnable() { public void run() { openNativeSettings(); } }));
         // 2026-11-24：外接鼠标的"游戏/指针锁定"开关（等价网页版「更多 → 鼠标捕获」）
         g.addView(makeSheetBtn("鼠标捕获", new Runnable() { public void run() { toggleMouseCapture(); closeSheet(); } }));
+        // 2026-11-24：光标显示（真光标 / 圆点）一键切换 —— 用户要对比页面那两种样式，不用进两层设置
+        g.addView(makeSheetBtn("光标", new Runnable() { public void run() {
+            setCursorMode("dot".equals(curMode) ? "real" : "dot");
+            setHud("原生播放器 · 光标显示：" + ("dot".equals(curMode) ? "圆点（跟手）" : "系统真光标"));
+            closeSheet();
+        } }));
         // 2026-11-19（剪贴板）：与网页版同一个服务端接口（GET/POST /clipboard，≤64KB），语义也一致：
         //   ①「粘贴到电脑」= 把本机剪贴板写进电脑剪贴板（然后电脑上 Ctrl+V）
         //   ②「取电脑剪贴板」= 把电脑剪贴板读回本机（然后在本机任意输入框粘贴）
@@ -1136,7 +1188,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                             final String[] labels = {"清晰（拉满）", "流畅（1600 宽 · 8M）", "自动（按设备收敛）",
                                     "分辨率：当前档位", "帧率：60 / 90 切换", "码率：20M / 50M 切换",
                                     "声音：" + (audio != null && audio.isMuted() ? "关" : "开"),
-                                    "画面：铺满 / 完整", "缩放复位 1:1", "改地址", "关于", "打开网页设置"};
+                                    "画面：铺满 / 完整", "缩放复位 1:1", "改地址", "关于", "打开网页设置",
+                                    // 2026-11-24：光标显示（对照页面 设置 → 个性化 → 光标显示）
+                                    "光标显示：" + ("dot".equals(curMode) ? "圆点（跟手）" : "系统真光标"),
+                                    "光标形状：" + shapeName(dotShape) + "（点一下换一种）",
+                                    "光标大小：" + dotSize + "（6~24，点一下 +2）",
+                                    "光标预测：" + (predOn ? "开" : "关（默认）"),
+                                    dotCustomImg != null ? "重新导入自定义光标图片" : "导入自定义光标图片"};
                             android.widget.LinearLayout list = new android.widget.LinearLayout(NativePlayerActivity.this);
                             list.setOrientation(android.widget.LinearLayout.VERTICAL);
                             for (int i = 0; i < labels.length; i++) {
@@ -1214,6 +1272,86 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "sheet": openSheet(); break;
                 case "sound": toggleAudio(); break;
                 case "zoom-reset": resetZoom(); break;
+                // 2026-11-24（光标显示自检）：adb 直接切模式/形状/大小/预测，不用手点设置面板。
+                case "cursor-real": setCursorMode("real"); setHud("光标显示 → 系统真光标"); break;
+                case "cursor-dot": setCursorMode("dot"); setHud("光标显示 → 圆点（跟手）"); break;
+                case "cursor-shape": {
+                    // `--es shape ring|dot|cross|arrow|square|custom` 直接指定（自检用），否则循环切换
+                    String want = str(getIntent().getStringExtra("shape"));
+                    if (want.length() > 0 && shapeOk(want)) {
+                        dotShape = want; saveCursorPrefs();
+                        setHud("原生播放器 · 光标形状：" + shapeName(want));
+                    } else onSettingsPick(13);
+                    break;
+                }
+                case "cursor-size": onSettingsPick(14); break;
+                case "cursor-pred": onSettingsPick(15); break;
+                case "cursor-state":
+                    Log.i(TAG, "cursor-state mode=" + curMode + " shape=" + ("dot".equals(curMode) ? dotShape : cursorShape)
+                            + " size=" + dotSize + " pred=" + predOn
+                            + " srv=" + cursorCx + "," + cursorCy + " srvVis=" + curSrvVisible
+                            + " local=" + locX + "," + locY + " localAge=" + (System.currentTimeMillis() - locAt)
+                            + " draw=" + drawX + "," + drawY + " drawn=" + curSizeW + "x" + curSizeH
+                            + " hxr=" + curHxr + " bmp=" + curCw + "x" + curCh
+                            + " cap=" + capW + "x" + capH + " surf=" + (surfaceView == null ? 0 : surfaceView.getWidth())
+                            + "x" + (surfaceView == null ? 0 : surfaceView.getHeight())
+                            + " zoom=" + viewScale + " dens=" + den()
+                            + " ov=" + (cursorView == null ? 0 : cursorView.getLeft()) + ","
+                            + (surfaceView == null ? 0 : surfaceView.getLeft()) + ","
+                            + (surfaceView == null ? 0 : surfaceView.getTop()));
+                    break;
+                // 无鼠标时的截图自检口：把圆点放在画面正中（只影响本地点，不改任何显示逻辑）
+                case "dot-test": {
+                    String ws = str(getIntent().getStringExtra("shape"));
+                    if (ws.length() > 0 && shapeOk(ws)) { dotShape = ws; saveCursorPrefs(); }
+                    String zs = str(getIntent().getStringExtra("size"));
+                    if (zs.length() > 0) {
+                        try { dotSize = Math.max(6, Math.min(24, Integer.parseInt(zs.trim()))); saveCursorPrefs(); }
+                        catch (Throwable ignored) { }
+                    }
+                    setCursorMode("dot");
+                    if (surfaceView != null && cursorView != null) {
+                        dotX = surfaceView.getLeft() + surfaceView.getWidth() / 2f;
+                        dotY = surfaceView.getTop() + surfaceView.getHeight() / 2f;
+                        dotAt = System.currentTimeMillis();
+                        cursorView.postInvalidateOnAnimation();
+                    }
+                    setHud("光标显示 → 圆点 " + dotShape + "@" + dotSize + "（放在画面中心供截图）");
+                    break;
+                }
+                case "zoom-2": viewScale = 2f; viewTx = 0; viewTy = 0; applyZoom(); setHud("缩放 2.0×（测试）"); break;
+                case "cursor-img-clear":
+                    try { java.io.File f = cursorImgFile(); if (f.exists()) f.delete(); } catch (Throwable ignored) { }
+                    dotCustomImg = null;
+                    if ("custom".equals(dotShape)) dotShape = "dot";
+                    saveCursorPrefs();
+                    setHud("已清掉自定义光标图片");
+                    break;
+                // 自检用：生成一张测试图存成"自定义光标"，验证③自定义图片整条路（存盘/解码/缩放/贴图）
+                case "cursor-img-test": {
+                    Bitmap tb = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888);
+                    Canvas cc = new Canvas(tb);
+                    Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    pp.setStyle(Paint.Style.FILL); pp.setColor(0xFFFF00FF);
+                    cc.drawCircle(32, 32, 30, pp);
+                    pp.setStyle(Paint.Style.STROKE); pp.setStrokeWidth(6); pp.setColor(0xFFFFFFFF);
+                    cc.drawLine(12, 12, 52, 52, pp);
+                    cc.drawLine(52, 12, 12, 52, pp);
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(cursorImgFile());
+                    tb.compress(Bitmap.CompressFormat.PNG, 100, fo);
+                    fo.close();
+                    dotCustomImg = tb;
+                    dotShape = "custom";
+                    setCursorMode("dot");
+                    if (surfaceView != null && cursorView != null) {
+                        dotX = surfaceView.getLeft() + surfaceView.getWidth() / 2f;
+                        dotY = surfaceView.getTop() + surfaceView.getHeight() / 2f;
+                        dotAt = System.currentTimeMillis();
+                        cursorView.postInvalidateOnAnimation();
+                    }
+                    setHud("光标 → 自定义图片（测试图已生成并落盘）");
+                    break;
+                }
                 default: setHud("原生播放器 · 未知测试动作 " + act); break;
             }
         } catch (Throwable e) {
@@ -1316,6 +1454,40 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             case 9: showAddressDialog(); break;
             case 10: showAbout(); break;
             case 11: openWebSettings(); break;
+            // ---- 2026-11-24：光标显示（页面「设置 → 个性化 → 光标显示」的四项搬到原生）----
+            case 12: {
+                setCursorMode("dot".equals(curMode) ? "real" : "dot");
+                setHud("原生播放器 · 光标显示：" + ("dot".equals(curMode) ? "圆点（跟手）" : "系统真光标"));
+                break;
+            }
+            case 13: {
+                if (!"dot".equals(curMode)) { setHud("原生播放器 · 先在上一项切到「圆点」再选形状"); break; }
+                int i = 0;
+                for (int k = 0; k < CUR_SHAPE_KEYS.length; k++) if (CUR_SHAPE_KEYS[k].equals(dotShape)) i = k;
+                dotShape = CUR_SHAPE_KEYS[(i + 1) % CUR_SHAPE_KEYS.length];
+                if ("custom".equals(dotShape) && dotCustomImg == null) {
+                    setHud("原生播放器 · 形状=自定义，但还没导入图片（会先画圆点）→ 用最后一项导入");
+                } else {
+                    setHud("原生播放器 · 光标形状：" + shapeName(dotShape));
+                }
+                saveCursorPrefs();
+                if (cursorView != null) cursorView.postInvalidateOnAnimation();
+                break;
+            }
+            case 14: {
+                dotSize = dotSize >= 24 ? 6 : dotSize + 2;
+                saveCursorPrefs();
+                setHud("原生播放器 · 光标大小：" + dotSize + "（6~24）");
+                if (cursorView != null) cursorView.postInvalidateOnAnimation();
+                break;
+            }
+            case 15: {
+                predOn = !predOn;
+                saveCursorPrefs();
+                setHud("原生播放器 · 光标预测：" + (predOn ? "开（捕获模式本地外推 + 误差校正）" : "关（默认，以电脑回传为准）"));
+                break;
+            }
+            case 16: pickCursorImage(); break;
             default: break;
         }
     }
@@ -2240,7 +2412,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     @Override protected void onDestroy() {
-        cursorRunning = false;
+        try { if (expWs != null) expWs.stop(); } catch (Throwable ignored) { }
+        expWs = null;
         try { ui.removeCallbacksAndMessages(null); } catch (Throwable ignored) { }
         stopStream();
         stopAux();
@@ -2485,6 +2658,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 viewTx = Math.max(-maxTx, Math.min(maxTx, zoomStartTx + (centroidX(e, 3) - zoomStartCx)));
                 viewTy = Math.max(-maxTy, Math.min(maxTy, zoomStartTy + (centroidY(e, 3) - zoomStartCy)));
                 applyZoom();
+                // 页面同款：捏合时黄点仍跟着手心（showDot(qp.x, qp.y) 在缩放分支里也调了）
+                curShowDotOnly(centroidX(e, 3), centroidY(e, 3));
                 return;
             }
             if (touchMode == TM_PAN) {
@@ -2493,6 +2668,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 viewTx = Math.max(-maxTx, Math.min(maxTx, panStartTx + (e.getX() - touchDownX)));
                 viewTy = Math.max(-maxTy, Math.min(maxTy, panStartTy + (e.getY() - touchDownY)));
                 applyZoom();
+                // 页面原话：「放大平移时黄点仍跟着手指走」
+                curShowDotOnly(e.getX(), e.getY());
                 return;
             }
             if (touchMode == TM_SCROLL) { scrollStep(e); return; }
@@ -2606,7 +2783,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private String moveJson(float vx, float vy) {
-        return "{\"t\":\"move\",\"x\":" + mapX(vx) + ",\"y\":" + mapY(vy) + "}";
+        int cx = mapX(vx), cy = mapY(vy);
+        // 2026-11-24（光标显示）：**每一条下发的 move 都顺带做一次本地落位**。
+        // 这就是页面 `window.__paCurLocal(pm.x, pm.y)` 的调用点 —— 页面在触摸/外接鼠标两条路上
+        // 都是"发 move 的同时立刻把光标画到那儿"，原生原来只等 /ws-exp 回传，所以光标永远慢半拍、
+        // 停了还往回跳（用户说的"显示很奇怪"）。放在这里 = 覆盖所有发 move 的地方，不用逐处加。
+        curLocalPlace(cx, cy, vx, vy);
+        return "{\"t\":\"move\",\"x\":" + cx + ",\"y\":" + cy + "}";
     }
 
     // =========================================================================
@@ -2730,6 +2913,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 if (dx == 0f && dy == 0f) { dx = ev.getX(); dy = ev.getY(); }   // 捕获态里 X/Y 本身就是增量
                 if (dx != 0f || dy != 0f) {
                     sendEvJson("{\"t\":\"mm\",\"dx\":" + Math.round(dx) + ",\"dy\":" + Math.round(dy) + "}");
+                    // 页面 `__paCurPredict(dx,dy)` 的调用点：预测开关（paPredOn）开着才外推，默认关
+                    curPredict(dx, dy);
                 }
             } else if (a == MotionEvent.ACTION_BUTTON_PRESS || a == MotionEvent.ACTION_BUTTON_RELEASE) {
                 handleMouseButtons(ev, a == MotionEvent.ACTION_BUTTON_PRESS);
@@ -2770,7 +2955,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try {
             String url = joinWs(base, "/ws-exp") + "?k=" + enc(key) + "&client=" + enc(client);
             expWs = new WsClient(url, new WsClient.Listener() {
-                @Override public void onOpen() { try { Log.i(TAG, "exp ws open"); } catch (Throwable ignored) { } }
+                @Override public void onOpen() { expFails = 0; try { Log.i(TAG, "exp ws open"); } catch (Throwable ignored) { } }
                 @Override public void onText(String s) {
                     if (curMsgN < 2) { curMsgN++; try { Log.i(TAG, "exp msg: " + (s == null ? "null" : s.substring(0, Math.min(200, s.length())))); } catch (Throwable ignored) { } }
                     try {
@@ -2778,70 +2963,257 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         if (!"cur".equals(j.optString("t"))) return;
                         double x = j.optDouble("x", -1), y = j.optDouble("y", -1);
                         if (x < 0 || y < 0) return;
-                        cursorCx = (float) x; cursorCy = (float) y; cursorAt = System.currentTimeMillis();
+                        long now = System.currentTimeMillis();
+                        // 回传间隔的指数平均（页面 st.dtEma）：<=15ms 直接落位、<=30ms 系数 0.9、再慢 0.65 补间。
+                        if (curLastMsgAt > 0) {
+                            long dt = now - curLastMsgAt;
+                            if (dt > 0 && dt < 500) curDtEma = curDtEma > 0 ? (curDtEma * 8 + dt * 2) / 10 : dt;
+                        }
+                        curLastMsgAt = now;
+                        // 可见性**迟滞**（页面 2026-11-22 深夜那次）：注入器偶尔报 v=0（切前台/游戏自绘光标），
+                        // 一帧隐藏一帧显示也会闪 → 连续 8 次（≈36ms）才隐藏，收到可见立即显示。
+                        if (j.optInt("v", 1) == 0) { curHideN++; if (curHideN >= 8) curSrvVisible = false; }
+                        else { curHideN = 0; curSrvVisible = true; }
                         // 2026-11-23（光标对位 · 交接文档第 2 项）：服务端字段是 **chx/chy**（热点，位图像素）
                         // 和 cw/ch（位图尺寸），**不是** hx/hy —— 原来读 hx/hy 永远拿到 0，
                         // 于是箭头整体往右下偏了 (热点) 那一截。网页版用的是归一化热点（hxr = chx / cw），照抄。
-                        try {
-                            float _hx = (float) j.optDouble("chx", 0), _hy = (float) j.optDouble("chy", 0);
-                            if (j.has("hx")) _hx = (float) j.optDouble("hx", _hx);
-                            if (j.has("hy")) _hy = (float) j.optDouble("hy", _hy);
-                            curHx = _hx; curHy = _hy;
-                            curCw = j.optInt("cw", 0); curCh = j.optInt("ch", 0);
-                        } catch (Throwable ignored) { }
+                        if (j.has("chx")) curChx = (float) j.optDouble("chx", curChx);
+                        if (j.has("chy")) curChy = (float) j.optDouble("chy", curChy);
+                        if (j.has("hx")) curChx = (float) j.optDouble("hx", curChx);
+                        if (j.has("hy")) curChy = (float) j.optDouble("hy", curChy);
+                        int _w = j.optInt("cw", 0), _h = j.optInt("ch", 0);
+                        if (_w > 0) curCw = _w;
+                        if (_h > 0) curCh = _h;
                         String sh = j.optString("s", "arrow");
-                        if (sh != null && sh.length() > 0) cursorShape = sh;
+                        if (sh == null || sh.length() == 0) sh = "arrow";
                         String img = j.optString("img", "");
-                        if (img != null && img.length() > 64 && !cursorImgs.containsKey(cursorShape)) {
-                            byte[] b = Base64.decode(img, Base64.DEFAULT);
-                            Bitmap bm = BitmapFactory.decodeByteArray(b, 0, b.length);
-                            if (bm != null) cursorImgs.put(cursorShape, bm);
+                        if (img != null && img.length() > 64 && !cursorImgs.containsKey(sh)) {
+                            try {
+                                byte[] b = Base64.decode(img, Base64.DEFAULT);
+                                Bitmap bm = BitmapFactory.decodeByteArray(b, 0, b.length);
+                                if (bm != null) cursorImgs.put(sh, bm);
+                            } catch (Throwable ignored) { }
                         }
+                        cursorShape = sh;
+                        // 位置（页面 onmessage 的三分支，照抄）：
+                        //   ① 捕获模式 + 预测开 → 本地外推之后按**误差**校正（指针加速会让外推慢慢偏）；
+                        //   ② 本地刚动过 1500ms 内 → **不采纳**回传（否则本地落位和回传各画一次 = 重影/抖）；
+                        //   ③ 其余 → 以回传为准（落位立刻吸附，之后每帧跟回传）。
+                        long age = now - locAt;
+                        if (mouseCapture && predOn) {
+                            float ex = (float) x - locX, ey = (float) y - locY;
+                            double dist = Math.hypot(ex, ey);
+                            if (!locValid) { locX = (float) x; locY = (float) y; curSnap = true; }
+                            else if (dist > 400) { locX = (float) x; locY = (float) y; curSnap = true; }
+                            else if (age > 250) { locX += ex * 0.35f; locY += ey * 0.35f; curSnap = true; }
+                        } else if (!locValid || age > 1500) {
+                            locX = (float) x; locY = (float) y; locAt = 0; locValid = true; curSnap = true;
+                        }
+                        cursorCx = (float) x; cursorCy = (float) y; cursorAt = now;
                     } catch (Throwable ignored) { }
                 }
                 @Override public void onBinary(byte[] p) { }
-                @Override public void onClose(String why) { try { Log.i(TAG, "exp ws close: " + why); } catch (Throwable ignored) { } }
+                @Override public void onClose(String why) {
+                    try { Log.i(TAG, "exp ws close: " + why); } catch (Throwable ignored) { }
+                    // 页面 expCursorStart().connect() 的重连口径（照抄）：前 5 次 2 秒，之后 30 秒。
+                    // 少了这条，/ws-exp 一断光标就永久冻住（画面/输入照常，最难察觉）。
+                    expFails++;
+                    long delay = expFails <= 5 ? 2000L : 30000L;
+                    try {
+                        ui.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    startCursorStream();
+                                } catch (Throwable ignored) { }
+                            }
+                        }, delay);
+                    } catch (Throwable ignored) { }
+                }
             });
             expWs.start();
         } catch (Throwable e) { try { Log.e(TAG, "exp ws fail: " + e); } catch (Throwable ignored) { } }
     }
 
-    // 2026-11-22（P0·真光标）：每 100ms 问一次服务端光标位置（采集坐标），交给 CursorOverlay 画。
-    private void startCursorPoll() {
-        if (cursorRunning) return;
-        cursorRunning = true;
-        Thread th = new Thread(new Runnable() {
-            @Override public void run() {
-                while (cursorRunning) {
-                    try {
-                        String url = joinHttp(base, "/cursor") + "?k=" + enc(key);
-                        String s;
-                        try { s = httpGet(url, false); }
-                        catch (Exception e1) {
-                            if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base))) s = httpGet(url, true);
-                            else throw e1;
-                        }
-                        int x = jInt(s, "x"), y = jInt(s, "y");
-                        if (x >= 0 && y >= 0) {
-                            cursorCx = x; cursorCy = y; cursorAt = System.currentTimeMillis();
-                            if (!cursorLogged) { cursorLogged = true; Log.i(TAG, "cursor poll ok: " + x + "," + y); }
-                        } else if (!cursorLogged) { cursorLogged = true; Log.i(TAG, "cursor poll: x<0 (" + s + ")"); }
-                    } catch (Throwable e) {
-                        if (!cursorLogged) { cursorLogged = true; Log.e(TAG, "cursor poll fail: " + e); }
-                    }
-                    try { Thread.sleep(100); } catch (Throwable ignored) { break; }
-                }
-            }
-        });
-        th.setDaemon(true);
-        th.start();
+    // =========================================================================
+    //   光标：样式（页面 p13n）+ 本地落位（页面 __paCurLocal）+ 预测（页面 paPredOn）
+    // =========================================================================
+    private static final String[] CUR_SHAPE_KEYS = { "dot", "ring", "cross", "arrow", "square", "custom" };
+    private float den() { return getResources().getDisplayMetrics().density; }
+    private float dpf(float v) { return v * den(); }
+
+    private static String shapeName(String k) {
+        if ("ring".equals(k)) return "圆环";
+        if ("cross".equals(k)) return "十字";
+        if ("arrow".equals(k)) return "箭头";
+        if ("square".equals(k)) return "方框";
+        if ("custom".equals(k)) return "自定义图片";
+        return "圆点";
     }
 
-    /** 真光标叠加层：采集坐标 → 视口坐标（含缩放/平移逆映射的**正向**）。 */
+    private static boolean shapeOk(String s) {
+        for (int i = 0; i < CUR_SHAPE_KEYS.length; i++) if (CUR_SHAPE_KEYS[i].equals(s)) return true;
+        return false;
+    }
+
+    /**
+     * 页面 `html.pa-hidecursor` / `cursor:none` 的等价物：把视频区的系统指针图标设成不可见（TYPE_NULL）。
+     * 不设它，Android 自己那个箭头和我们画的远端光标会同时出现（鼠标一动系统箭头立刻到、我们画的还在路上）。
+     */
+    private void hideSystemPointer() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 24) return;
+            android.view.PointerIcon none = android.view.PointerIcon.getSystemIcon(this, android.view.PointerIcon.TYPE_NULL);
+            if (surfaceView != null) surfaceView.setPointerIcon(none);
+            if (cursorView != null) cursorView.setPointerIcon(none);
+            Log.i(TAG, "系统指针图标已在画面区隐藏（TYPE_NULL）——避免「系统箭头 + 我们画的远端光标」两个光标");
+        } catch (Throwable e) { Log.w(TAG, "hideSystemPointer: " + e); }
+    }
+
+    private java.io.File cursorImgFile() { return new java.io.File(getFilesDir(), "cursor-custom.png"); }
+
+    private Bitmap loadCursorImgFile() {
+        try {
+            java.io.File f = cursorImgFile();
+            if (!f.exists()) return null;
+            return BitmapFactory.decodeFile(f.getAbsolutePath());
+        } catch (Throwable e) { return null; }
+    }
+
+    /** 读光标预置（页面 localStorage['pa.cursor'] + 'pa.cursorImg' + 'paPredOn' 的等价物）。 */
+    private void loadCursorPrefs() {
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences("pa-native", MODE_PRIVATE);
+            curMode = "dot".equals(sp.getString("curMode", "real")) ? "dot" : "real";
+            String s = sp.getString("dotShape", "dot");
+            dotShape = shapeOk(s) ? s : "dot";
+            dotSize = Math.max(6, Math.min(24, sp.getInt("dotSize", 10)));
+            dotColor = sp.getInt("dotColor", 0xFFFFD166);
+            predOn = sp.getBoolean("predOn", false);
+            dotCustomImg = loadCursorImgFile();
+            Log.i(TAG, "光标预置 mode=" + curMode + " shape=" + dotShape + " size=" + dotSize
+                    + " pred=" + predOn + " customImg=" + (dotCustomImg != null));
+        } catch (Throwable e) { Log.w(TAG, "loadCursorPrefs: " + e); }
+    }
+
+    private void saveCursorPrefs() {
+        try {
+            getSharedPreferences("pa-native", MODE_PRIVATE).edit()
+                    .putString("curMode", curMode)
+                    .putString("dotShape", dotShape)
+                    .putInt("dotSize", dotSize)
+                    .putInt("dotColor", dotColor)
+                    .putBoolean("predOn", predOn)
+                    .apply();
+        } catch (Throwable ignored) { }
+    }
+
+    private void setCursorMode(String m) {
+        curMode = "dot".equals(m) ? "dot" : "real";
+        if ("dot".equals(curMode)) dotAt = System.currentTimeMillis();   // 切过去立刻有一次可见
+        saveCursorPrefs();
+        if (cursorView != null) cursorView.postInvalidateOnAnimation();
+    }
+
+    /** 视图坐标 → 叠加层画布坐标（两者是同一个 FrameLayout 的子 View，只差 left/top）。 */
+    private float ovX(float vx) {
+        if (surfaceView == null || cursorView == null) return vx;
+        return vx + surfaceView.getLeft() - cursorView.getLeft();
+    }
+    private float ovY(float vy) {
+        if (surfaceView == null || cursorView == null) return vy;
+        return vy + surfaceView.getTop() - cursorView.getTop();
+    }
+
+    /**
+     * 页面 `window.__paCurLocal` 的原样移植：**把刚发给电脑的那组坐标立刻画上**。
+     * 这不是"第二条路"：预测关闭（默认）时它只负责"跟手"，1500ms 内的服务端回传会被忽略，
+     * 停手之后照样以回传为准（见 onText 的三分支）。
+     */
+    private void curLocalPlace(int capX, int capY, float viewX, float viewY) {
+        locX = capX; locY = capY;
+        locAt = System.currentTimeMillis();
+        locValid = true; curSnap = true;
+        curSrvVisible = true;          // 页面 __paCurLocal 里也置 st.vis = true
+        curShowDotOnly(viewX, viewY);
+    }
+
+    /** 只挪本地点、不发事件（页面：放大/平移时 `showDot` 仍跟着手指走）。 */
+    private void curShowDotOnly(float viewX, float viewY) {
+        dotX = ovX(viewX); dotY = ovY(viewY);
+        dotAt = System.currentTimeMillis();
+        if (cursorView != null) cursorView.postInvalidateOnAnimation();
+    }
+
+    /** 页面 `window.__paCurPredict`：捕获模式（相对位移 mm）的本地外推，受 paPredOn 门禁（默认关）。 */
+    private void curPredict(float dx, float dy) {
+        if (!predOn) return;
+        if (!locValid || !curSrvVisible) return;      // 还没拿到过真实位置：先等一次回传（页面同款）
+        int w = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
+        int h = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
+        locX += dx; locY += dy;
+        if (locX < 0) locX = 0; else if (locX > w - 1) locX = w - 1;    // 预测不许跑出采集画面
+        if (locY < 0) locY = 0; else if (locY > h - 1) locY = h - 1;
+        locAt = System.currentTimeMillis(); curSnap = true;
+        if (cursorView != null) cursorView.postInvalidateOnAnimation();
+    }
+
+    // 自定义图片（= 页面「光标 → 自定义 → 导入图片」，限制照抄：≤512×512）
+    private static final int REQ_CURSOR_IMG = 0x5A11;
+
+    private void pickCursorImage() {
+        try {
+            android.content.Intent it = new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT);
+            it.setType("image/*");
+            it.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+            startActivityForResult(it, REQ_CURSOR_IMG);
+        } catch (Throwable e) {
+            setHud("原生播放器 · 打不开图片选择器：" + e);
+        }
+    }
+
+    @Override protected void onActivityResult(int req, int res, android.content.Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_CURSOR_IMG) return;
+        try {
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            InputStream in = getContentResolver().openInputStream(data.getData());
+            Bitmap raw = BitmapFactory.decodeStream(in);
+            try { if (in != null) in.close(); } catch (Throwable ignored) { }
+            if (raw == null) { setHud("原生播放器 · 这张图读不出来"); return; }
+            int w = raw.getWidth(), h = raw.getHeight();
+            float k = Math.min(1f, Math.min(512f / Math.max(1, w), 512f / Math.max(1, h)));
+            Bitmap sc = (k < 0.999f)
+                    ? Bitmap.createScaledBitmap(raw, Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true)
+                    : raw;
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(cursorImgFile());
+            sc.compress(Bitmap.CompressFormat.PNG, 100, fo);
+            fo.close();
+            dotCustomImg = sc;
+            dotShape = "custom";
+            setCursorMode("dot");
+            setHud("原生播放器 · 已导入自定义光标（" + sc.getWidth() + "×" + sc.getHeight() + "）");
+            Log.i(TAG, "自定义光标已导入 " + sc.getWidth() + "x" + sc.getHeight() + " → " + cursorImgFile());
+        } catch (Throwable e) {
+            setHud("原生播放器 · 导入光标图片失败：" + e);
+        }
+    }
+
+    /**
+     * 光标叠加层 —— 页面那两个"光标作者"（`#expCursor` 真光标元素 + `#dot` 黄点）的原生合体。
+     * 两种模式互斥，和页面一致（`body.expNoDot #dot { display:none }` / `body.mouse-real #dot`）。
+     */
     private final class CursorOverlay extends View {
         private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        // 2026-11-24（页面 `image-rendering:auto` 的等价物）：真光标位图必须**双线性**缩放。
+        // 原来这里是 drawBitmap(bm, null, dst, null) —— 没有 filter 就是最近邻，48px 位图缩到 30px
+        // 斜边上全是大小不一的台阶。页面 2026-11-21 踩过同一个坑（用户原话"很多倒钩"），照抄双线性。
+        private final Paint pBmp = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final Path path = new Path();
+        private final android.graphics.RectF rf = new android.graphics.RectF();
+
         CursorOverlay(android.content.Context c) {
             super(c);
             pFill.setStyle(Paint.Style.FILL);
@@ -2849,43 +3221,156 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             pStroke.setStyle(Paint.Style.STROKE);
             pStroke.setStrokeWidth(dp(1));
             pStroke.setColor(0xCC000000);
+            pGlow.setStyle(Paint.Style.FILL);
+            pGlow.setColor(0x66000000);
         }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             try {
-
-                if (cursorCx < 0 || cursorCy < 0 || System.currentTimeMillis() - cursorAt > 600000) { postInvalidateOnAnimation(); return; }
-                if (surfaceView == null || surfaceView.getWidth() <= 0) return;
-                int capw = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
-                int caph = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
-                float vw = surfaceView.getWidth(), vh = surfaceView.getHeight();
-                float cx = cursorCx / (float) capw * vw;
-                float cy = cursorCy / (float) caph * vh;
-                float px = vw / 2f, py = vh / 2f;
-                // 用屏幕绝对坐标对齐：SurfaceView 相对**本叠加层画布**的偏移（两个都减掉自己的屏幕原点）
-                float offX = surfOffX - ovOffX, offY = surfOffY - ovOffY;
-                float x = (cx - px) * viewScale + px + viewTx + offX;
-                float y = (cy - py) * viewScale + py + viewTy + offY;
-                Bitmap bm = cursorImgs.get(cursorShape);
-                if (bm == null) bm = cursorImgs.get("arrow");
-                if (bm != null) {
-                    // 与网页版同源：按"PC像素→视口像素"缩放，并用**归一化热点**(chx/cw, chy/ch)对齐触摸点
-                    float k = (capw > 0 ? (vw / (float) capw) : 1f) * Math.max(0.01f, viewScale);
-                    float hxr = (curCw > 0 ? curHx / (float) curCw : 0f);
-                    float hyr = (curCh > 0 ? curHy / (float) curCh : 0f);
-                    float dw = bm.getWidth() * k, dh = bm.getHeight() * k;
-                    android.graphics.Rect dst = new android.graphics.Rect(
-                            Math.round(x - hxr * dw), Math.round(y - hyr * dh),
-                            Math.round(x - hxr * dw + dw), Math.round(y - hyr * dh + dh));
-                    canvas.drawBitmap(bm, null, dst, null);
-                } else {
-                    // 图还没到：画一个小圆点兜底（不再手绘箭头）
-                    pFill.setColor(0xFFFFFFFF);
-                    canvas.drawCircle(x, y, dp(3), pStroke);
-                    canvas.drawCircle(x, y, dp(3), pFill);
-                }
+                if ("dot".equals(curMode)) drawDot(canvas);
+                else drawReal(canvas);
             } catch (Throwable ignored) { }
             postInvalidateOnAnimation();
+        }
+
+        /** 页面 `#dot`（p13n `styleShapeEl`）的原生版：**本地跟随**手指/鼠标，完全不依赖服务端。 */
+        private void drawDot(Canvas canvas) {
+            long now = System.currentTimeMillis();
+            if (dotAt == 0 || now - dotAt > 5000) return;      // 页面 scheduleDotHide：5 秒没动就隐藏
+            float d = Math.max(6, Math.min(24, dotSize)) * den();  // 页面 size 6~24（CSS px == dp）
+            float x = dotX, y = dotY;
+            String sh = dotShape;
+            int col = dotColor;
+            if ("custom".equals(sh)) {
+                Bitmap bm = dotCustomImg;
+                if (bm != null) {
+                    float w = d, h = d * (bm.getHeight() / (float) Math.max(1, bm.getWidth()));
+                    rf.set(x - w / 2f, y - h / 2f, x + w / 2f, y + h / 2f);
+                    canvas.drawBitmap(bm, null, rf, pBmp);
+                    return;
+                }
+                sh = "dot";        // 选了自定义但没导入图片 → 回落圆点（页面同款，别让人看到隐形光标）
+            }
+            float r = d / 2f;
+            // 页面每个形状都有黑色投影（dot 是 box-shadow 0 0 6px #000，其余 drop-shadow(0 0 2px)）。
+            // Android 硬件画布对 BlurMaskFilter 支持不一致（老机直接不画），所以用"逐级放粗 + 逐级降 alpha"
+            // 三层近似模糊 —— 观感接近页面那个软阴影，又不会在某种机型上突然消失。
+            if ("dot".equals(sh)) {
+                pGlow.setStyle(Paint.Style.FILL);
+                float[] eg = { dpf(1.8f), dpf(1.1f), dpf(0.5f) };
+                int[] al = { 0x33000000, 0x4D000000, 0x66000000 };
+                for (int i = 0; i < eg.length; i++) { pGlow.setColor(al[i]); canvas.drawCircle(x, y, r + eg[i], pGlow); }
+                pFill.setColor(col);
+                canvas.drawCircle(x, y, r, pFill);
+            } else if ("arrow".equals(sh)) {
+                // arrow：页面 clip-path polygon(10% 2%, 10% 75%, 28% 60%, 42% 90%, 56% 83%, 41% 55%, 65% 53%)
+                float bx = x - r, by = y - r;
+                path.reset();
+                path.moveTo(bx + 0.10f * d, by + 0.02f * d);
+                path.lineTo(bx + 0.10f * d, by + 0.75f * d);
+                path.lineTo(bx + 0.28f * d, by + 0.60f * d);
+                path.lineTo(bx + 0.42f * d, by + 0.90f * d);
+                path.lineTo(bx + 0.56f * d, by + 0.83f * d);
+                path.lineTo(bx + 0.41f * d, by + 0.55f * d);
+                path.lineTo(bx + 0.65f * d, by + 0.53f * d);
+                path.close();
+                canvas.save();
+                canvas.translate(dpf(0.6f), dpf(0.6f));      // 页面 drop-shadow 的偏移感
+                pGlow.setStyle(Paint.Style.FILL);
+                pGlow.setColor(0x66000000);
+                canvas.drawPath(path, pGlow);
+                canvas.restore();
+                pFill.setColor(col);
+                canvas.drawPath(path, pFill);
+            } else {
+                // ring / square / cross：先用三层加粗的暗线做投影，再画 2dp 的本体
+                int kind = "ring".equals(sh) ? 0 : ("square".equals(sh) ? 1 : 2);
+                pGlow.setStyle(Paint.Style.STROKE);
+                float[] eg = { dpf(2.4f), dpf(1.5f), dpf(0.7f) };
+                int[] al = { 0x33000000, 0x4D000000, 0x59000000 };
+                for (int i = 0; i < eg.length; i++) {
+                    pGlow.setColor(al[i]);
+                    pGlow.setStrokeWidth(dpf(2) + eg[i]);
+                    if (kind == 0) canvas.drawCircle(x, y, r - dp(1), pGlow);
+                    else if (kind == 1) { rf.set(x - r, y - r, x + r, y + r); canvas.drawRoundRect(rf, dp(2), dp(2), pGlow); }
+                    else { canvas.drawLine(x - r, y, x + r, y, pGlow); canvas.drawLine(x, y - r, x, y + r, pGlow); }
+                }
+                pStroke.setColor(col);
+                pStroke.setStrokeWidth(dpf(2));
+                if (kind == 0) canvas.drawCircle(x, y, r - dp(1), pStroke);
+                else if (kind == 1) { rf.set(x - r, y - r, x + r, y + r); canvas.drawRoundRect(rf, dp(2), dp(2), pStroke); }
+                else { canvas.drawLine(x - r, y, x + r, y, pStroke); canvas.drawLine(x, y - r, x, y + r, pStroke); }
+            }
+        }
+
+        /** 页面 `#expCursor`：采集坐标 → 视口坐标（缩放/平移的**正向**），按真实位图 + 归一化热点贴图。 */
+        private void drawReal(Canvas canvas) {
+            long now = System.currentTimeMillis();
+            if (!locValid || !curSrvVisible) return;                     // 页面：!st.got || !st.vis → 隐藏
+            if (cursorAt <= 0 || now - cursorAt > 600000L) return;       // 注入器断了：别把旧位置一直画着
+            if (surfaceView == null || surfaceView.getWidth() < 100) return;
+            int capw = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
+            int caph = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
+            // 目标位置：本地刚动过（1500ms 内）→ 本地落位的坐标；否则 → 服务端回传
+            boolean useLocal = locAt > 0 && (now - locAt) <= 1500;
+            float sx = useLocal ? locX : cursorCx;
+            float sy = useLocal ? locY : cursorCy;
+            float vw = surfaceView.getWidth(), vh = surfaceView.getHeight();
+            // 采集坐标 → 视口坐标（页面 toPage 同款）：先按采集分辨率归一化，再套 view 的缩放/平移。
+            // 偏移必须用**布局坐标**（getLeft/getTop）：getLocationOnScreen 给的是缩放后的位置，
+            // 拿它再乘一次 viewScale 等于把缩放算两遍（放大态下光标会整体外飘）。
+            float cx = sx / (float) capw * vw, cy = sy / (float) caph * vh;
+            float px = vw / 2f, py = vh / 2f;
+            float tx = (cx - px) * viewScale + px + viewTx + (surfaceView.getLeft() - getLeft());
+            float ty = (cy - py) * viewScale + py + viewTy + (surfaceView.getTop() - getTop());
+            float[] sz = drawnSize(capw);
+            float dw = sz[0], dh = sz[1];
+            // 热点：服务端 chx/chy ÷ 位图 cw/ch（页面 hxr = chx / cw），夹 0~1
+            float hxr = curCw > 0 ? Math.max(0f, Math.min(1f, curChx / (float) curCw)) : 0f;
+            float hyr = curCh > 0 ? Math.max(0f, Math.min(1f, curChy / (float) curCh)) : 0f;
+            curSizeW = dw; curSizeH = dh; curHxr = hxr; curHyr = hyr;
+            // 平滑（页面 frame() 的 kk）：本地落位/尺寸变化 → 直接落位；否则按回传间隔补间
+            if (!drawInited || curSnap) { drawX = tx; drawY = ty; drawInited = true; curSnap = false; }
+            else {
+                float kk = curDtEma <= 0 ? 1f : (curDtEma <= 15 ? 1f : (curDtEma <= 30 ? 0.9f : 0.65f));
+                float dx = tx - drawX, dy = ty - drawY;
+                if (Math.abs(dx) < 0.4f && Math.abs(dy) < 0.4f) { drawX = tx; drawY = ty; }
+                else { drawX += dx * kk; drawY += dy * kk; }
+            }
+            Bitmap bm = cursorImgs.get(cursorShape);
+            if (bm == null) bm = cursorImgs.get("arrow");
+            if (bm != null) {
+                float left = drawX - hxr * dw, top = drawY - hyr * dh;
+                rf.set(left, top, left + dw, top + dh);
+                canvas.drawBitmap(bm, null, rf, pBmp);
+            } else {
+                // 图还没到：画一个小圆点兜底（位图到了就换成真光标图）
+                pFill.setColor(0xFFFFFFFF);
+                pStroke.setStrokeWidth(dp(1));
+                canvas.drawCircle(drawX, drawY, dp(3), pStroke);
+                canvas.drawCircle(drawX, drawY, dp(3), pFill);
+            }
+        }
+
+        /**
+         * 页面 `drawnSize()`：有真实位图尺寸就按真实比例（×1.2，夹 10~46 **CSS px** = dp），
+         * 没有就退回旧启发式。**绝不按缩放倍数线性放大**（放大 4 倍会变半个屏幕，页面早已否决）。
+         */
+        private float[] drawnSize(int capw) {
+            float d = den();
+            if (curCw > 0 && curCh > 0) {
+                float vw = surfaceView == null ? 1f : Math.max(1f, surfaceView.getWidth());
+                // 采集像素 → 视口像素的比例（含 view.scale）；页面里这一步是 CSS px，等价于这里的 dp，
+                // 所以夹取上下限也要按 dp 换算成 px，不能拿 dp 的值直接和 px 的界比（会永远贴上界）。
+                float scPx = (vw / (float) Math.max(1, capw)) * Math.max(0.01f, viewScale);
+                float w = curCw * scPx * 1.2f;                            // BOOST = 1.2
+                w = Math.max(10f * d, Math.min(46f * d, w));               // MIN_PX = 10dp / MAX_PX = 46dp
+                return new float[] { w, w * (curCh / (float) curCw) };
+            }
+            float ww = surfaceView == null ? 0 : surfaceView.getWidth();
+            float px = ww > 0 ? Math.min(22f, Math.max(11f, (ww / d) * 0.028f)) * d : 14f * d;
+            return new float[] { px, px };
         }
     }
 
@@ -3031,14 +3516,21 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                             }
                         }
                     } catch (Throwable ignored5) { }
+                    // 2026-11-23（光标对位验证用）：最近一次 /ws-exp 的采集坐标 + 采集坐标系。
+                    // 有这行才能把"服务端说光标在哪"和"屏幕上箭头画在哪"对齐来看，不用猜。
+                    // 2026-11-24：再补 mode/shape/draw/size —— 光标"显示"对不对，只能靠这行对账。
+                    String curDesc = " curmode=" + curMode
+                            + "(" + ("dot".equals(curMode) ? dotShape + "@" + dotSize : cursorShape) + ")"
+                            + " cur=" + (int) cursorCx + "," + (int) cursorCy + "/" + capW + "x" + capH
+                            + " draw=" + Math.round(drawX) + "," + Math.round(drawY)
+                            + " csize=" + Math.round(curSizeW) + "x" + Math.round(curSizeH)
+                            + " hxr=" + String.format(java.util.Locale.US, "%.3f", curHxr)
+                            + " pred=" + (predOn ? 1 : 0) + " srvvis=" + (curSrvVisible ? 1 : 0);
                     Log.i(TAG, String.format(java.util.Locale.US,
-                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d ovf=%d budget=%dMsps rebuild=%d freeze=%d sz=%dx%d cur=%d,%d/%dx%d",
+                            "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d ovf=%d budget=%dMsps rebuild=%d freeze=%d sz=%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
                             thisSecGap / 1000000L, arrJank, d.pendingOut, d.backlogWaits, d.overflowWaits,
-                            pixBudget() / 1000000L, d.rebuilds, d.freezeCount, d.width, d.height,
-                            // 2026-11-23（光标对位验证用）：最近一次 /ws-exp 的采集坐标 + 采集坐标系。
-                            // 有这行才能把"服务端说光标在哪"和"屏幕上箭头画在哪"对齐来看，不用猜。
-                            (int) cursorCx, (int) cursorCy, capW, capH));
+                            pixBudget() / 1000000L, d.rebuilds, d.freezeCount, d.width, d.height) + curDesc);
                     // 记进"最近 5 秒"环形表（给 ABR 上报用）
                     hSecGapMs[hSecIdx] = (int) (thisSecGap / 1000000L);
                     hSecIdx = (hSecIdx + 1) % hSecGapMs.length;
