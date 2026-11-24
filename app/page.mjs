@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.06';
+  const PA_PAGE_VER = '2026-11-24.07';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -5279,7 +5279,10 @@ async function startH264() {
     if (st && st.relayCap && st.relayCap.applied && !window.__paRelayCapNoted) {
       window.__paRelayCapNoted = 1;
       setTimeout(function () {
-        setNote('检测到你在走中继（' + ((st.relayCap && st.relayCap.relay) || '延迟高') + '）：全自动已降到 1080p@30/8M 保跟手；同一 Wi-Fi 用「设置 → 离线/局域网」的局域网直连可恢复高清', 18000);
+        var _rc = (st.relayCap || {});
+        setNote('检测到你在走中继（' + (_rc.relay || '延迟高') + '）：画面已降到 ' + (_rc.w || 1920) + ' 宽 / ' + (_rc.fps || 30) + 'fps'
+          + (_rc.kbps ? (' / ' + Math.round(_rc.kbps / 1000) + 'M 码率') : '（码率保持你的设置）')
+          + ' 保跟手；同一 Wi-Fi 用「设置 → 离线/局域网」的局域网直连可恢复高清', 18000);
       }, 1200);
     }
   } catch (e) { }
@@ -14582,7 +14585,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.06';
+export const PAGE_VER = '2026-11-24.07';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

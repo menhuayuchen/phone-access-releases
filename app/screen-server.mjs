@@ -343,9 +343,16 @@ function peerLinkRefresh() {
 // 原来它会顺手 peerLinkRefresh()（spawn tailscale），结果页面每秒轮询 /h264-status 都可能碰一次
 // 子进程/磁盘，服务端一忙客户就"三个接口全超时"。刷新改由独立的定时器负责（见下面的 setInterval）。
 function relayAutoCap() {
-  if (!H264_MODE_AUTO) return null;
   if (PEER_LINK.kind !== 'relay') return null;
-  return { w: RELAY_CAP.w, fps: RELAY_CAP.fps, kbps: RELAY_CAP.kbps, relay: PEER_LINK.relay || '' };
+  return {
+    w: RELAY_CAP.w,
+    fps: RELAY_CAP.fps,
+    // 2026-11-24【修正】: 分辨率/帧率是**链路约束**，任何画质模式都必须压（否则中继上 2560@60
+    // 一遇到全屏/最小化这种整屏变化就发巨帧 → 队列堵 → 客户看到"卡/慢"）；
+    // 码率属于用户的选择，只在全自动档才压（手动档尊重用户）。
+    kbps: H264_MODE_AUTO ? RELAY_CAP.kbps : 0,
+    relay: PEER_LINK.relay || '',
+  };
 }
 // 每 30 秒自己刷一次（异步 execFile + 6 秒超时，绝不阻塞请求路径）；先等 8 秒，避开启动时的探针争抢
 try { setTimeout(function () { try { peerLinkRefresh(); } catch { } }, 8000); } catch { }
@@ -882,6 +889,10 @@ const BWCAP_TTL_MS = 30 * 60 * 1000;   // 兜底过期：万一"网好"没被识
 const BWCAP_FLOOR_W = 1280;            // 再低就真没法看了，到此为止
 function bwCapW(cid) {
   try {
+    // 2026-11-24【中继链路不算"手机网差"】：走 DERP 中继时 ABR 本来就跑不高（RTT 200ms+、
+    // 带宽被中继限速），这时候按"峰值低"去永久降宽等于把中继的锅扣到设备头上。
+    // 中继的降档由 relayAutoCap 负责（链路级、直连即恢复），这里直接不参与。
+    if (PEER_LINK.kind === 'relay') return 0;
     const p = DEVPROF[String(cid || '').slice(0, 40)];
     if (!p) return 0;
     const w = Number(p.bwCapW) || 0;
@@ -896,6 +907,11 @@ function bwCapW(cid) {
 }
 function bwCapNotePinned(cid, peakKbps, fpsIn) {
   try {
+    // 同上：中继链路的低峰值不代表设备/手机网络差，不写设备记忆
+    if (PEER_LINK.kind === 'relay') {
+      try { console.log('[bwcap] 走中继（' + (PEER_LINK.relay || '?') + '）→ 不按带宽降宽（降档交给链路级中继策略）'); } catch { }
+      return 0;
+    }
     const p = devProfEntry(cid);
     if (!p) { try { console.log('[bwcap] pinned: 没有档案，放弃'); } catch { } return 0; }
     const lim = devProfCeiling(cid);
@@ -1830,8 +1846,11 @@ function h264WsHighNow() {
     // 等于几百毫秒~秒级的交付延迟（手感：鼠标动了半天才动）。
     // rtt > 800ms 时把高水位压到 64KB（宁可丢帧也少排队），并让 ABR 更快看见拥塞。
     const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 30000) ? (Number(h264.clientRtt) || 0) : 0;
-    const _hiCap = _rtt > 800 ? 64 * 1024 : 320 * 1024;
-    const _hiFloor = _rtt > 800 ? 32 * 1024 : 96 * 1024;
+    // 2026-11-24：走中继（DERP）也要按"高延迟链路"对待 —— 中继的 rtt 经常只有 200~400ms，
+    // 但它有抖动/排队，按 3 帧字节排队会让"全屏/最小化"这种突变明显迟到。同样压到 64KB。
+    const _slowLink = (_rtt > 800) || (PEER_LINK.kind === 'relay');
+    const _hiCap = _slowLink ? 64 * 1024 : 320 * 1024;
+    const _hiFloor = _slowLink ? 32 * 1024 : 96 * 1024;
     return Math.min(_hiCap, Math.max(_hiFloor, Math.round(per * 3)));
   } catch { return 96 * 1024; }
 }
@@ -3859,7 +3878,7 @@ function h264Start() {
         H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
       }
       if (Number(H264_FPS) > _rc.fps) H264_FPS = _rc.fps;
-      if (Number(H264_KBPS) > _rc.kbps) H264_KBPS = _rc.kbps;
+      if (_rc.kbps > 0 && Number(H264_KBPS) > _rc.kbps) H264_KBPS = _rc.kbps;
       if (!h264.__relayCapAt || Date.now() - h264.__relayCapAt > 60000) {
         h264.__relayCapAt = Date.now();
         console.log('h264: [link] 走中继（' + (_rc.relay || '未知') + '）→ 全自动档压到 '
@@ -12575,6 +12594,8 @@ async function handler(req, res) {
       })(),
       // 2026-11-24【中继自适应】手机↔电脑链路 + 全自动档是否因中继降了档（页面据此提示用户）
       linkKind: (function () { try { return PEER_LINK.kind || ''; } catch { return ''; } })(),
+      // 2026-11-24：画质模式（全自动=1）。排障时能一眼看出"用户是不是全自动"，免得好几轮对不上。
+      modeAuto: H264_MODE_AUTO ? 1 : 0,
       relayCap: (function () {
         try {
           const c = relayAutoCap();
