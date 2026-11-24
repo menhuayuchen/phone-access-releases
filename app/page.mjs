@@ -726,7 +726,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.15';
+  const PA_PAGE_VER = '2026-11-24.16';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -14191,6 +14191,16 @@ bindImg(img);
       e.stopPropagation();
     }, true);
 
+    // 2026-11-24：指针锁定丢失 = 游戏模式马上会"到边缘动不了"，必须让用户知道怎么恢复。
+    try {
+      document.addEventListener('pointerlockchange', function () {
+        try {
+          if (window.__paGameMouse && window.__paGameMouse.on && !document.pointerLockElement) {
+            setNote('指针锁定已释放：点一下「电脑画面」恢复（否则鼠标到屏幕边缘会停住）', 6000);
+          }
+        } catch (e) { }
+      });
+    } catch (e) { }
     // 2026-11-21（游戏适配）：游戏鼠标开关。开 = 拖动转视角（相对位移/真光标）；关 = 原来的触摸语义。
     var gmBtn = document.getElementById('gmBtn');
     if (gmBtn) {
@@ -14208,6 +14218,21 @@ bindImg(img);
         } catch (er) { }
         paintGm();
         try { if (window.__paApplyCursorUI) window.__paApplyCursorUI(); } catch (eg) { }
+        // 2026-11-24【真机问题：安卓系统指针到边缘后相对位移变 0】：
+        // 游戏模式的相对位移依赖 pointer lock；不锁的话物理指针跑到屏幕边缘就停住，
+        // movementX 变 0 → 我们的光标停在原地（用户看到"我们的光标在中间、安卓的在边上"）。
+        // 开启时立刻申请（点击=用户手势，浏览器才允许）；失败就明确提示，不让用户白折腾。
+        try {
+          if (window.__paGameMouse.on) {
+            var _ov = document.getElementById('overlay');
+            if (_ov && _ov.requestPointerLock) {
+              var _pr = _ov.requestPointerLock();
+              if (_pr && _pr.catch) _pr.catch(function () {
+                try { setNote('游戏鼠标需要指针锁定：请在「电脑画面」区域点一下再开（浏览器限制）；App 内一般可直接开', 6000); } catch (e) { }
+              });
+            }
+          }
+        } catch (el0) { }
         // 2026-11-21（用户要求）：开启时用 toast 提示，**不写 HUD**（太碍眼）。
         // 游戏鼠标的操作对象是"电脑真实光标"，所以没选它就先告诉用户去哪儿开。
         try {
@@ -14676,7 +14701,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.15';
+export const PAGE_VER = '2026-11-24.16';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
