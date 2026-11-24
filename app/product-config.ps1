@@ -275,7 +275,7 @@ function Invoke-ExeCapture {
 function Get-TailscaleInfo {
   param([string]$TailscaleExe)
 
-  $info = [pscustomobject]@{ Ip = ''; DnsName = ''; Running = $false; Note = '' }
+  $info = [pscustomobject]@{ Ip = ''; DnsName = ''; Running = $false; Ok = $false; Note = '' }
   if (-not $TailscaleExe -or -not (Test-Path -LiteralPath $TailscaleExe -PathType Leaf)) {
     $info.Note = 'tailscale.exe 未找到'
     return $info
@@ -293,6 +293,11 @@ function Get-TailscaleInfo {
     $raw = Invoke-ExeCapture -Exe $TailscaleExe -Arguments @('status','--json') -TimeoutSec 5
     if ($raw -and $raw.Trim()) {
       $st = $raw | ConvertFrom-Json
+      # 2026-11-23【事故修正】：Ok 的含义必须是"**装了**"，不是"服务在跑"。
+      # 之前把"status 跑不通"当成没装 → 客户的 Tailscale 被重装流程删掉又没装回来。
+      # 现在：status 能解析 = Ok；跑不通时退到注册表（Tailscale 的 MSI 一定写 Uninstall 键）。
+      # 只要两者之一成立就算"装了"，服务没跑只是"没登录"，绝不能再触发安装动作。
+      if ($st -and $st.BackendState) { $info.Ok = $true }
       if ($st.BackendState -eq 'Running') { $info.Running = $true }
       if ($st.Self -and $st.Self.DNSName) { $info.DnsName = ([string]$st.Self.DNSName).TrimEnd('.') }
       if (-not $info.Ip -and $st.Self) {
@@ -302,6 +307,22 @@ function Get-TailscaleInfo {
       }
     }
   } catch { }
+
+  # 2026-11-23【兜底】：status 跑不通（服务没启动 / 还没登录 / 被 AV 拦一次）时，
+  # 退到注册表判断"到底装了没有"。Tailscale 的安装包一定会写这些键之一。
+  # 只要命中就算装了 —— 服务没跑是登录问题，不是安装问题，绝不能因此触发重装。
+  if (-not $info.Ok) {
+    try {
+      foreach ($rk in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Tailscale',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Tailscale',
+        'HKLM:\SOFTWARE\Tailscale IPN',
+        'HKLM:\SOFTWARE\Tailscale'
+      )) {
+        if (Test-Path -LiteralPath $rk) { $info.Ok = $true; break }
+      }
+    } catch { }
+  }
 
   return $info
 }

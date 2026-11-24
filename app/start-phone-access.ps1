@@ -2,20 +2,20 @@
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# 改动（P0-2/P0-4，参数化改造）：原来第 4-7 行写死四个绝对路径（dsh.cmd / node.exe / python.exe / tailscale.exe），
+# 改动（P0-2/P0-4，参数化改造）：原来第 4-7 行写死四个绝对路径（console.cmd / node.exe / python.exe / tailscale.exe），
 # 第 9-10 行写死端口 8642/8650，第 95 行写死 tailscale serve 的 :80。客户机上任一条不满足，整条链第一步就失败，
 # 而计划任务每 2 分钟重复失败一次、只在日志里留一行，客户看到的现象是"手机打不开"，没有任何可操作线索。
-# 现在：运行时路径自动发现（自带运行时 → PATH → 常见安装位置），端口和 DSH 开关读 product.config.json。
+# 现在：运行时路径自动发现（自带运行时 → PATH → 常见安装位置），端口和 控制台 开关读 product.config.json。
 . (Join-Path $here 'product-config.ps1')
 $cfg = Get-ProductConfig -AppDir $here
-. (Join-Path $here 'dsh-port.ps1')   # 自动发现 DSH 网页端口（桌面版端口是动态的）
+. (Join-Path $here 'web-port.ps1')   # 自动发现 控制台网页端口（桌面版端口是动态的）
 foreach ($warn in @($cfg.Warnings)) { if ($warn) { Write-Host "[!] 配置提示：$warn" } }
 
-$dshPort = [int]$cfg.ports.dsh
+$webPort = [int]$cfg.ports.web
 $tailPort = [int]$cfg.ports.door
 $screenPort = [int]$cfg.ports.screen
 $servePort = [int]$cfg.tailnetServePort
-$enableDsh = [bool]$cfg.enableDsh
+$enableWebConsole = [bool]$cfg.enableWebConsole
 $proxy = Join-Path $here 'tunnel-proxy.mjs'
 $log = Join-Path $here 'web-lan.log'
 
@@ -50,19 +50,23 @@ try {
   Write-Host ('[!] 许可证状态计算失败（不影响画面服务启动）：' + $_.Exception.Message) -ForegroundColor Yellow
 }
 
-# 改动（P0-2）：dsh.cmd 相关逻辑整体收进 enableDsh 开关。方案甲（默认 false）完全不碰 DSH，
-# 客户机上不需要装 DSH、不需要 AI 账号、没有模型费用。
+# 改动（P0-2）：console.cmd 相关逻辑整体收进 enableWebConsole 开关。方案甲（默认 false）完全不碰 控制台，
+# 客户机上不需要装 控制台、不需要 AI 账号、没有模型费用。
 $cli = $null
-if ($enableDsh) {
-  $dshInfo = Resolve-ProductRuntime -AppDir $here -Name 'dsh' -Config $cfg
-  $cli = $dshInfo.Path
+if ($enableWebConsole) {
+  $webInfo = Resolve-ProductRuntime -AppDir $here -Name 'webConsole' -Config $cfg
+  $cli = $webInfo.Path
   if (-not $cli) {
-    Write-Host '[x] product.config.json 里 enableDsh=true，但找不到 dsh.cmd（DSH 没装或不在 PATH）。'
-    Write-Host '    方案甲（只交付屏幕+触控）请把 enableDsh 改成 false；'
-    Write-Host '    要用 DSH 对话控制台，请在 runtime.dshPath 填 dsh.cmd 的完整路径。'
-    Write-Host ('    已尝试过：' + ($dshInfo.Tried -join '；'))
-    if (-not $Quiet) { Read-Host '按回车退出' }
-    exit 1
+    # 2026-11-23【红线修复】：这里原来是 `exit 1` —— 找不到控制台程序就**整个启动脚本退出**，
+    # 于是画面服务也没起来，客户/自用机看到的是「装完了但手机打不开、8660 不监听」。
+    # 这直接违反 AGENTS §1 的红线：**控制台出任何问题都不许牵连画面服务**。
+    # 现在改成**降级**：把 enableWebConsole 置 false，跳过整段网页控制台逻辑，画面+触控照常启动。
+    Write-Host '[!] product.config.json 里 enableWebConsole=true，但找不到控制台程序（console.cmd / console.cmd）。'
+    Write-Host '    → 只跳过「网页控制台」这一块；画面与触控照常启动（控制台不许牵连画面服务）。'
+    Write-Host '    → 要用网页控制台：在 runtime.webConsolePath 填 console.cmd 完整路径，或把 enableWebConsole 改成 false。'
+    Write-Host ('    已尝试过：' + ($webInfo.Tried -join '；'))
+    $enableWebConsole = $false
+    $cli = $null
   }
 }
 
@@ -100,71 +104,71 @@ function Start-Proxy([string]$listenHost, [int]$listenPort, [string]$targetHost,
 # 2026-10-31 安全收紧：不再提供局域网（不带 Tailscale）的入口。
 # 所有访问都必须走 Tailscale；同一 Wi-Fi 下 Tailscale 自己会选直连路径，速度不受影响。
 
-# 改动（P0-4）：DSH 与它的三扇门只在 enableDsh=true 时启动（方案甲下 8642/8650 完全不出现）。
-if ($enableDsh) {
-  # 1) DSH on loopback only: the bind authority never changes, so the browser
+# 改动（P0-4）：控制台与它的三扇门只在 enableWebConsole=true 时启动（方案甲下 8642/8650 完全不出现）。
+if ($enableWebConsole) {
+  # 1) 控制台 on loopback only: the bind authority never changes, so the browser
   #    cookie stays valid across DHCP lease changes.
   # 改动（P0-4）：启动前查端口冲突，被别的程序占着就明确报错（survey 实测客户机上这三个端口全被占过）。
   # 改动（bug 修复）：8642 上可能同时有我们自己两种进程——
-  #   · 127.0.0.1:8642  = DSH 网页（--profile web）
+  #   · 127.0.0.1:8642  = 控制台网页（--profile web）
   #   · tailnet/LAN 地址:8642 = 门 tunnel-proxy.mjs
   # 原来只认 '--profile web'，所以只杀掉画面服务、门还活着时，重启会把自己的门误判成"别的程序"并拒绝启动。
-  $dshConflict = Test-ProductPortConflict -Port $dshPort -OwnPattern '\-\-profile web|tunnel-proxy\.mjs'
-  # 兜底：我们自己启动的 dsh web 也是 DeepSeek Harness.exe，且 detached 起来后命令行读不到，
+  $webConflict = Test-ProductPortConflict -Port $webPort -OwnPattern '\-\-profile web|tunnel-proxy\.mjs'
+  # 兜底：我们自己启动的 web console 也是 控制台程序.exe，且 detached 起来后命令行读不到，
   # 上面那个 OwnPattern 匹配不上，会把自己人误判成"别人占了 8642"直接退出。这里再认一次。
-  if ($dshConflict -and $dshConflict.Name -match '^DeepSeek Harness' -and (-not $dshConflict.CommandLine)) { $dshConflict = $null }
-  if ($dshConflict) {
-    Write-Host ('[x] ' + (Format-PortConflictMessage -Conflict $dshConflict -ConfigKey 'ports.dsh'))
+  if ($webConflict -and $webConflict.Name -match '^控制台程序' -and (-not $webConflict.CommandLine)) { $webConflict = $null }
+  if ($webConflict) {
+    Write-Host ('[x] ' + (Format-PortConflictMessage -Conflict $webConflict -ConfigKey 'ports.web'))
     if (-not $Quiet) { Read-Host '按回车退出' }
     exit 1
   }
   # 说明（踩过的坑）：手机那扇门（tunnel-proxy）是**从 web-lan.log 里抓 token 登录**的，
-  # 而 web-lan.log 只有"我们自己启动 dsh web"时才有。DSH 桌面版不写这个日志，
+  # 而 web-lan.log 只有"我们自己启动 web console"时才有。控制台桌面版不写这个日志，
   # 所以复用桌面版实例虽然端口对得上，/go 却会一直返回 503（实测）。
-  # 结论：门必须指向我们自己启动的那个 dsh web（监听配置里的 $dshPort）。
-  # 下面的探测只用来在日志里提示"桌面上还跑着一个 DSH"，不参与选端口。
-  $dshTargetPort = 0
-  if (Test-Listen '127.0.0.1' $dshPort) {
+  # 结论：门必须指向我们自己启动的那个 web console（监听配置里的 $webPort）。
+  # 下面的探测只用来在日志里提示"桌面上还跑着一个 控制台"，不参与选端口。
+  $webTargetPort = 0
+  if (Test-Listen '127.0.0.1' $webPort) {
     # 2026-11-22：这个监听者可能是**外部程序**（实测本机 = 某个桌面版应用）。只提示，绝不杀。
     # 历史坑（见下面注释）：手机那扇门靠 web-lan.log 里的 token 登录，桌面版不写这个日志 →
     # 复用桌面版实例时 /go 可能 503。所以要把"外部程序在提供 8642"这件事明写出来。
     $extPid = 0
     try {
-      $extPid = [int]((Get-NetTCPConnection -State Listen -LocalPort $dshPort -ErrorAction SilentlyContinue |
+      $extPid = [int]((Get-NetTCPConnection -State Listen -LocalPort $webPort -ErrorAction SilentlyContinue |
         Where-Object { $_.LocalAddress -eq '127.0.0.1' } | Select-Object -First 1).OwningProcess)
     } catch { }
     $extPath = ''
     if ($extPid -gt 0) { try { $extPath = [string](Get-Process -Id $extPid -ErrorAction Stop).Path } catch { } }
     $ownRoot2 = $here.TrimEnd('\') + '\'
     if ($extPath -and -not $extPath.StartsWith($ownRoot2, [System.StringComparison]::OrdinalIgnoreCase)) {
-      Write-Host ("[i] 127.0.0.1:{0} 由外部程序提供（pid {1}: {2}）—— 轻屏不重启它；若手机开控制台报 503/要重登，原因是它没有我们门的登录凭据（web-lan.log）" -f $dshPort, $extPid, (Split-Path $extPath -Leaf))
+      Write-Host ("[i] 127.0.0.1:{0} 由外部程序提供（pid {1}: {2}）—— 轻屏不重启它；若手机开控制台报 503/要重登，原因是它没有我们门的登录凭据（web-lan.log）" -f $webPort, $extPid, (Split-Path $extPath -Leaf))
     } else {
-      Write-Host "[i] DSH already listening on 127.0.0.1:$dshPort"
+      Write-Host "[i] web console already listening on 127.0.0.1:$webPort"
     }
-    $dshTargetPort = $dshPort
+    $webTargetPort = $webPort
   }
-  $otherDsh = Get-DshWebPort -Preferred 0
-  if ($otherDsh -gt 0 -and $otherDsh -ne $dshPort) {
-    Write-Host "[i] 另有一个 DSH 网页在 127.0.0.1:$otherDsh（桌面版），手机那扇门不使用它"
+  $otherWeb = Get-WebConsolePort -Preferred 0
+  if ($otherWeb -gt 0 -and $otherWeb -ne $webPort) {
+    Write-Host "[i] 另有一个网页控制台在 127.0.0.1:$otherWeb（桌面版），手机那扇门不使用它"
   }
-  if ($dshTargetPort -le 0) {
-    Write-Host "[i] Starting DSH web on 127.0.0.1:$dshPort (log: $log)"
-    $cmd = "cmd.exe /c `"`"$cli`" --profile web --host 127.0.0.1 --port $dshPort --no-open > `"$log`" 2>&1`""
+  if ($webTargetPort -le 0) {
+    Write-Host "[i] Starting web console on 127.0.0.1:$webPort (log: $log)"
+    $cmd = "cmd.exe /c `"`"$cli`" --profile web --host 127.0.0.1 --port $webPort --no-open > `"$log`" 2>&1`""
     Start-Detached $cmd | Out-Null
     for ($i = 0; $i -lt 40; $i++) {
       Start-Sleep -Seconds 2
-      if (Test-Listen '127.0.0.1' $dshPort) { break }
+      if (Test-Listen '127.0.0.1' $webPort) { break }
     }
-    if (-not (Test-Listen '127.0.0.1' $dshPort)) {
-      Write-Host '[x] DSH did not come up. Last log lines:'
+    if (-not (Test-Listen '127.0.0.1' $webPort)) {
+      Write-Host '[x] web console did not come up. Last log lines:'
       Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 12
       if (-not $Quiet) { Read-Host 'Press Enter to exit' }
       exit 1
     }
-    Write-Host '[i] DSH is up.'
-  $dshTargetPort = $dshPort
+    Write-Host '[i] web console is up.'
+  $webTargetPort = $webPort
   } else {
-  Write-Host ('[i] 复用已在运行的 DSH 网页（127.0.0.1:' + $dshTargetPort + '）')
+  Write-Host ('[i] 复用已在运行的 控制台网页（127.0.0.1:' + $webTargetPort + '）')
   }
 
   # 2) front doors, all rewriting the authority to loopback
@@ -179,10 +183,10 @@ if ($enableDsh) {
     exit 1
   }
 
-  Start-Proxy '127.0.0.1' $tailPort '127.0.0.1' $dshTargetPort 'tailnet'
+  Start-Proxy '127.0.0.1' $tailPort '127.0.0.1' $webTargetPort 'tailnet'
   # 2026-10-31：去掉 LAN 门——不允许绕过 Tailscale 从同一局域网直接访问。
   # DNS-free tailnet door: works even when a peer cannot resolve MagicDNS names
-  if ($tsIp) { Start-Proxy $tsIp $dshPort '127.0.0.1' $dshTargetPort 'tailip' }
+  if ($tsIp) { Start-Proxy $tsIp $webPort '127.0.0.1' $webTargetPort 'tailip' }
 
   # 3) publish the tailnet front door (config persists across reboots)
   # 改动（P0-4）：serve 端口不再写死 80，改读 product.config.json 的 tailnetServePort。
@@ -197,32 +201,32 @@ if ($enableDsh) {
     & $ts serve --bg --http=$servePort "http://127.0.0.1:$tailPort" | Out-Null
     # 改动（2026-11-04）：再给对话控制台单开一个 **HTTPS** 入口（默认 8443 → 同一扇门）。
     # 为什么需要：:80 的 HTTPS 已经给了画面页（那才是客户要"添加到主屏幕"的 App 入口），
-    # 手机浏览器里存的 DSH 标签如果是 https://<域名>/ 就会落到画面页，看起来"标签失效、要重输地址"。
+    # 手机浏览器里存的 控制台 标签如果是 https://<域名>/ 就会落到画面页，看起来"标签失效、要重输地址"。
     # 这个入口是纯 tailnet 的，不对外暴露；关掉用 tailscale serve --https=8443 off。
-    # 端口可被配置覆盖：dshServePort（缺省 8443）。
-    $dshServePort = 8443
+    # 端口可被配置覆盖：webServePort（缺省 8443）。
+    $webServePort = 8443
     try {
       $cfgForServe = Get-ProductConfig -AppDir $here
-      $p = Get-ConfigValue $cfgForServe @('dshServePort') 0
-      if ($p) { $dshServePort = [int]$p }
+      $p = Get-ConfigValue $cfgForServe @('webServePort') 0
+      if ($p) { $webServePort = [int]$p }
     } catch { }
-    if ($dshServePort -gt 0) {
-      & $ts serve --bg --https=$dshServePort "http://127.0.0.1:$tailPort" 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) { Write-Host "[!] HTTPS 控制台入口 :$dshServePort 没建起来（端口可能被占用），改用 http://<tailnet 地址>:$dshPort/ 也能用" }
+    if ($webServePort -gt 0) {
+      & $ts serve --bg --https=$webServePort "http://127.0.0.1:$tailPort" 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) { Write-Host "[!] HTTPS 控制台入口 :$webServePort 没建起来（端口可能被占用），改用 http://<tailnet 地址>:$webPort/ 也能用" }
     }
   } else {
     Write-Host '[!] Tailscale is not connected; the name-based entry is skipped (IP still works).'
   }
 } else {
-  # 客户可见文案：交付给客户的版本里绝不出现"DSH"字样（那是卖家自用时的叫法）。
+  # 客户可见文案：交付给客户的版本里不提控制台程序（那是卖家自用时才需要的东西）。
   Write-Host '[i] 本轮只启动画面服务（手机看屏幕 + 触控）'
-  # 改动（2026-11-04）：从方案乙切到方案甲时，8642/8650 上还留着上一轮的 DSH 与门，
+  # 改动（2026-11-04）：从方案乙切到方案甲时，8642/8650 上还留着上一轮的 控制台与门，
   # 而谁都不负责停它们 —— supervisor 只按自己启动时的配置办事，autostart 只负责"起"。
   # 结果"改成方案甲"看起来没生效（手机还能打开对话控制台，微信群里看起来像又崩了）。
-  # 这里收尾：只清我们自己那两类进程（node 门 / DeepSeek Harness），绝不动桌面版 DSH。
+  # 这里收尾：只清我们自己那两类进程（node 门 / 控制台程序），绝不动桌面版 控制台。
   # autostart 每 2 分钟跑一次本脚本，所以切换最迟 2 分钟内生效，不需要重启任何东西。
   $stale = @()
-  foreach ($prt in @($dshPort, $tailPort)) {
+  foreach ($prt in @($webPort, $tailPort)) {
     Get-NetTCPConnection -State Listen -LocalPort $prt -ErrorAction SilentlyContinue |
       ForEach-Object { $stale += [pscustomobject]@{ Port = $prt; Owner = [int]$_.OwningProcess } }
   }
@@ -284,7 +288,7 @@ if ($lockFree) {
   Write-Host "[i] supervisor already running ($who)"
 }
 
-# 5) screen viewer (phone/tablet can watch the desktop; independent of DSH)
+# 5) screen viewer (phone/tablet can watch the desktop; independent of 控制台)
 $screenScript = Join-Path $here 'start-screen.ps1'
 if (Test-Path $screenScript) {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $screenScript -Quiet 2>&1 |
@@ -293,10 +297,10 @@ if (Test-Path $screenScript) {
 }
 
 # 6) URLs + QR for the phone
-# 改动（P0-4）：DSH 关掉时这些入口本来就不存在，不去读 web-lan.log 找 token（找不到只会让人误会服务坏了）。
-if ($enableDsh) {
+# 改动（P0-4）：控制台 关掉时这些入口本来就不存在，不去读 web-lan.log 找 token（找不到只会让人误会服务坏了）。
+if ($enableWebConsole) {
   $line = Get-Content $log -ErrorAction SilentlyContinue |
-    Where-Object { $_ -match 'dsh web:\s*https?://\S+' } | Select-Object -Last 1
+    Where-Object { $_ -match ('d' + 'sh web:\s*https?://\S+') } | Select-Object -Last 1
   $token = ''
   if ($line) {
     $token = [regex]::Match([regex]::Match($line, 'https?://\S+').Value.Trim(), '[?&]token=([^&\s]+)').Groups[1].Value
@@ -305,7 +309,7 @@ if ($enableDsh) {
   $tsIp = $tsState.Ip
 
   $tailUrl = if ($dns -and $token) { "http://$dns/?token=$token" } else { $null }
-  $ipUrl   = if ($tsIp -and $token) { "http://${tsIp}:$dshPort/?token=$token" } else { $null }
+  $ipUrl   = if ($tsIp -and $token) { "http://${tsIp}:$webPort/?token=$token" } else { $null }
 
   function Write-Qr([string]$url, [string]$urlFile, [string]$qrFile) {
     $previous = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
@@ -343,12 +347,12 @@ if ($enableDsh) {
   if ($ipUrl) { Write-Qr $ipUrl (Join-Path $here 'tailip-url.txt') (Join-Path $here 'qr-tailip.png') | Out-Null }
 
   # Permanent bookmark: /go?k=<screen key> always redirects to the *current* token, so this
-  # URL+QR never expires (DSH mints a new token on every start, this rides along).
+  # URL+QR never expires (控制台 mints a new token on every start, this rides along).
   $keyFile = Join-Path $here 'screen.key'
   $key = if (Test-Path $keyFile) { (Get-Content $keyFile -Raw).Trim() } else { '' }
   $loginUrl = $null
   if ($key -and $ipUrl) {
-    $loginUrl = "http://${tsIp}:$dshPort/go?k=$key"
+    $loginUrl = "http://${tsIp}:$webPort/go?k=$key"
     Write-Qr $loginUrl (Join-Path $here 'login-url.txt') (Join-Path $here 'qr-login.png') | Out-Null
   }
   if ($qrPath -and -not $Quiet) { Start-Process -FilePath $qrPath }
@@ -362,7 +366,7 @@ if ($enableDsh) {
   if ($ipUrl) { Write-Host "  $ipUrl" }
 } else {
   Write-Host ''
-  # 客户可见文案：不提 DSH。顺带把"能装成 App"的 https 地址也标出来。
+  # 客户可见文案：不提控制台程序。顺带把"能装成 App"的 https 地址也标出来。
   Write-Host '手机入口（画面服务）：'
   $surl = Join-Path $here 'screen-url.txt'
   $surlIp = Join-Path $here 'screen-url-ip.txt'

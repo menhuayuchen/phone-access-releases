@@ -312,6 +312,56 @@ function Get-HttpsScreenUrl([string]$tailscaleExe, [int]$port, [string]$key) {
   return $null
 }
 
+# 2026-11-23【第二个用户·Tailscale 重装后手机页面全失败】：原设计里 `tailscale serve` 的映射
+# **只在安装器里配一次**。客户重装 / 修复 Tailscale 之后映射就没了 —— 手机 Tailscale 是绿的、
+# `node` 设备也在线，但 `https://node.xxx.ts.net` 这条路上的所有请求都 Failed to fetch，
+# 页面还能显示只是因为 Service Worker 缓存了旧副本。极难自查。
+# 现在改成：**每次起画面服务都确保一次**（幂等 —— 已有正确映射就跳过，几毫秒；没有才重建）。
+if ($ts -and $screenPort -gt 0) {
+  try {
+    $serveNeeded = $true
+    try {
+      # 2026-11-23【事故修复·我造成的】：上一版这里直接 `& $ts serve status --json`，**没有超时**。
+      # 客户机器上 Tailscale 命令一旦挂住（服务没起 / 网络异常 / 被安全软件拦），
+      # **整个画面服务启动就被卡住** → 守护进程认为它挂了 → 重启 → 又卡 → 死循环；
+      # 客户看到的现象就是「低频画面·服务端重启中」然后彻底进不去（已真实发生）。
+      # 现在：所有 tailscale 调用一律带**硬超时**，失败就当"跳过自愈"，**绝不阻塞启动**。
+      $sj = ''
+      $sjJob = Start-Job -ScriptBlock { param($exe) & $exe serve status --json 2>$null } -ArgumentList $ts
+      try {
+        if (Wait-Job $sjJob -Timeout 4) { $sj = ((Receive-Job $sjJob) -join "`n") }
+        else { Stop-Job $sjJob -ErrorAction SilentlyContinue }
+      } catch { }
+      Remove-Job $sjJob -Force -ErrorAction SilentlyContinue
+      if ($sj) {
+        $sc = $sj | ConvertFrom-Json
+        if ($sc.Web) {
+          $wantProxy = 'http://127.0.0.1:' + $screenPort
+          foreach ($nm in $sc.Web.PSObject.Properties.Name) {
+            if ($nm -notmatch ':443$') { continue }
+            $hh = $sc.Web.$nm.Handlers
+            if ($hh -and $hh.'/' -and (([string]$hh.'/'.Proxy).TrimEnd('/') -eq $wantProxy)) { $serveNeeded = $false; break }
+          }
+        }
+      }
+    } catch { }
+    if ($serveNeeded) {
+      Write-Host '[i] Tailscale 的 HTTPS 映射不在（多半重装过 Tailscale）→ 正在重建…' -ForegroundColor Yellow
+      try {
+        # 重建也带硬超时（10 秒），失败就放弃本次，下次启动再试 —— 绝不让它拖住服务。
+        $bj = Start-Job -ScriptBlock { param($exe, $port) & $exe serve --bg --https=443 ('http://127.0.0.1:' + $port) 2>&1 } -ArgumentList $ts, $screenPort
+        if (Wait-Job $bj -Timeout 10) { try { Receive-Job $bj | Out-Null } catch { } }
+        else { Stop-Job $bj -ErrorAction SilentlyContinue }
+        Remove-Job $bj -Force -ErrorAction SilentlyContinue
+      } catch { }
+      $chk = $null
+      try { $chk = Get-HttpsScreenUrl -tailscaleExe $ts -port $screenPort -key $key } catch { }
+      if ($chk) { Write-Host '[i] HTTPS 映射已恢复' -ForegroundColor Green }
+      else { Write-Host ('[!] HTTPS 映射没恢复（可手动执行 tailscale serve --bg --https=443 http://127.0.0.1:' + $screenPort + '）') -ForegroundColor Yellow }
+    }
+  } catch { }
+}
+
 $httpsUrl = Get-HttpsScreenUrl -tailscaleExe $ts -port $screenPort -key $key
 # 改动（用户要求）：两个地址都要保留并落盘，不能只留优先级高的那个。
 #   screen-url.txt      = 主入口（HTTPS 可用时就是域名形式，能装 App）

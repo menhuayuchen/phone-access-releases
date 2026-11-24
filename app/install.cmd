@@ -40,6 +40,16 @@ if "%RC%"=="4" goto :done
 rem The ps1 never got to show anything (missing file / blocked by policy).
 echo.
 echo [Installer stopped unexpectedly - exit code %RC%]
+echo.
+echo   If there is NO Chinese step text above this line, Windows never ran the
+echo   install script at all. That is almost always antivirus or group policy
+echo   blocking PowerShell scripts. Fix: turn off real-time protection for this
+echo   folder (or add an exclusion), then run this file again as administrator.
+echo.
+echo   If Chinese steps DID appear and the last one says "install failed"
+echo   (the word is printed by install.ps1), the exact error and line number
+echo   are right below it - that is the part the seller needs.
+echo.
 echo Please take a photo of this window and send it to the seller.
 >> "%TEMP%\lightscreen-install.log" echo [%DATE% %TIME%] install.cmd: unexpected exit %RC%, dir=%~dp0
 pause

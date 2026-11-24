@@ -1,4 +1,4 @@
-﻿// 轻屏 · 自解压启动器（SFX）
+// 轻屏 · 自解压启动器（SFX）
 //
 // 设计：
 //   exe 自身末尾追加三样东西：[zip 数据][trailer 32 字节]
@@ -332,6 +332,110 @@ static class Sfx
     // 校验用户选的目录；返回 null = 通过，否则返回给客户看的原因。
     // 为什么必须校验：程序会往**自己的目录**写日志/密钥/许可证/设备记忆，
     // 所以装到 Program Files 这类"只有管理员能写"的目录 = 装得上、之后跑不起来。
+    // 2026-11-23【浏览对话框第三次修·这次彻底不用系统对话框】
+    // 客户在 VMware 虚拟机里连续两版都卡：先是 FolderBrowserDialog（旧式 SHBrowseForFolder），
+    // 换成 OpenFileDialog（现代 IFileDialog）**仍然在浏览界面卡死**。
+    // 真因不在 API 新旧，而在 VMware 的共享文件夹（`\\vmware-host\Shared Folders`）——
+    // 任何系统文件对话框在初始化/枚举驱动器时都会去碰它，于是整窗卡住（主窗跟着「未响应」）。
+    // 结论：**在虚拟机环境里，系统文件对话框根本不可靠**。改为自绘选择器：
+    //   · 只列 `DriveType.Fixed`（本机磁盘），**绝不枚举网络/共享/光驱/软驱**
+    //   · 盘符用下拉选，路径用文本框手填（可补充子目录）
+    //   · 纯 WinForms 控件，无 COM、无 Shell 枚举，毫秒级打开，任何环境都不会卡
+    static string PickFolder(IWin32Window owner, string start)
+    {
+        string result = null;
+        using (Form dlg = new Form())
+        {
+            dlg.Text = "选择安装位置";
+            dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+            dlg.StartPosition = FormStartPosition.CenterParent;
+            dlg.MaximizeBox = false;
+            dlg.MinimizeBox = false;
+            dlg.Width = 600;
+            dlg.Height = 320;
+            dlg.Font = new Font("Microsoft YaHei UI", 9F);
+
+            Label lbl1 = new Label();
+            lbl1.Text = "① 选一个本机磁盘";
+            lbl1.SetBounds(18, 14, 540, 22);
+
+            ComboBox drives = new ComboBox();
+            drives.DropDownStyle = ComboBoxStyle.DropDownList;
+            drives.SetBounds(18, 38, 540, 28);
+            try
+            {
+                // 2026-11-23【关键】：这里**不能用** `DriveInfo.GetDrives()` + `d.DriveType` ——
+                // 那两个 API 会做真实 IO（查询每个卷的介质/网络状态），在 VMware 虚拟机上碰到
+                // `\\vmware-host\Shared Folders` 这类共享时会**阻塞**，照样把窗口卡死。
+                // `Environment.GetLogicalDrives()` 只读注册表里的盘符列表，**不做任何卷查询**，
+                // 所以在任何环境（虚拟机/断网/坏光驱）都是毫秒级返回。
+                foreach (string drv in Environment.GetLogicalDrives())
+                {
+                    string name = (drv ?? "").TrimEnd('\\');
+                    if (name.Length > 0) drives.Items.Add(name);
+                }
+            }
+            catch { }
+
+            Label lbl2 = new Label();
+            lbl2.Text = "② 安装目录（可在盘符后面补文件夹名，例如 D:\\PhoneAccess）";
+            lbl2.SetBounds(18, 74, 540, 22);
+
+            TextBox pathBox = new TextBox();
+            pathBox.SetBounds(18, 98, 540, 28);
+            pathBox.Text = (start == null ? "" : start.Trim());
+
+            Label hint = new Label();
+            hint.ForeColor = Color.DimGray;
+            hint.SetBounds(18, 132, 540, 52);
+            hint.Text = "只列本机磁盘，不会去读网络盘 —— 这就是本选择器在任何环境下都能秒开的原因。\r\n"
+                      + "默认装在 %LOCALAPPDATA%\\PhoneAccess；想换位置就在这里填一个你有写权限的目录。";
+
+            Button okBtn = new Button();
+            okBtn.Text = "确定";
+            okBtn.SetBounds(388, 214, 80, 34);
+            okBtn.DialogResult = DialogResult.OK;
+
+            Button cancelBtn = new Button();
+            cancelBtn.Text = "取消";
+            cancelBtn.SetBounds(478, 214, 80, 34);
+            cancelBtn.DialogResult = DialogResult.Cancel;
+
+            drives.SelectedIndexChanged += delegate
+            {
+                try
+                {
+                    if (drives.SelectedItem != null)
+                    {
+                        string root = drives.SelectedItem.ToString();
+                        string cur = (pathBox.Text ?? "").Trim();
+                        if (cur.Length == 0 || !cur.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                            pathBox.Text = root + "\\PhoneAccess";
+                    }
+                }
+                catch { }
+            };
+            if (drives.Items.Count > 0) drives.SelectedIndex = 0;
+
+            dlg.Controls.Add(lbl1);
+            dlg.Controls.Add(drives);
+            dlg.Controls.Add(lbl2);
+            dlg.Controls.Add(pathBox);
+            dlg.Controls.Add(hint);
+            dlg.Controls.Add(okBtn);
+            dlg.Controls.Add(cancelBtn);
+            dlg.AcceptButton = okBtn;
+            dlg.CancelButton = cancelBtn;
+
+            if (dlg.ShowDialog(owner) == DialogResult.OK)
+            {
+                result = (pathBox.Text ?? "").Trim();
+                if (result.Length == 0) result = null;
+            }
+        }
+        return result;
+    }
+
     static string ValidateInstallDir(string dir)
     {
         if (dir == null || dir.Trim().Length == 0) return "请选择安装位置。";
@@ -580,15 +684,18 @@ static class Sfx
 
             browse.Click += delegate
             {
-                using (FolderBrowserDialog fb = new FolderBrowserDialog())
+                // 2026-11-23【第三次修】：VMware 里 FolderBrowserDialog 和 OpenFileDialog **都会卡**，
+                // 因为它们初始化时要枚举驱动器/网络（`\\vmware-host\Shared Folders` 是经典卡点）。
+                // 换成自绘选择器：只列本机磁盘，纯 WinForms 控件，无 Shell 枚举 → 任何环境秒开。
+                try
                 {
-                    fb.Description = "选择安装位置（建议 D:\\PhoneAccess 这类自己的目录）";
-                    fb.ShowNewFolderButton = true;
-                    try { fb.SelectedPath = dirBox.Text; } catch { }
-                    if (fb.ShowDialog() == DialogResult.OK && !string.IsNullOrEmpty(fb.SelectedPath))
-                    {
-                        dirBox.Text = fb.SelectedPath;
-                    }
+                    string picked = PickFolder(f, dirBox.Text);
+                    if (!string.IsNullOrEmpty(picked)) dirBox.Text = picked;
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(f, "选择文件夹时出错：" + ex.Message + "\r\n你可以在输入框里直接手动填写路径。",
+                        "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             };
 

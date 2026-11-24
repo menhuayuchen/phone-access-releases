@@ -175,23 +175,18 @@ if ($urls.Count -gt 0) {
 [void]$sb.AppendLine('<li>用手机扫上面的二维码（或复制 https 地址），确认<b>能看到画面、点得动、能打字</b>；再把它<b>「添加到主屏幕」</b>，以后像 App 一样点开。然后<b>重启一次电脑</b>，再连一次——重启后还能连，才算真的装好。</li>')
 [void]$sb.AppendLine('</ol></div>')
 
-# --- 卡片 4：许可证 ---
-[void]$sb.AppendLine('<div class="card"><h2>④ 授权</h2>')
-if ($licenseOk) {
-    $who = if ($licenseName) { '（' + (HtmlEnc $licenseName) + '）' } else { '' }
-    [void]$sb.AppendLine('<span class="badge ok">已授权' + $who + '</span>')
-    [void]$sb.AppendLine('<div class="tip" style="margin-top:10px">许可证已装好，可以正常使用。</div>')
-} else {
-    [void]$sb.AppendLine('<span class="badge warn">未授权</span>')
-    if ($machineCode) {
-        [void]$sb.AppendLine('<div class="tip" style="margin-top:12px;margin-bottom:6px">把下面这串<b>机器码</b>发给卖家，换一份许可证文件：</div>')
-        [void]$sb.AppendLine('<div class="code">' + (HtmlEnc $machineCode) + '</div>')
-        [void]$sb.AppendLine('<div class="tip" style="margin-top:8px">拿到 <b>licence.json</b> 后放进这个目录，几秒内自动生效，不用重启：<br>' +
-            '<span style="color:#cfe9e4;word-break:break-all">' + (HtmlEnc $InstallRoot) + '</span></div>')
-    } else {
-        [void]$sb.AppendLine('<div class="tip" style="margin-top:10px">机器码没算出来。双击桌面「轻屏」文件夹里的「自查」可以看到。</div>')
-    }
-    [void]$sb.AppendLine('<div class="tip" style="margin-top:8px">在放好许可证之前，手机能打开网页，但画面和操作是暂停的。</div>')
+# --- 卡片 4：完全免费 ---------------------------------------------------------
+# 2026-11-23：这里原来是「④ 授权 / 未授权 / 把机器码发给卖家换许可证 / 没放许可证前画面和操作是暂停的」。
+# 产品 1.0.17 起已全面免费，那段是旧商业化的残留 —— 客户看到会以为不付钱就用不了（真实投诉）。
+# 现在只讲"免费"+ 机器码的正当用途（换电脑找回设置）。
+[void]$sb.AppendLine('<div class="card"><h2>④ 完全免费，不需要授权</h2>')
+[void]$sb.AppendLine('<span class="badge ok">免费使用</span>')
+[void]$sb.AppendLine('<div class="tip" style="margin-top:10px">这个产品<b>完全免费</b>：不用许可证、不用注册账号、没有广告；' +
+    '画面、触控、声音、文件互传、多设备同时观看、超清 2560 全部不限时。</div>')
+if ($machineCode) {
+    [void]$sb.AppendLine('<div class="tip" style="margin-top:10px">下面这串是这台电脑的<b>机器码</b>。' +
+        '它<b>不是激活码</b>，只在「换电脑想找回自己的设置」或「报修」时才需要发给卖家：</div>')
+    [void]$sb.AppendLine('<div class="code">' + (HtmlEnc $machineCode) + '</div>')
 }
 [void]$sb.AppendLine('</div>')
 

@@ -2058,9 +2058,9 @@ try {
         # 没等它退出就删/清可能留下带密钥的文件）。但"没有上限"本身就是永久卡死的口子
         # （铁律 §0-8：任何等待必须有超时且失败退让）。现在给 5 分钟：超时先**杀掉整棵进程树**
         # （保证日志不再被写），再走下面的脱敏 + 删除 —— 安全性质不变，步骤有界。
-        $startDone = Wait-ProcessWithBeat -Process $startProc -What '启动脚本' -BeatSec 10 -TimeoutSec 300
+        $startDone = Wait-ProcessWithBeat -Process $startProc -What '启动脚本' -BeatSec 5 -TimeoutSec 120
         if (-not $startDone) {
-          Write-WarnLine '启动脚本 5 分钟没结束，已强制结束这一步（不影响安装；装好后可双击桌面「轻屏 启动」重试）'
+          Write-WarnLine '启动脚本 2 分钟没结束，已强制结束这一步（不影响安装；装好后可双击桌面「轻屏 启动」重试）'
           try { Stop-Process -Id $startProc.Id -Force -ErrorAction SilentlyContinue } catch { }
           try { & taskkill.exe /PID ([string]$startProc.Id) /T /F 2>$null | Out-Null } catch { }
           $startRc = -1
@@ -2132,7 +2132,7 @@ try {
   } else {
     $reportDir = Get-WritableReportDir
     $script:SelfReportPath = Join-Path $reportDir ('自检报告-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
-    Write-Note '正在逐项检查（约 30 秒）。检查结果会写一份报告到「轻屏\报告」…'
+    Write-Note '正在逐项检查（通常 10 秒内，最长 45 秒）。检查结果会写一份报告到「轻屏\报告」…'
     $psExeForCheck = Get-PowerShellExe
     # 2026-11-08 修：原来同步等 selfcheck 且无超时。自检里 tailscale status --json / query session
     # 在个别机器上会阻塞（实测 40+ 秒），安装器看起来就卡在第 10 步。现在：独立进程 + 最长 120 秒 + 进度提示。
@@ -2140,16 +2140,20 @@ try {
     try {
       $checkProc = Start-Process -FilePath $psExeForCheck -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $selfcheckPath, '-Quiet', '-ReportPath', $script:SelfReportPath) -WindowStyle Hidden -PassThru
       $waited = 0
-      $checkTimeout = 120
+      $checkTimeout = 45
       while ($checkProc -and -not $checkProc.HasExited -and $waited -lt $checkTimeout) {
         Start-Sleep -Seconds 2
         $waited += 2
-        if (($waited % 10) -eq 0) { Write-Host ('    自检进行中… ' + [string]$waited + 's（最多 ' + [string]$checkTimeout + 's）') -ForegroundColor Gray }
+        if (($waited % 5) -eq 0) { Write-Host ('    自检进行中… ' + [string]$waited + 's（最多 ' + [string]$checkTimeout + 's）') -ForegroundColor Gray }
       }
       if ($checkProc -and -not $checkProc.HasExited) {
-        Write-WarnLine '自检超过 120 秒还没结束，已跳过（不影响安装；装好后可双击桌面「自查」再跑）。'
-        try { $checkProc.Kill() } catch { }
+        Write-WarnLine '自检超过 45 秒还没结束，已跳过（不影响安装；装好后可双击桌面「自查」再跑）。'
+        # 2026-11-23【第 10 步卡死的真因，现场实测 pid 11564 卡了 6 分钟】：
+        # 这里原来先 `$checkProc.Kill()` —— Process.Kill() 在子进程卡在 CIM/网络调用里
+        # **不响应时自己也会阻塞**（无超时），于是"超时了却永远结束不了"，比不设超时还糟。
+        # 现在只走 taskkill /T /F（强制、不等待），**绝不先调 Kill()**。
         try { & taskkill.exe /PID ([string]$checkProc.Id) /T /F 2>$null | Out-Null } catch { }
+        try { if ($checkProc -and -not $checkProc.HasExited) { $checkProc.Kill() } } catch { }
       }
     } catch {
       Write-WarnLine ('自检脚本没能运行完成：' + [string]$_.Exception.Message)
