@@ -1721,6 +1721,22 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     break;
                 }
                 case "zoom-2": viewScale = 2f; viewTx = 0; viewTy = 0; applyZoom(); setHud("缩放 2.0×（测试）"); break;
+                // 2026-11-25（hover 坐标等价性自检，没鼠标也能验）：`--es hx 600 --es hy 500`
+                // 走的是 hover 那条换算（toViewLocal），日志里给它算出的采集坐标；
+                // 再在同一个屏幕点 `input tap` 一次，两者的 capture 坐标必须一致（= 没有"飞一下"）。
+                case "hover-probe": {
+                    float hx = 0, hy = 0;
+                    try {
+                        hx = Float.parseFloat(str(getIntent().getStringExtra("hx")).trim());
+                        hy = Float.parseFloat(str(getIntent().getStringExtra("hy")).trim());
+                    } catch (Throwable ignored) { }
+                    float[] lc = toViewLocal(hx, hy);
+                    Log.i(TAG, "hover-probe raw=(" + Math.round(hx) + "," + Math.round(hy) + ")"
+                            + " zoom=" + viewScale + " surfLeft/Top=" + (surfaceView == null ? "?" : surfaceView.getLeft() + "/" + surfaceView.getTop())
+                            + " → local=(" + Math.round(lc[0]) + "," + Math.round(lc[1]) + ")"
+                            + " → capture=(" + mapX(lc[0]) + "," + mapY(lc[1]) + ")");
+                    break;
+                }
                 case "fit-width": onSettingsPick(17); break;   // 按宽送流开关（A/B 用）
                 // 2026-11-25（键盘/文字自检）：一条走按键通道（单 ASCII），一条走 text 通道（中文）。
                 // 判据看 C:\Program Files\PhoneAccessInput\input.log：应出现 {"t":"key","vk":65,..} 与 {"t":"text","s":"你好"}
@@ -2465,6 +2481,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile long forcePixBudget = 0;
     /** 测试口 --es noPerfHints 1：不下发解码器性能提示（A/B 用） */
     private volatile boolean noPerfHints = false;
+    /** 2026-11-25：hover 坐标换算只打一次日志（外接鼠标偏移排查用） */
+    private volatile boolean hoverLogged = false;
     /** 2026-11-25：设置面板初始页签（自检口 `--es tab net|apps|about`） */
     private volatile String initTab = "";
 
@@ -3536,10 +3554,33 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             }
             if (isMouse && a == MotionEvent.ACTION_HOVER_MOVE && !mouseCapture) {
                 // 不按键也能看到远端光标跟着走（网页版同源；8ms 节流够 120Hz 鼠标）
+                //
+                // 2026-11-25（用户实测："点一下鼠标，光标就飞一下"）——真因就在这一行：
+                //   · **hover 事件到的是 Activity**，坐标系是**窗口坐标**（rawX - 116 挖孔偏移）；
+                //   · 而**点击/触摸**走 `surfaceView.setOnTouchListener`，坐标系是**视图局部坐标**。
+                //   SurfaceView 是居中 letterbox 的，在窗口里 left=254 → 两条路差 254 视图 px
+                //   （换算到采集坐标 254/1728*2560 ≈ 376 px）。于是：移动时发的是偏了的位置
+                //   （本地落位也一起偏，所以"鼠标和光标对不上但不跳"），一按下左键走的又是正确坐标
+                //   → 光标当场跳回去 = "飞一下"；再一动又跳回偏的位置。
+                // 修法：hover 也换算成**视图局部坐标**，和点击走同一套。
                 long now = System.currentTimeMillis();
                 if (now - lastHoverMoveAt >= 8) {
                     lastHoverMoveAt = now;
-                    sendEvJson(moveJson(ev.getX(), ev.getY()));
+                    // 窗口坐标 → 视图局部未缩放坐标（和点击同一个参照系；见 toViewLocal 的注释）
+                    float[] lc = toViewLocal(ev.getRawX(), ev.getRawY());
+                    float hx = lc[0], hy = lc[1];
+                    if (!hoverLogged) {
+                        hoverLogged = true;
+                        try {
+                            Log.i(TAG, "hover 坐标换算 window=(" + Math.round(ev.getX()) + "," + Math.round(ev.getY())
+                                    + ") raw=(" + Math.round(ev.getRawX()) + "," + Math.round(ev.getRawY()) + ")"
+                                    + " surfLeft/Top=" + (surfaceView == null ? "?" : surfaceView.getLeft() + "/" + surfaceView.getTop())
+                                    + " zoom=" + viewScale
+                                    + " → local=(" + Math.round(hx) + "," + Math.round(hy) + ")"
+                                    + " → capture=(" + mapX(hx) + "," + mapY(hy) + ")");
+                        } catch (Throwable ignored) { }
+                    }
+                    sendEvJson(moveJson(hx, hy));
                 }
                 return true;
             }
@@ -4217,11 +4258,16 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     // 视图坐标 → **采集（远程桌面）坐标**。参照系必须是采集分辨率，不是流分辨率（见 fetchCaptureSpace）。
+    //
+    // 2026-11-25（真机量出来的双重缩放 bug）：这里原来又套了一次 `contentX()` 的逆变换，但
+    // **Android 已经把触摸坐标逆变换到子视图的未缩放局部坐标了**（View 带 setScaleX 时，
+    // dispatch 会用逆矩阵把点折算回来）→ 再逆一次就是双重缩放。实测：zoom=2 点屏幕 (600,500)，
+    // 注入的是 (1044,785)，而正确值应该是 (810,770)（偏 ~15%，放大越多偏越多）。
+    // 现在约定：**所有调用方传进来的都是"视图局部未缩放坐标"**（触摸原生就是、hover 已换算好）。
     private int mapX(float x) {
         float vw = surfaceView == null ? 1 : Math.max(1, surfaceView.getWidth());
         int w = capW > 0 ? capW : (streamW > 0 ? streamW : 1920);
-        // 放大态必须做逆变换（view 的 scale/translation），否则点哪偏哪
-        float v = contentX(x) / vw * w;
+        float v = x / vw * w;
         int out = (int) v;
         return Math.max(0, Math.min(w - 1, out));
     }
@@ -4229,9 +4275,32 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private int mapY(float y) {
         float vh = surfaceView == null ? 1 : Math.max(1, surfaceView.getHeight());
         int h = capH > 0 ? capH : (streamH > 0 ? streamH : 1200);
-        float v = contentY(y) / vh * h;
+        float v = y / vh * h;
         int out = (int) v;
         return Math.max(0, Math.min(h - 1, out));
+    }
+
+    /**
+     * 2026-11-25：把 **Activity 级（窗口/屏幕）坐标** 换成 **SurfaceView 局部未缩放坐标** ——
+     * 也就是和 `setOnTouchListener` 里 `e.getX()/e.getY()` 同一个参照系。
+     * 用在 hover（`onGenericMotionEvent`）上：它拿到的是窗口坐标，直接喂给 mapX 会整体偏
+     * 一个 SurfaceView 的 left（这台机 254px ≈ 采集 376px），一按下左键又走正确坐标 → "光标飞一下"。
+     */
+    private float[] toViewLocal(float rawX, float rawY) {
+        if (surfaceView == null) return new float[] { rawX, rawY };
+        float ox = 0, oy = 0;
+        try {
+            android.view.View content = findViewById(android.R.id.content);
+            if (content != null) {
+                int[] cl = new int[2];
+                content.getLocationOnScreen(cl);
+                ox = cl[0]; oy = cl[1];
+            }
+        } catch (Throwable ignored) { }
+        // 先换成"窗口/父容器坐标"，再用和 contentX 同一个式子逆掉 缩放/平移
+        float px = rawX - ox - surfaceView.getLeft();
+        float py = rawY - oy - surfaceView.getTop();
+        return new float[] { contentX(px), contentY(py) };
     }
 
     // 2026-11-18（真机踩到）：原来把 {t:'down',b:0} 只做"单引号→双引号"就发出去 ——
