@@ -14,9 +14,13 @@
 export const RELAY_AUTO_LADDER = [
   { w: 1280, fps: 20, kbps: 2000 },   // 极远中继（RTT>600ms）或反复拥塞
   { w: 1600, fps: 24, kbps: 4000 },   // RTT 300~600ms
-  { w: 1920, fps: 30, kbps: 8000 },   // 正常中继
-  { w: 2304, fps: 60, kbps: 8000 },
-  { w: 2560, fps: 60, kbps: 8000 },
+  // 2026-11-25【用户反馈"不能这么保守"】：8M → 12M。
+  // 现场（18:40）中继自动档落在 1600×1000@28fps / 上限 8M，桌面文字被量化出黄蓝彩边；
+  // 同样的链路 UU 是 7.5Mbps 直连。8M 对"文字类画面"太紧，12M 仍在中继可承受范围
+  // （DERP 实测能跑 10~20M），ABR 还会在 12M 以下继续双向自适应。
+  { w: 1920, fps: 30, kbps: 12000 },  // 正常中继
+  { w: 2304, fps: 60, kbps: 12000 },
+  { w: 2560, fps: 60, kbps: 12000 },
 ];
 
 export function relayStartTier(rttMs) {
@@ -26,8 +30,8 @@ export function relayStartTier(rttMs) {
   return 2;
 }
 
-// 中继自动档的码率上限（8M）。ABR 仍可在此之下双向自适应；抬档靠阶梯，不靠放开码率。
-export const RELAY_CAP_KBPS = 8000;
+// 中继自动档的码率上限（12M）。ABR 仍可在此之下双向自适应；抬档靠阶梯，不靠放开码率。
+export const RELAY_CAP_KBPS = 12000;
 
 export const MANUAL_LINK_HINT =
   '你在走中继（延迟高）：手动档不会被强制改，但 2K 或高帧率在中继上容易卡；'

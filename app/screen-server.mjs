@@ -34,6 +34,8 @@ import https from 'node:https';
 import { readFileSync, writeFileSync, statSync, unlinkSync, appendFileSync, renameSync, mkdirSync, readdirSync, createReadStream, createWriteStream, openSync, closeSync, ftruncateSync, existsSync, rmSync, statfsSync } from 'node:fs';
 import { randomBytes, createPublicKey, createVerify, createHmac, createHash, timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
+import dgram from 'node:dgram';
+import dns from 'node:dns';
 import { execFileSync, execFile, spawn } from 'node:child_process';
 import { join, dirname, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -195,7 +197,12 @@ const cfgH264 = cfgScreen.h264 || {};
 // 这就是 UU 那种"静止 2.4M ↔ 滚动几十 M"的曲线，而延迟参数（p1/ull/zerolatency）完全不变。
 // 想回老的固定码率：product.config.json → screen.h264.rateControl = "cbr"（不用改代码、不用重打包）。
 const H264_RC = (String(cfgH264.rateControl || 'vbr').toLowerCase() === 'cbr') ? 'cbr' : 'vbr';
-const H264_CQ = Math.max(10, Math.min(40, Number(cfgH264.cq) || 28));
+// 2026-11-25【文字清晰度】：默认 CQ 28 → 24。
+// 现场证据（真机截图放大对比同一段桌面图标文字）：笔画边缘色度噪声 sd=33.4、平均 |R−B|=26.9（黄蓝彩边）；
+// 同链路对照 UU 是 sd=14.3 / |R−B|=11.4；两边字芯都是中性白（R−B≈−3）→ "发黄"来自**低码率下的色度量化**，
+// 不是色彩映射。CQ 24 让编码器在同样 maxrate 下把量化收一档（文字这类高频内容最先受益）；
+// 带宽不够时 ABR/maxrate 仍会兜住。想回老行为：product.config.json → screen.h264.cq = 28。
+const H264_CQ = Math.max(10, Math.min(40, Number(cfgH264.cq) || 24));
 // 2026-11-20：**新编码后端开关** screen.h264.encoders.mf（默认 false）。
 // 语义：nvenc（自研零拷贝）可用 → 仍用 nvenc（一行都不动）；nvenc 不可用但本开关 true 且
 // bin\mf-dual.exe 在 → 用自研 Media Foundation 编码器起流；再不行 → 现有 ffmpeg 路径。
@@ -306,9 +313,11 @@ let H264_MODE_AUTO = true;
 // 2026-11-24【中继自适应·面向普通用户】----------------------------------------
 // 现实：不少用户在家里宽带（CGNAT）+ 手机流量的组合下，Tailscale 打不通直连 → 走 DERP 中继，
 // 延迟 200ms+（现场实测客户走纽伦堡中继，rtt 948ms）。这种情况下 2K@90 只会把缓冲堆满、手感崩，
-// 而"全自动"用户并不知道自己该降档。所以在**全自动档**下主动压到 1080p@30/8M；
+// 而"全自动"用户并不知道自己该降档。所以在**全自动档**下主动压到 1080p@30（2026-11-25 起码率上限 8M→12M：
+// 现场中继 8M 把桌面文字量化出黄蓝彩边，用户要求"不能这么保守"）；
 // 手动档一律不动（AGENTS：画质优化只许作用在全自动档），直连后就自动放开（缓存 30 秒刷新）。
-const RELAY_CAP = { w: 1920, fps: 30, kbps: 8000 };
+// ⚠ 本常量**未被引用**（真正生效的是 app/policy.mjs 的 RELAY_AUTO_LADDER / RELAY_CAP_KBPS），保留仅作说明。
+const RELAY_CAP = { w: 1920, fps: 30, kbps: 12000 };
 // 2026-11-24【策略收口】：链路/模式层的决策全部走 app/policy.mjs（纯函数，可测、可回显）。
 // 自动档在中继上不是"一刀切 1080p"，而是「保守起点 + 干净会话逐级抬到设备上限」；
 // 手动档**绝不强制降档**（用户 2026-11-24 明确要求：手动挡不能被锁死上限）。
@@ -5032,9 +5041,227 @@ async function shutdownStale264() {
   } catch { }
 }
 
+// ── 2026-11-25【C：UPnP 直连兜底】────────────────────────────────
+// 目标：给"路由器支持 UPnP"的客户多开一条直连路（不换掉现有任何一条）。
+//   · 侧车固定 ICE UDP 端口 → 路由器上映射同一个端口（1:1）→ 把公网 IPv4 一起当 host 候选广播
+//   · 手机能直连 publicIP:port 就直连，连不上就照旧回落 Tailscale/DERP —— 失败不会更差
+// 三条硬约束（都是踩过的坑）：
+//   ① 绝不阻塞起流：SSDP/SOAP 全部带超时，整体 8 秒内必返回；
+//   ② 绝不影响现状：拿不到映射就一个参数都不传，行为与以前逐字节一致；
+//   ③ 绝不静默成功：建完必须回读校验（GetSpecificPortMappingEntry）才算 ok。
+// 开关：product.config.json 的 rtc264.publicDirect === false 才关闭（**默认开**，失败自动静默）
+// 为什么默认开：这是个"多出来的候选"，拿不到映射就一个参数都不传，所以对所有人零风险；
+// 反过来若默认关，每遇到一个支持 UPnP 的客户都要人工开一次 —— 那就不叫交付。
+const RTC264_PUBLIC_ON = CFG264.publicDirect !== false;
+// 端口候选：41800 首选；443/5000 这类常用段能穿过部分运营商过滤
+const RTC264_ICE_PORT = Number(CFG264.icePort) || 41800;
+const RTC264_PORT_TRIES = (() => {
+  const list = [RTC264_ICE_PORT, 41800, 34790, 50000, 443];
+  const out = [];
+  // 2026-11-25 修：原来写 `n > 1024`，把 443 直接过滤掉了 —— 而 443 恰恰是
+  // 部分运营商唯一放行的常用段，"兜底端口"等于从来没生效。
+  for (const p of list) {
+    const n = Number(p) || 0;
+    if ((n > 1024 || n === 443) && !out.includes(n)) out.push(n);
+  }
+  return out.slice(0, 4);
+})();
+const RTC264_PUBLIC = { at: 0, ok: false, ip: '', port: 0, err: '', busy: false, tries: 0 };
+
+function upnpDiscover(timeoutMs) {
+  return new Promise((resolve) => {
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const found = [];
+    let done = false;
+    const finish = () => { if (done) return; done = true; try { sock.close(); } catch { } resolve(found); };
+    sock.on('error', finish);
+    sock.on('message', (msg) => {
+      const text = msg.toString('utf8');
+      const loc = (text.match(/LOCATION:\s*(\S+)/i) || [])[1];
+      if (loc && !found.some((f) => f === loc)) found.push(loc);
+    });
+    const msg = 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\n'
+      + 'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n';
+    sock.bind(() => {
+      try { sock.setBroadcast(true); } catch { }
+      try { sock.send(Buffer.from(msg), 1900, '239.255.255.250', () => { }); } catch { finish(); }
+    });
+    setTimeout(finish, timeoutMs);
+  });
+}
+
+function upnpHttp(url, body, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const isPost = !!body;
+    const req = http.request({
+      host: u.hostname, port: u.port || 80, path: u.pathname + (u.search || ''),
+      method: isPost ? 'POST' : 'GET', timeout: timeoutMs,
+      headers: isPost ? body.headers : undefined
+    }, (res) => {
+      let b = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { b += c; if (b.length > 512 * 1024) req.destroy(); });
+      res.on('end', () => resolve({ status: res.statusCode, body: b }));
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.on('error', reject);
+    if (isPost) req.write(body.data);
+    req.end();
+  });
+}
+
+const upnpTag = (xml, name) => {
+  const m = String(xml).match(new RegExp('<' + name + '[^>]*>([\\s\\S]*?)</' + name + '>', 'i'));
+  return m ? m[1].trim() : '';
+};
+
+// 返回 { ok, ip, err }：成功=已建映射且回读校验通过
+async function upnpMapPort(port, leaseSec) {
+  const locs = await upnpDiscover(2500);
+  if (!locs.length) return { ok: false, err: '没搜到网关（路由器没开 UPnP / 不支持 / 被拦）' };
+  for (const loc of locs.slice(0, 3)) {
+    try {
+      const d = await upnpHttp(loc, null, 3000);
+      if (d.status >= 400) continue;
+      const base = new URL(loc);
+      let ctrl = '', stype = '';
+      const re = /<service>([\s\S]*?)<\/service>/gi;
+      let m;
+      while ((m = re.exec(d.body)) !== null) {
+        const t = upnpTag(m[1], 'serviceType');
+        const c = upnpTag(m[1], 'controlURL');
+        if (t && c && /WANIPConnection|WANPPPConnection/i.test(t)) { stype = t; ctrl = new URL(c, base).toString(); break; }
+      }
+      if (!ctrl) continue;
+      // 内网地址：取与本机同网段的那个
+      const gwHost = base.hostname;
+      let localIp = '';
+      const ifs = os.networkInterfaces();
+      for (const k of Object.keys(ifs)) {
+        for (const a of (ifs[k] || [])) {
+          if (a.family !== 'IPv4' || a.internal) continue;
+          const p4 = a.address.split('.').map(Number);
+          const g4 = gwHost.split('.').map(Number);
+          if (p4.length === 4 && g4.length === 4 && p4[0] === g4[0] && p4[1] === g4[1] && p4[2] === g4[2]) { localIp = a.address; break; }
+        }
+        if (localIp) break;
+      }
+      if (!localIp) continue;
+      const soap = (action, inner) => {
+        const payload = '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+          + 's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:' + action
+          + ' xmlns:u="' + stype + '">' + inner + '</u:' + action + '></s:Body></s:Envelope>';
+        return upnpHttp(ctrl, {
+          headers: {
+            'content-type': 'text/xml; charset="utf-8"',
+            'content-length': Buffer.byteLength(payload),
+            'soapaction': '"' + stype + '#' + action + '"'
+          },
+          data: payload
+        }, 4000);
+      };
+      const ext = await soap('GetExternalIPAddress', '');
+      const ip = upnpTag(ext.body, 'NewExternalIPAddress');
+      // 2026-11-25 修：原来只认 10./192.168./0.0.0.0，漏了 172.16/12 和运营商 CGNAT 的 100.64/10。
+      // 漏判的后果是把 CGNAT 地址当公网地址去建映射，然后广播一个外面根本连不到的候选。
+      if (!ip || /^(0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.)/.test(ip)) {
+        return { ok: false, err: '网关没有公网 IP（' + (ip || '空') + '，多半是 CGNAT）' };
+      }
+      await soap('AddPortMapping', '<NewRemoteHost></NewRemoteHost><NewExternalPort>' + port + '</NewExternalPort>'
+        + '<NewProtocol>UDP</NewProtocol><NewInternalPort>' + port + '</NewInternalPort>'
+        + '<NewInternalClient>' + localIp + '</NewInternalClient><NewEnabled>1</NewEnabled>'
+        + '<NewPortMappingDescription>LightScreen</NewPortMappingDescription>'
+        + '<NewLeaseDuration>' + (leaseSec || 600) + '</NewLeaseDuration>');
+      // 回读校验：请求成功 ≠ 真的能用
+      const v = await soap('GetSpecificPortMappingEntry', '<NewRemoteHost></NewRemoteHost><NewExternalPort>' + port
+        + '</NewExternalPort><NewProtocol>UDP</NewProtocol>');
+      if (v.status >= 400 || !upnpTag(v.body, 'NewInternalClient')) {
+        return { ok: false, err: '映射回读为空（路由器没真正生效）' };
+      }
+      return { ok: true, ip, err: '' };
+    } catch (e) {
+      continue;
+    }
+  }
+  return { ok: false, err: '找到网关但映射失败（不支持/被锁/端口被占）' };
+}
+
+// 状态机：成功 → 每 4 分钟续租（租期 600 秒，续租失败自动降级）；
+//         失败 → 10 分钟后再试，绝不每分钟刷日志、绝不影响画面。
+function rtc264PublicTick(force) {
+  if (!RTC264_PUBLIC_ON || RTC264_PUBLIC.busy) return;
+  const now = Date.now();
+  if (force && RTC264_PUBLIC.at && now - RTC264_PUBLIC.at < 45000) return;   // 手动催也别太密
+  if (!force) {
+    if (RTC264_PUBLIC.ok && now - RTC264_PUBLIC.at < 240000) return;                      // 还新鲜
+    if (!RTC264_PUBLIC.ok && RTC264_PUBLIC.at && now - RTC264_PUBLIC.at < 600000) return;  // 失败退避
+  }
+  RTC264_PUBLIC.busy = true;
+  const ports = RTC264_PUBLIC.port ? [RTC264_PUBLIC.port] : RTC264_PORT_TRIES;
+  (async () => {
+    let lastErr = '';
+    for (const port of ports) {
+      RTC264_PUBLIC.tries++;
+      const r = await upnpMapPort(port, 600);
+      if (r.ok) return { ok: true, ip: r.ip, port };
+      lastErr = r.err || '';
+      // CGNAT / 没公网 IP：换端口也没用，直接收手
+      if (/CGNAT|公网 IP|没公网/.test(lastErr)) break;
+    }
+    return { ok: false, ip: '', port: 0, err: lastErr };
+  })().then((r) => {
+    const wasOk = RTC264_PUBLIC.ok;
+    const wasErr = RTC264_PUBLIC.err;
+    RTC264_PUBLIC.at = Date.now();
+    RTC264_PUBLIC.ok = !!r.ok;
+    RTC264_PUBLIC.ip = r.ok ? r.ip : '';
+    RTC264_PUBLIC.port = r.ok ? r.port : 0;   // 失败就清空端口：下一轮重试全部候选，别死守一个失败的口
+    RTC264_PUBLIC.err = r.ok ? '' : (r.err || '未知');
+    if (r.ok && (!wasOk || RTC264_PUBLIC.port !== r.port)) {
+      console.log('rtc264: [upnp] 直连候选就绪 ' + r.ip + ':' + r.port + '/udp（每 4 分钟续租）');
+      // 【立刻生效】：侧车只在启动时读参数。若它正在跑且**没有观众**，就让它重启一次；
+      // 有观众时绝不打断（宁可等下次起流），这条是铁律。
+      // 2026-11-25 修（重要）：原来用 `rtc264Status.sessions` 判断"有没有人在看"——
+      // 而本文件 4672 行自己写着"不能用它，这是 5 秒轮询的"。轮询延迟期间观众正在看，
+      // sessions 仍是 0 → 会把人家的会话踢掉。必须用实时的客户端集合。
+      try {
+        if (side264) {
+          const liveViewers = (h264.clients ? h264.clients.size : 0);
+          if (liveViewers === 0 && !rtc264Alive()) {
+            console.log('rtc264: [upnp] 侧车空闲 → 重启一次以带上公网候选');
+            try { side264.kill(); } catch { }
+          } else {
+            console.log('rtc264: [upnp] 有 ' + liveViewers + ' 个实时观众 → 不打断，下次起流生效');
+          }
+        }
+      } catch { }
+    } else if (r.ok) {
+      // 续租成功：只在从"坏"恢复时喊一声，平时静默
+      if (!wasOk) console.log('rtc264: [upnp] 续租成功 ' + r.ip + ':' + r.port + '/udp');
+    } else if (wasOk || wasErr !== RTC264_PUBLIC.err) {
+      console.log('rtc264: [upnp] 直连候选不可用（已静默回落中继）：' + RTC264_PUBLIC.err);
+    }
+  }).catch((e) => {
+    RTC264_PUBLIC.at = Date.now();
+    RTC264_PUBLIC.ok = false;
+    RTC264_PUBLIC.err = String((e && e.message) || e);
+    console.log('rtc264: [upnp] 探测异常（已忽略）：' + RTC264_PUBLIC.err);
+  }).finally(() => { RTC264_PUBLIC.busy = false; });
+}
+// 启动 5 秒后探一次（避开启动时的探针争抢）；之后每分钟看一次要不要续租/重试
+if (RTC264_PUBLIC_ON) {
+  setTimeout(() => { try { rtc264PublicTick(true); } catch { } }, 5000);
+  try { setInterval(() => { try { rtc264PublicTick(false); } catch { } }, 60000).unref?.(); } catch { }
+}
+
 function start264() {
   if (!CFG264.enabled || side264 || rtc264Spawning) return;
   if (!fileExists(RTC264_EXE)) { console.log('rtc264: 侧车 exe 不存在，已停用'); return; }
+  // 【自愈】有人要看的时候才值得再试一次 UPnP。失败退避是 10 分钟，对"刚换了网络/刚开了 UPnP"
+  // 的客户太慢；这里只在"还没成功"时催一次，且 tick 内部有 45 秒闸门，不会把探测刷爆。
+  try { if (!RTC264_PUBLIC.ok) rtc264PublicTick(true); } catch { }
   rtc264Spawning = true;
   shutdownStale264().finally(() => {
     rtc264Spawning = false;
@@ -5049,6 +5276,11 @@ function start264() {
     // 让同一个真实时刻的两轨同时发出去——Pion 的时间戳锚在发包时刻，浏览器自己修不了"画面晚"。
     if (CFG264.audioAutoAlign === true) args.push('-audio-align=true');
     if (RTC264_TURN_PORT > 0) args.push('-turn-port', String(RTC264_TURN_PORT));
+    // 【C】只有映射真的建成功才传这两个参数；拿不到就与以前完全一致
+    if (RTC264_PUBLIC.ok && RTC264_PUBLIC.ip) {
+      args.push('-ice-port', String(RTC264_PUBLIC.port), '-public-ip', RTC264_PUBLIC.ip);
+      console.log('rtc264: 侧车带公网候选启动 ' + RTC264_PUBLIC.ip + ':' + RTC264_PUBLIC.port + '/udp');
+    }
     const logPath = join(HERE, 'rtc-h264', 'sidecar.log');
     try { if (statSync(logPath).size > 1024 * 1024) renameSync(logPath, logPath + '.1'); } catch { }
     let outFd = -1;
@@ -8317,6 +8549,70 @@ function parseFunnelStatus(text, screenPort) {
   };
 }
 
+// ── 2026-11-25【IPv6 大包自检】──────────────────────────────────
+// 现场（test-ipv6 0/10 与 1/10、同一个移动网络两次不同）证明："有公网 IPv6" 不等于 "IPv6 能传画面"：
+// 大包（MTU）被拦时只通小包，ICE 会先选上 v6 候选然后中途卡死 —— 比干脆没有 v6 更难受。
+// 这里用 DF 大包 ping 把"这条 v6 路能过多大的包"变成一个数，避免再靠用户去跑网页猜。
+// 只在后台按 10 分钟缓存，绝不进请求路径（netcheck 已经够慢了）。
+const MTU6_PROBE_ON = false;   // 2026-11-25 暂关：三次实现都会在 v6 出口受限的网络里给假结论，等有 v6 服务端再做 UDP 往返版
+let _mtu6Cache = { at: 0, data: null, busy: false };
+// 关键教训（2026-11-25 第一次实现就踩到）：Windows 的 `ping -f`（禁止分片）**只支持 IPv4**，
+// 用它测 IPv6 MTU 会 100% 报"不通" —— 那是探针错，不是网络错。
+// 现在改成"IPv6 上真下一个大文件"：PMTU 黑洞的表现就是大包传输卡死（test-ipv6 报的也是这个）。
+// 并且先做一次小请求：小请求都不通 → 只能报"无法判断"，绝不冒充"大包不通"。
+function httpv6Get(url, wantBytes, timeoutMs) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return resolve({ ok: false, err: 'bad url' }); }
+    const req = https.request({
+      host: u.hostname, port: u.port || 443, path: u.pathname + (u.search || ''), method: 'GET', timeout: timeoutMs,
+      lookup: (h, opts, cb) => dns.lookup(h, Object.assign({}, opts, { family: 6, all: false }), cb)
+    }, (res) => {
+      let got = 0;
+      res.on('data', (c) => {
+        got += c.length;
+        if (got >= wantBytes) { try { req.destroy(); } catch { } resolve({ ok: true, got }); }
+      });
+      res.on('end', () => resolve({ ok: got >= wantBytes, got }));
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch { } resolve({ ok: false, got: 0, timeout: true }); });
+    req.on('error', (e) => resolve({ ok: false, got: 0, err: String((e && (e.code || e.message)) || e) }));
+    req.end();
+  });
+}
+async function probeMtu6Once() {
+  const at0 = Date.now();
+  const v6 = (() => { try { return localPublicIpv6(); } catch { return ''; } })();
+  if (!v6) return { at: at0, ok: false, unknown: true, detail: '本机没有公网 IPv6' };
+  // 测试点选"国内有 AAAA、且提供大文件"的镜像站（实测有 AAAA：USTC / TUNA）。
+  // 先小请求确认这条路本身通，再拉大文件 —— 小请求都不通就只能报"无法判断"。
+  const targets = [
+    { name: '中科大镜像', small: 'https://mirrors.ustc.edu.cn/', big: 'https://mirrors.ustc.edu.cn/ubuntu/ls-lR.gz' },
+    { name: '清华镜像', small: 'https://mirrors.tuna.tsinghua.edu.cn/', big: 'https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz' }
+  ];
+  let lastWhy = '';
+  for (const t of targets) {
+    const small = await httpv6Get(t.small, 512, 5000);
+    if (!small.ok) { lastWhy = t.name + ' 小包请求失败（' + (small.timeout ? '超时' : (small.err || '失败')) + '）'; continue; }
+    const big = await httpv6Get(t.big, 262144, 8000);
+    if (big.ok) return { at: Date.now(), ok: true, unknown: false, detail: '能传大包（' + t.name + ' 正常拉到 256KB）' };
+    if (big.timeout) return { at: Date.now(), ok: false, unknown: false, detail: '大包传输卡死 —— 典型 PMTU 黑洞（ICMPv6 被拦）' };
+    return { at: Date.now(), ok: false, unknown: false, detail: '大包传输失败（' + (big.err || '未知') + '，已收到 ' + big.got + 'B）' };
+  }
+  return { at: Date.now(), ok: false, unknown: true, detail: '没有可达的 IPv6 测试点（' + (lastWhy || '全部失败') + '），无法判断' };
+}
+function probeMtu6Refresh() {
+  if (!MTU6_PROBE_ON) return;      // 2026-11-25 暂关（见常量注释）
+  if (_mtu6Cache.busy) return;
+  _mtu6Cache.busy = true;
+  probeMtu6Once().then((r) => {
+    _mtu6Cache = { at: Date.now(), data: r, busy: false };
+    try { console.log('net: IPv6 大包自检 → ' + (r.ok ? r.detail : (r.unknown ? ('无法判断：' + r.detail) : ('不通：' + r.detail)))); } catch { }
+  }).catch(() => { _mtu6Cache = { at: Date.now(), data: { at: Date.now(), ok: false, unknown: true, detail: '探测异常' }, busy: false }; });
+}
+try { setTimeout(probeMtu6Refresh, 12000); } catch { }
+try { setInterval(probeMtu6Refresh, 10 * 60 * 1000).unref?.(); } catch { }
+
 let _netcheckCache = { at: 0, data: null, running: false };
 const NETCHECK_TTL_MS = 60 * 1000;
 const NETCHECK_MIN_GAP_MS = 15 * 1000;
@@ -8345,22 +8641,24 @@ function runNetcheckOnce() {
 async function tailscaleNetcheck(force) {
   const now = Date.now();
   const cached = _netcheckCache.data;
+  // 把 IPv6 大包自检结果一起回给页面（后台缓存，零延迟）
+  const withMtu6 = (o) => Object.assign({}, o, { mtu6: _mtu6Cache.data || null });
   const age = cached ? (now - _netcheckCache.at) : -1;
   const fresh = !!(cached && age >= 0 && age < NETCHECK_TTL_MS);
-  if (fresh && !force) return Object.assign({}, cached, { cached: true, ageMs: age });
+  if (fresh && !force) return withMtu6(Object.assign({}, cached, { cached: true, ageMs: age }));
   if (_netcheckCache.running) {
     const busyHint = '体检正在进行（约 10~20 秒），稍等一下再点。';
-    return cached ? Object.assign({}, cached, { cached: true, busy: true, ageMs: age, hint: busyHint })
-      : { ok: false, busy: true, at: now, hint: busyHint };
+    return withMtu6(cached ? Object.assign({}, cached, { cached: true, busy: true, ageMs: age, hint: busyHint })
+      : { ok: false, busy: true, at: now, hint: busyHint });
   }
   // 强制刷新也限速：15 秒内重复点只回缓存，避免把 netcheck 打成连续探测
-  if (cached && age >= 0 && age < NETCHECK_MIN_GAP_MS) return Object.assign({}, cached, { cached: true, ageMs: age });
+  if (cached && age >= 0 && age < NETCHECK_MIN_GAP_MS) return withMtu6(Object.assign({}, cached, { cached: true, ageMs: age }));
   _netcheckCache.running = true;
   try {
     const r = await runNetcheckOnce();
     // 只缓存成功结果：失败不写永久状态，下一次点按钮会真再跑一遍
     _netcheckCache = r.ok ? { at: Date.now(), data: r, running: false } : { at: 0, data: null, running: false };
-    return r;
+    return withMtu6(r);
   } catch (e) {
     _netcheckCache = { at: 0, data: null, running: false };
     return { ok: false, at: Date.now(), error: String((e && e.message) || e), hint: '体检失败，可以直接重试。' };
@@ -13163,6 +13461,19 @@ async function handler(req, res) {
       // 之前 `kbps` 字段只显示"配置/请求上限"，只有翻日志才知道 ABR 降到哪 ——
       // 排查"画质为什么忽高忽低"时看不到，这里单独暴露。
       abrKbps: (function () { try { return Number(ABR.kbps) || 0; } catch { return 0; } })(),
+      // 2026-11-25【C：直连候选】UPnP 这条路到底通没通，一眼能看到（只读，不影响任何逻辑）
+      publicDirect: (function () {
+        try {
+          return {
+            on: !!RTC264_PUBLIC_ON,
+            ok: !!RTC264_PUBLIC.ok,
+            ip: RTC264_PUBLIC.ok ? RTC264_PUBLIC.ip : '',
+            port: RTC264_PUBLIC.port || 0,
+            err: RTC264_PUBLIC.err || '',
+            ageSec: RTC264_PUBLIC.at ? Math.round((Date.now() - RTC264_PUBLIC.at) / 1000) : -1
+          };
+        } catch (e) { return { on: false, ok: false, err: String((e && e.message) || e) }; }
+      })(),
       abrCeiling: (function () { try { return Math.max(3000, Number(H264_KBPS) || 0); } catch { return 0; } })(),
       // 2026-11-19：客户端上报的到达空档 + ABR 的软顶（诊断"为什么停在某个码率"用）
       cliGap: (function () { try { return h264ClientHealthWorstGap(); } catch { return 0; } })(),
