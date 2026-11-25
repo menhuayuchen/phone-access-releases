@@ -732,7 +732,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // 第二行
         g.addView(makeSheetBtn("桌面", new Runnable() { public void run() { showDesktopNow(); } }));
         g.addView(makeSheetBtn("命令", new Runnable() { public void run() { showCommandDialog(); } }));
-        g.addView(makeSheetBtn("铺满/完整", new Runnable() { public void run() { toggleFillMode(); closeSheet(); } }));
+        // 2026-11-25（按网页版口径删掉「铺满」）：页面 2026-11-19 已拍板「不要铺满了，要全屏就得了，
+        // 画面永远 contain：完整、不裁、不变形」——cover 会裁掉桌面第一排图标和任务栏（真机截图对比过）。
+        // 这里不再提供 cover 入口；黑边要不要由服务端按可显示宽出流解决（displayCapW）。
         // 第三行
         g.addView(makeSheetBtn("改地址", new Runnable() { public void run() { showAddressDialog(); } }));
         g.addView(makeSheetBtn("小窗", new Runnable() { public void run() { enterMiniWindow(); } }));
@@ -1469,8 +1471,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
         box.addView(setHead("连接与画面"));
         setItem(box, "声音：" + (audio != null && audio.isMuted() ? "关" : "开"), new Runnable() { public void run() { toggleAudio(); reopenSettings(); } });
-        setItem(box, "画面：铺满 / 完整", new Runnable() { public void run() { toggleFillMode(); reopenSettings(); } });
         setItem(box, "缩放复位 1:1", new Runnable() { public void run() { resetZoom(); setHud("原生播放器 · 缩放已复位（1:1）"); } });
+        box.addView(setNoteTxt("画面：完整（不裁不变形，与网页版一致）—— 黑边由「按宽送流」按可显示宽度出流解决。"));
         setItem(box, "小窗（画中画）", new Runnable() { public void run() { enterMiniWindow(); } });
         setItem(box, "改地址 / 密钥", new Runnable() { public void run() { showAddressDialog(); } });
         setItem(box, "重新连接", new Runnable() { public void run() { reconnectNow(); } });
@@ -1651,7 +1653,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     if (decoder != null) { decoder.simFreeze = true; Log.w(TAG, "test-action: 已注入解码器冻结（等看门狗重建）"); }
                     else setHud("原生播放器 · 解码器还没起来");
                     break;
-                case "fill": toggleFillMode(); break;
+                // 2026-11-25：`fill` 测试动作已废（铺满=cover 按网页版口径删掉，画面永远 contain）
+                case "fill": setHud("原生播放器 · 画面已固定为「完整」（铺满按网页版口径已删）"); break;
                 // 2026-11-24（外接鼠标自检）：这台机没有鼠标设备，用这两条直接打协议，
                 // 服务端 /h264-status 的 inRecent / input.log 里能看到 ↓ 的 wheel / down / up，即"线通了"。
                 case "wheel-test":
@@ -1906,7 +1909,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 break;
             }
             case 6: toggleAudio(); break;
-            case 7: toggleFillMode(); break;
+            case 7: setHud("原生播放器 · 画面固定「完整」（铺满已按网页版口径删除）"); break;
             case 8: resetZoom(); setHud("原生播放器 · 缩放已复位（1:1）"); break;
             case 9: showAddressDialog(); break;
             case 10: showAbout(); break;
@@ -2191,21 +2194,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         showBar();
     }
 
-    private volatile boolean fillMode = false;
-    /** 铺满/完整：对应网页版 #fsBtn 的 cover/contain 切换（原生这边改 SurfaceView 的缩放方式）。 */
-    private void toggleFillMode() {
-        fillMode = !fillMode;
-        try { if (surfaceView != null) surfaceView.setFillMode(fillMode); } catch (Throwable ignored) { }
-        setHud("原生播放器 · " + (fillMode ? "铺满（裁边）" : "完整（留黑边）"));
-        // 2026-11-25：铺满时"可显示宽度"变成窗口宽（见 displayCapW），所以要让服务端按新宽度出流 ——
-        // 只在按宽送流开着时才重连（关着时宽度本来就固定按面板，跟显示模式无关）。
-        if (fitWidth) {
-            Log.i(TAG, "显示模式=" + (fillMode ? "铺满" : "完整") + " → 可显示宽 " + displayCapW() + "，重连让服务端按新宽度出流");
-            ui.postDelayed(new Runnable() {
-                @Override public void run() { reconnectNow(); }
-            }, 600);
-        }
-    }
+    // 2026-11-25（按网页版口径**删除「铺满/cover」**）：
+    //   `app/page.mjs:6737 paFitMode()` 恒为 contain，注释是用户 2026-11-19 的原话
+    //   「不要铺满了，要全屏就得了… 画面永远 contain：完整、不裁、不变形」。
+    //   真机截图对比过：cover 会裁掉桌面**第一排图标**和**整条任务栏**（上下各裁 ~182 桌面 px），
+    //   同时还要多编多解 67% 像素（2238×1399 vs 1728×1080），屏幕上却看不见 —— 纯负收益。
+    //   所以 fillMode / setFillMode / displayCapW 里的 cover 分支全部删除，画面永远完整。
 
     private Button makeBarButton(String text, View.OnClickListener cb) {
         Button b = new Button(this);
@@ -2367,8 +2361,6 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             return super.onCapturedPointerEvent(ev);
         }
         private volatile int vw = 0, vh = 0;
-        /** 2026-11-18：铺满模式（cover）—— 和网页版 #fsBtn 同一个概念，只是这里改的是 View 的测量方式。 */
-        private volatile boolean fill = false;
 
         VideoSurface(android.content.Context c) { super(c); }
 
@@ -2383,25 +2375,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             } catch (Throwable ignored) { }
         }
 
-        void setFillMode(boolean f) {
-            if (fill == f) return;
-            fill = f;
-            try {
-                post(new Runnable() {
-                    @Override public void run() { requestLayout(); }
-                });
-            } catch (Throwable ignored) { }
-        }
-
         @Override protected void onMeasure(int ws, int hs) {
             int availW = MeasureSpec.getSize(ws);
             int availH = MeasureSpec.getSize(hs);
             int mw = vw, mh = vh;
             if (mw > 0 && mh > 0 && availW > 0 && availH > 0) {
-                // 完整 = min（留黑边）；铺满 = max（裁掉超出的边），与网页版 contentBox 的算法一致。
-                float s = fill
-                        ? Math.max((float) availW / mw, (float) availH / mh)
-                        : Math.min((float) availW / mw, (float) availH / mh);
+                // 2026-11-25：**只做 contain**（min）—— 与页面 `paFitMode()` 恒 contain 一致；
+                // cover 会把桌面上下沿裁掉（第一排图标/任务栏），已按 2026-11-19 的决策删除。
+                float s = Math.min((float) availW / mw, (float) availH / mh);
                 int w = Math.max(1, Math.round(mw * s));
                 int h = Math.max(1, Math.round(mh * s));
                 setMeasuredDimension(w, h);
@@ -2624,9 +2605,6 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             } catch (Throwable ignored) { }
         }
         if (pw <= 0 || ph <= 0) return 0;
-        // 2026-11-25：**铺满（cover）时不能用桌面比例收窄** —— 那时画面按宽度铺满窗口、
-        // 高度被裁掉，可显示的宽就是窗口宽（页面没有这种模式，所以 `_dispCapW()` 里没有这一支）。
-        if (fillMode) return (pw / 8) * 8;
         float asp = (deskAspect > 0.5f && deskAspect < 4f) ? deskAspect : 1.6f;
         int w = Math.round(Math.min(pw, ph * asp));
         w = Math.round(w / 8f) * 8;                 // 页面同款：8 的倍数
