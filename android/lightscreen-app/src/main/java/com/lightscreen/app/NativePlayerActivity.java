@@ -1387,6 +1387,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "control-off": setControlOn(false, true); break;
                 case "control-on": setControlOn(true, true); break;
                 case "control-toggle": toggleControlOn(); break;
+                // 2026-11-25（弱网音频自检）：这两条平时只有真卡才会走到
+                case "audio-stat": Log.i(TAG, "audiostream " + (audio == null ? "no player" : audio.stat())); break;
+                case "audio-skip-test": if (audio != null) audio.testSkip(); break;
+                case "audio-stale-test": if (audio != null) audio.testStale(); break;
                 // 2026-11-25（按宽推送自检）：把"面板 / 窗口 / 桌面比例 / 可显示宽 / 预算 / 最终请求"一次打全
                 case "quality-state": {
                     int pw = 0, ph = 0;
@@ -3927,7 +3931,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                             // 2026-11-25（按宽推送验证一句话）：sz ≈ surf 就说明"送的就是显示的"
                             + " surf=" + (surfaceView == null ? 0 : surfaceView.getWidth())
                             + "x" + (surfaceView == null ? 0 : surfaceView.getHeight())
-                            + " fit=" + (fitWidth ? 1 : 0) + " capW=" + displayCapW();
+                            + " fit=" + (fitWidth ? 1 : 0) + " capW=" + displayCapW()
+                            // 2026-11-25（弱网音频）：水位/欠载/丢块一眼可查
+                            + " " + (audio != null ? audio.stat() : "audio=-");
                     Log.i(TAG, String.format(java.util.Locale.US,
                             "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d ovf=%d budget=%dMsps rebuild=%d freeze=%d sz=%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
@@ -4990,32 +4996,72 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         }
     }
     // =========================================================================
-    //                              音频播放（/ws-audio）
+    //                          音频播放（/ws-audio）
     // =========================================================================
     // 协议：连上先收一条 text（{"type":"audio","sampleRate":48000,"channels":2,"bits":16,"chunkMs":10}），
-    //       之后是裸 PCM（s16le 交织）。直接用 AudioTrack MODE_STREAM 播；
-    //       write() 是阻塞的，所以 WS 读线程天然被音频节奏限速，不会堆积。
+    //       之后是裸 PCM（s16le 交织，1920B = 480 帧 = 10ms）；丢块时另发 {"type":"audio-skip","ms":N}。
+    //
+    // 2026-11-25（**完美移植 · 弱网音频**）：照 `app/pcm-worklet.js` 的抖动缓冲重写。旧实现两个硬伤：
+    //   ① **在 WS 读线程上直接 AudioTrack.write()**：缓冲一满就阻塞 → 音频 WS 停收 → 服务端 64KB 阈值
+    //      开始丢块 → 恢复时陈旧块一次性补发 → 越积越迟 + 音画不同步（这正是页面上"越听越慢"的那个坑）；
+    //   ② 没有任何水位/欠载处理：欠载 = 硬切零（咔哒/爆音），补发的陈旧块照播（走调）。
+    // 现在：WS 线程**只入环形缓冲（永不阻塞）**，独立播放线程按水位出音：
+    //   · 目标水位 120ms，欠载频繁 → 自适应抬到 260ms，连续 2 秒零欠载 → 每 0.5s 降 10ms 回 120
+    //   · 超目标 100ms → 一次性跳回目标（TCP 恢复那 1~2 秒陈旧块不再"快进播放"= 走调）
+    //   · 超 40ms → 每块丢 40ms；低于 40ms → 死区不抖；低 40ms 以上 → 重复最后一帧
+    //   · 欠载 → 从上一采样 64 采样内线性淡出（不硬切）；所有读指针跳变都给 64 采样交叉淡化
+    //   · text {"audio-skip"} → 清空重攒（500ms 内只做一次，成批到达时不会碎片化）
+    //   · 到达间隔 >300ms → 说明卡过，丢掉 min(间隔,1500)ms 的陈旧块（页面 2026-11-21 同款）
+    // 采样率直接按 48000 建 AudioTrack（服务端固定 48k），不用像页面那样重采样。
     static final class AudioPlayer {
         private WsClient ws;
-        private AudioTrack track;
+        private volatile AudioTrack track;
         private int sampleRate = 48000;
         private int channels = 2;
         private volatile boolean running;
+
+        // ---- 环形缓冲：16bit 交织，单位是"采样"（L/R 各算一个），3 秒容量 ----
+        private static final long MS = 48L * 2;                // 1ms 的采样数（48k × 2ch）
+        private final Object lock = new Object();
+        private final short[] ring = new short[(int) (MS * 1000 * 3)];
+        private int rd = 0, wr = 0, avail = 0;
+        private boolean playing = false;
+        private long target = MS * 120;                        // 120ms
+        private final long targetBase = MS * 120;
+        private final long targetMax = MS * 260;
+        private long urSeen = 0, ur = 0, sk = 0, dp = 0, hd = 0;
+        private long frames = 0, cb = 0, calmWin = 0;
+        private int lastL = 0, lastR = 0;
+        private int xfade = 0;
+        private static final int RAMP = 64;                    // 64 采样 ≈ 1.33ms
+        private long lastMsgAt = 0, skipMsLeft = 0, lastResetAt = 0;
+        private long staleSkips = 0, skipMsgs = 0;
 
         void start(String url) {
             running = true;
             ws = new WsClient(url, new WsClient.Listener() {
                 @Override public void onOpen() { Log.i(TAG, "audio ws open"); }
-                @Override public void onText(String t) { parseDecl(t); }
-                @Override public void onBinary(byte[] p) { write(p); }
+                @Override public void onText(String t) {
+                    try {
+                        if (t == null) return;
+                        if (t.indexOf("audio-skip") >= 0) { onSkipMsg(); return; }
+                        parseDecl(t);
+                    } catch (Throwable ignored) { }
+                }
+                @Override public void onBinary(byte[] p) { push(p); }        // 只入缓冲，绝不阻塞
                 @Override public void onClose(String why) { Log.i(TAG, "audio ws close: " + why); }
             });
             ws.start();
+            Thread th = new Thread(new Runnable() {
+                @Override public void run() { playerLoop(); }
+            }, "audio-out");
+            th.setDaemon(true);
+            th.start();
         }
 
         private void parseDecl(String t) {
             try {
-                if (t == null || t.indexOf("audio") < 0) return;
+                if (t.indexOf("audio") < 0) return;
                 int sr = NativePlayerActivity.jInt(t, "sampleRate");
                 int ch = NativePlayerActivity.jInt(t, "channels");
                 if (sr > 8000) sampleRate = sr;
@@ -5034,8 +5080,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         .setChannelMask(chMask)
                         .build();
                 int min = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT);
-                // 至少 30ms（3 块 10ms），太小会欠载爆音；太大则延迟高
-                int buf = Math.max(min, sampleRate / 100 * channels * 2 * 3);
+                // AudioTrack 这一层只是"交给混音器的手里那一小段"，真正的抖动缓冲在 ring（120ms）。
+                // 4 块 10ms 足够；再大只是白白增加端到端延迟。
+                int buf = Math.max(min, sampleRate / 100 * channels * 2 * 4);
                 track = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -5047,28 +5094,196 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         .build();
                 track.play();
-                Log.i(TAG, "audio track " + sampleRate + "Hz ch=" + channels + " buf=" + buf);
+                Log.i(TAG, "audio track " + sampleRate + "Hz ch=" + channels + " buf=" + buf
+                        + " ring=" + (ring.length / (MS)) + "ms 水位=" + (target / MS) + "ms");
             } catch (Throwable e) {
                 Log.w(TAG, "audio track failed: " + e);
                 track = null;
             }
         }
 
-        private void write(byte[] pcm) {
-            if (pcm == null || pcm.length == 0) return;
-            // 2026-11-18（"声音"按钮）：静音时直接丢弃，连解码后的 PCM 都不往 AudioTrack 写，
-            // 这样既省 CPU 也能立刻生效（setVolume 在部分机型上有延迟）。
-            if (muted) return;
-            AudioTrack t = track;
-            if (t == null) { ensureTrack(); t = track; if (t == null) return; }
-            try { t.write(pcm, 0, pcm.length); } catch (Throwable ignored) { }
+        /** 服务端丢块通知（成批到达：每 200ms 一条）→ 清空重攒，但 500ms 内只做一次。 */
+        private void onSkipMsg() {
+            skipMsgs++;
+            long now = System.currentTimeMillis();
+            if (now - lastResetAt > 500) { lastResetAt = now; resetRing("服务端丢块 audio-skip"); }
         }
+
+        private void resetRing(String why) {
+            synchronized (lock) {
+                avail = 0; rd = 0; wr = 0; playing = false; lastL = 0; lastR = 0; xfade = 0;
+            }
+            Log.i(TAG, "音频缓冲清空重攒（" + why + "）");
+        }
+
+        private void advRd(int n) {
+            if (n <= 0) return;
+            rd = (rd + n) % ring.length;
+            avail -= n;
+            if (avail < 0) avail = 0;
+        }
+
+        /** WS 线程：裸 PCM → 环形缓冲。永不阻塞（这是"弱网不越积越迟"的关键）。 */
+        private void push(byte[] pcm) {
+            if (pcm == null || pcm.length < 4) return;
+            if (muted) return;                        // 静音：连缓冲都不入，恢复时是"干净的开头"
+            long now = System.currentTimeMillis();
+            // ① 卡过一段（>300ms）：浏览器/内核会把陈旧块一次性补发，直接播 = 走调/回声。
+            //    按"累计丢弃时长"计数（上限 1.5s），10ms 一块地扣（页面 2026-11-21 实测口径）。
+            if (lastMsgAt > 0 && now - lastMsgAt > 300) {
+                long gap = Math.min(now - lastMsgAt, 1500);
+                skipMsLeft = gap;
+                staleSkips++;
+                resetRing("到达间隔 " + gap + "ms，丢弃陈旧块");
+            }
+            lastMsgAt = now;
+            if (skipMsLeft > 0) { skipMsLeft = Math.max(0, skipMsLeft - 10); return; }
+
+            int n = (pcm.length / 2) & ~1;            // 16bit 且**偶数个采样**（奇数会让左右声道永久错位）
+            if (n <= 0) return;
+            synchronized (lock) {
+                int cap = ring.length;
+                // ② 写不下：丢最旧（帧对齐）+ 交叉淡化
+                if (avail + n > cap) {
+                    advRd(((avail + n - cap) + 1) & ~1);
+                    sk++; xfade = RAMP;
+                }
+                // ③ 硬上限 400ms：再多就是"已经晚了"，丢到 400ms
+                if (avail > MS * 400) { advRd((int) (((avail - MS * 400) + 1) & ~1)); hd++; xfade = RAMP; }
+                // ④ 写入（转成 short）
+                int s = 0;
+                while (s < n) {
+                    int chunk = Math.min(n - s, cap - wr);
+                    for (int i = 0; i < chunk; i++) {
+                        int bi = (s + i) * 2;
+                        ring[wr + i] = (short) ((pcm[bi] & 0xFF) | (pcm[bi + 1] << 8));
+                    }
+                    wr = (wr + chunk) % cap;
+                    s += chunk;
+                }
+                avail += n;
+                // ⑤ 攒够目标水位才开播（淡入）
+                if (avail >= target && !playing) { playing = true; xfade = RAMP; lastL = 0; lastR = 0; }
+            }
+        }
+
+        /** 播放线程：每 10ms 生成一块交给 AudioTrack（write 阻塞 = 天然按实时节奏走）。 */
+        private void playerLoop() {
+            final int framesPerBlock = 480;           // 10ms @48k
+            short[] out = new short[framesPerBlock * 2];
+            byte[] outB = new byte[framesPerBlock * 4];
+            while (running) {
+                if (muted) { try { Thread.sleep(20); } catch (Throwable ignored) { } continue; }
+                AudioTrack t = track;
+                if (t == null) { ensureTrack(); t = track; if (t == null) { try { Thread.sleep(30); } catch (Throwable ignored) { } continue; } }
+                synchronized (lock) { fillLocked(out, framesPerBlock); }
+                for (int i = 0; i < framesPerBlock * 2; i++) {
+                    int v = out[i];
+                    outB[i * 2] = (byte) (v & 0xFF);
+                    outB[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+                }
+                try { t.write(outB, 0, outB.length); } catch (Throwable ignored) { }
+            }
+        }
+
+        /** 生成一块 10ms PCM（调用方持 lock）。所有数字都来自 `pcm-worklet.js`。 */
+        private void fillLocked(short[] out, int framesPerBlock) {
+            int need = framesPerBlock * 2;
+            int cap = ring.length;
+            if (!playing || avail < need) {
+                // 欠载：从上一块最后一个采样 64 采样内线性淡到 0（不再硬切零 → 不咔哒）
+                for (int i = 0; i < framesPerBlock; i++) {
+                    float g = (i < RAMP) ? (1f - i / (float) RAMP) : 0f;
+                    out[i * 2] = (short) (lastL * g);
+                    out[i * 2 + 1] = (short) (lastR * g);
+                }
+                lastL = 0; lastR = 0;
+                xfade = RAMP;                       // 恢复时淡入
+                if (playing) ur++;
+                tickLocked();
+                return;
+            }
+            boolean dup = false;
+            long over = avail - target;
+            if (over > MS * 100) {
+                // 超目标 100ms：一次性跳回目标水位（只留一个交叉淡化断口）
+                int ex = (int) (((avail - target) + 1) & ~1);
+                if (ex > 0) { advRd(ex); hd++; xfade = RAMP; }
+            } else if (over > MS * 40) {
+                int d2 = (int) (Math.min(over, MS * 40) & ~1);
+                advRd(d2); sk++; xfade = RAMP;
+            } else if (over > 0) {
+                // 目标附近：40ms 死区（抖动全吃掉，不每拍微调）
+            } else if (over < -MS * 40) {
+                dup = true; dp++;
+            }
+            int pl0 = lastL, pr0 = lastR;
+            int pl = pl0, pr = pr0;
+            for (int i = 0; i < framesPerBlock; i++) {
+                int sl = ring[rd], sr = ring[(rd + 1) % cap];
+                rd = (rd + 2) % cap;
+                if (i < xfade) {
+                    float g = i / (float) xfade;
+                    out[i * 2] = (short) (pl0 * (1 - g) + sl * g);
+                    out[i * 2 + 1] = (short) (pr0 * (1 - g) + sr * g);
+                } else {
+                    out[i * 2] = (short) sl;
+                    out[i * 2 + 1] = (short) sr;
+                }
+                pl = sl; pr = sr;
+            }
+            lastL = pl; lastR = pr; xfade = 0;
+            avail -= need;
+            if (dup) { out[(framesPerBlock - 1) * 2] = (short) pl; out[(framesPerBlock - 1) * 2 + 1] = (short) pr; }
+            tickLocked();
+        }
+
+        /** 水位自适应（每 ~0.5s 一次）+ 每秒一条统计（坏在哪个环节一眼能看出来）。 */
+        private void tickLocked() {
+            frames++;
+            if (++cb >= 50) {                       // 50 块 × 10ms = 0.5s
+                cb = 0;
+                long urNow = ur - urSeen;
+                urSeen = ur;
+                if (urNow >= 2) {                   // 欠载频繁 → 抬水位（最高 260ms）
+                    calmWin = 0;
+                    if (target < targetMax) {
+                        target = Math.min(targetMax, target + MS * 20);
+                        Log.i(TAG, "音频水位抬高 → " + (target / MS) + "ms（0.5s 内欠载 " + urNow + " 次）");
+                    }
+                } else if (urNow == 0) {            // 连续 2 秒零欠载 → 慢慢降回 120ms
+                    calmWin++;
+                    if (calmWin >= 4 && target > targetBase) target = Math.max(targetBase, target - MS * 10);
+                } else {
+                    calmWin = 0;
+                }
+            }
+            if ((frames % 300) == 0) {              // 每 3 秒一条
+                Log.i(TAG, "audio avail=" + (avail / MS) + "ms target=" + (target / MS) + "ms ur=" + ur
+                        + " sk=" + sk + " dp=" + dp + " hd=" + hd
+                        + " skipMsg=" + skipMsgs + " stale=" + staleSkips);
+            }
+        }
+
+        /** 统计行（给 stat 用）：一眼看出音频是不是在欠载/被丢块。 */
+        private String stat() {
+            synchronized (lock) {
+                return "audio=" + (avail / MS) + "/" + (target / MS) + "ms ur=" + ur + " sk=" + sk
+                        + " dp=" + dp + " hd=" + hd + " skip=" + skipMsgs + " stale=" + staleSkips;
+            }
+        }
+
+        // 自检口（--es action audio-skip-test / audio-stale-test）：验证"清空重攒"与"陈旧块丢弃"两条路，
+        // 这两条平时只有弱网才会走到，没有它就只能等真卡。
+        void testSkip() { onSkipMsg(); Log.i(TAG, "testSkip → " + stat()); }
+        void testStale() { lastMsgAt = System.currentTimeMillis() - 800; Log.i(TAG, "testStale：把上次到达时间往前拨 800ms"); }
 
         /** 2026-11-18：声音开关（网页版 #snd 的对应实现）。 */
         private volatile boolean muted = false;
         void setMuted(boolean m) {
             muted = m;
             try { if (track != null) track.setVolume(m ? 0f : 1f); } catch (Throwable ignored) { }
+            if (m) resetRing("静音");               // 不攒旧数据，放开时是干净的开头
         }
         boolean isMuted() { return muted; }
 
@@ -5083,6 +5298,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 try { t.flush(); } catch (Throwable ignored) { }
                 try { t.release(); } catch (Throwable ignored) { }
             }
+            resetRing("停止");
         }
     }
 }
