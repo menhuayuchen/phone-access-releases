@@ -364,6 +364,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try { controlOn = nativePrefs().getBoolean("ctl", true); } catch (Throwable ignored) { }
         // 2026-11-25：游戏右键语义（页面 paGameRightMode：默认 hold=按住）
         try { gameRightToggle = "toggle".equals(nativePrefs().getString("gameRight", "hold")); } catch (Throwable ignored) { }
+        // 2026-11-25：设置面板初始页签（自检用）
+        try { initTab = str(getIntent().getStringExtra("tab")); } catch (Throwable ignored) { }
 
         hud = new TextView(this);
         // 2026-11-24（P1·UI token）：颜色/圆角照页面 CSS（--s1/--tx/--stroke + 10px 圆角）
@@ -1217,72 +1219,397 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     /** 原生设置面板：用户显式选择才允许落盘（persist=true）。 */
+    // =========================================================================
+    //  设置面板 v2（2026-11-25 · 完美移植 #4）：照页面 `app/page.mjs:13117 setTabs` 的五个页签
+    //     常用 / 功能 / 网络 / 应用 / 关于
+    //
+    // 页面那边是 14 个 `setSection(...)`，其中一部分是**桌面侧**才做得成的（防窥屏/定时开关机/离线模式/
+    // 许可证/机器码/版本更新）—— 那些不搬逻辑，只留一个「打开网页设置」的入口，避免同一件事两套实现打架。
+    // 播放器自己该有的（画质与流量/连接与画面/界面/光标/输入/网络体检/网页应用）全部搬过来。
+    // 旧的 19 项扁平清单保留为 `onSettingsPick(idx)`（adb 自检口在用），新面板直接调同一批方法。
+    // =========================================================================
     private void openNativeSettings() {
         closeSheet();
         setHud("原生播放器 · 正在读取服务端档位…");
         new Thread(new Runnable() {
             @Override public void run() {
                 final int[] c = fetchQualityCaps();
+                // 网络页要的服务端状态 + 应用页要的网页应用清单（都在后台线程拿，UI 线程不碰网络）
+                String st = "";
+                String apps = "";
+                try {
+                    st = httpGet(joinHttp(base, "/h264-status") + "?k=" + enc(key), false);
+                } catch (Throwable e1) {
+                    try {
+                        if (base.toLowerCase().startsWith("wss") && isPrivateHost(hostOf(base)))
+                            st = httpGet(joinHttp(base, "/h264-status") + "?k=" + enc(key), true);
+                    } catch (Throwable ignored) { }
+                }
+                try {
+                    apps = httpGet(joinHttp(base, "/webapps") + "?k=" + enc(key), false);
+                } catch (Throwable ignored) { }
+                final String fSt = st, fApps = apps;
                 runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        try {
-                            android.widget.LinearLayout box = new android.widget.LinearLayout(NativePlayerActivity.this);
-                            box.setOrientation(android.widget.LinearLayout.VERTICAL);
-                            box.setPadding(dp(16), dp(10), dp(16), dp(4));
-                            android.widget.TextView head = new android.widget.TextView(NativePlayerActivity.this);
-                            int maxW = c[0] > 0 ? c[0] : 2368, maxF = c[1] > 0 ? c[1] : 90, maxK = c[2] > 0 ? c[2] : 50000;
-                            head.setText("这台电脑的上限：" + maxW + " 宽 · " + maxF + "fps · " + (maxK / 1000) + "M\n"
-                                    + "当前：" + (c[3] > 0 ? c[3] : streamW) + "×" + (c[4] > 0 ? c[4] : streamFps) + " · "
-                                    + ((c[5] > 0 ? c[5] : 0) / 1000) + "M");
-                            head.setTextSize(12f);
-                            head.setPadding(0, 0, 0, dp(8));
-                            box.addView(head);
-
-                            final String[] labels = {"清晰（拉满）", "流畅（1600 宽 · 8M）", "自动（按设备收敛）",
-                                    "分辨率：当前档位", "帧率：60 / 90 切换", "码率：20M / 50M 切换",
-                                    "声音：" + (audio != null && audio.isMuted() ? "关" : "开"),
-                                    "画面：铺满 / 完整", "缩放复位 1:1", "改地址", "关于", "打开网页设置",
-                                    // 2026-11-24：光标显示（对照页面 设置 → 个性化 → 光标显示）
-                                    "光标显示：" + ("dot".equals(curMode) ? "圆点（跟手）" : "系统真光标"),
-                                    "光标形状：" + shapeName(dotShape) + "（点一下换一种）",
-                                    "光标大小：" + dotSize + "（6~24，点一下 +2）",
-                                    "光标预测：" + (predOn ? "开" : "关（默认）"),
-                                    dotCustomImg != null ? "重新导入自定义光标图片" : "导入自定义光标图片",
-                                    // 2026-11-25：按宽推送（照网页版 `_dispCapW()`；关掉 = 按面板宽要）
-                                    "按宽送流：" + (fitWidth ? "开（只送 " + displayCapW() + " 宽）" : "关（按面板宽）"),
-                                    // 2026-11-25：游戏右键语义（页面 paGameRightMode）
-                                    "游戏右键：" + (gameRightToggle ? "开关（点一下保持）" : "按住（默认）")};
-                            android.widget.LinearLayout list = new android.widget.LinearLayout(NativePlayerActivity.this);
-                            list.setOrientation(android.widget.LinearLayout.VERTICAL);
-                            for (int i = 0; i < labels.length; i++) {
-                                final int idx = i;
-                                android.widget.Button bt = new android.widget.Button(NativePlayerActivity.this);
-                                bt.setText(labels[i]);
-                                bt.setAllCaps(false);
-                                bt.setTextSize(14f);
-                                bt.setOnClickListener(new View.OnClickListener() {
-                                    @Override public void onClick(View v) {
-                                        try { dlgRef[0].dismiss(); } catch (Throwable ignored) { }
-                                        onSettingsPick(idx);
-                                    }
-                                });
-                                list.addView(bt);
-                            }
-                            android.widget.ScrollView sv = new android.widget.ScrollView(NativePlayerActivity.this);
-                            sv.addView(list);
-                            box.addView(sv);
-                            dlgRef[0] = new android.app.AlertDialog.Builder(NativePlayerActivity.this)
-                                    .setTitle("设置").setView(box).setNegativeButton("关闭", null).show();
-                        } catch (Throwable e) {
-                            setHud("原生播放器 · 设置面板失败：" + e);
-                        }
-                    }
+                    @Override public void run() { showSettingsDialog(c, fSt, fApps); }
                 });
             }
         }, "settings").start();
     }
 
-    private final android.app.AlertDialog[] dlgRef = new android.app.AlertDialog[1];
+    private void showSettingsDialog(int[] c, String statusJson, String appsJson) {
+        try {
+            // 2026-11-25：自检口 `--es tab net|apps|about` 直接落到某一页（截图验收用）
+            int startIdx = 0;
+            if ("func".equals(initTab)) startIdx = 1;
+            else if ("net".equals(initTab)) startIdx = 2;
+            else if ("apps".equals(initTab)) startIdx = 3;
+            else if ("about".equals(initTab)) startIdx = 4;
+            final android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+            root.setOrientation(android.widget.LinearLayout.VERTICAL);
+            root.setBackgroundColor(C_BG);
+            root.setPadding(dp(10), dp(8), dp(10), dp(6));
+
+            final String[] names = { "常用", "功能", "网络", "应用", "关于" };
+            final android.widget.LinearLayout[] page = new android.widget.LinearLayout[names.length];
+            final Button[] tabBtn = new Button[names.length];
+            for (int i = 0; i < names.length; i++) {
+                page[i] = new android.widget.LinearLayout(this);
+                page[i].setOrientation(android.widget.LinearLayout.VERTICAL);
+                page[i].setVisibility(i == startIdx ? View.VISIBLE : View.GONE);
+            }
+            buildSetBasic(page[0], c, statusJson);
+            buildSetFunc(page[1], c);
+            buildSetNet(page[2], statusJson);
+            buildSetApps(page[3], appsJson);
+            buildSetAbout(page[4], statusJson);
+
+            android.widget.LinearLayout tabs = new android.widget.LinearLayout(this);
+            tabs.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            final android.widget.ScrollView sv = new android.widget.ScrollView(this);
+            for (int i = 0; i < names.length; i++) {
+                final int idx = i;
+                Button b = new Button(this);
+                b.setText(names[i]);
+                b.setTextSize(13f);
+                b.setAllCaps(false);
+                b.setBackground(btnBg(10));
+                b.setMinWidth(0); b.setMinimumWidth(0);
+                b.setMinHeight(0); b.setMinimumHeight(0);
+                b.setPadding(dp(14), dp(7), dp(14), dp(7));
+                b.setTextColor(i == startIdx ? C_ACCENT : C_TX);
+                android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(dp(3), dp(2), dp(3), dp(2));
+                b.setLayoutParams(lp);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        for (int j = 0; j < names.length; j++) {
+                            page[j].setVisibility(j == idx ? View.VISIBLE : View.GONE);
+                            tabBtn[j].setTextColor(j == idx ? C_ACCENT : C_TX);
+                        }
+                        try { sv.scrollTo(0, 0); } catch (Throwable ignored) { }
+                    }
+                });
+                tabBtn[i] = b;
+                tabs.addView(b);
+            }
+            hs.addView(tabs);
+            android.widget.TextView title = new android.widget.TextView(this);
+            title.setText("设置");
+            title.setTextColor(C_TX);
+            title.setTextSize(18f);
+            title.setPadding(dp(14), dp(12), dp(14), dp(4));
+            root.addView(title);
+            root.addView(hs, new android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+            android.widget.LinearLayout pages = new android.widget.LinearLayout(this);
+            pages.setOrientation(android.widget.LinearLayout.VERTICAL);
+            for (int i = 0; i < names.length; i++) pages.addView(page[i]);
+            sv.addView(pages);
+            // 2026-11-25：不让子控件抢焦点 —— 否则 ScrollView 一打开就"自动滚到第一个按钮"，
+            // 面板看起来像从中间开始的（实测：打开 常用 直接停在"重新连接"）。
+            sv.setDescendantFocusability(android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            // 2026-11-25：**不用 AlertDialog**（它自己的标题栏 + 按钮栏会把内容挤到只剩一条缝，
+            // 实测 88% 高度里内容区只有 ~320px）。这里用裸 Dialog + 自己的标题/页签/内容/关闭四段。
+            // 2026-11-25：**不用 Dialog**（试过两版：AlertDialog 的标题栏+按钮栏把内容挤成一条缝；
+            // 裸 Dialog + 定高滚动区又会被窗口 WRAP_CONTENT 量歪）。最终和「更多」抽屉同一种做法 ——
+            // 直接往 Activity 根上加一层覆盖层（遮罩 + 固定尺寸卡片 + weight=1 的滚动区）。
+            root.addView(sv, new android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+            Button closeBtn = new Button(this);
+            closeBtn.setText("关闭");
+            closeBtn.setAllCaps(false);
+            closeBtn.setTextSize(14f);
+            closeBtn.setTextColor(C_TX);
+            closeBtn.setBackground(btnBg(10));
+            try { closeBtn.setStateListAnimator(null); } catch (Throwable ignored) { }
+            android.widget.LinearLayout.LayoutParams clp = new android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+            clp.setMargins(dp(2), dp(6), dp(2), dp(2));
+            closeBtn.setLayoutParams(clp);
+            closeBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { dismissSettings(); }
+            });
+            root.addView(closeBtn);
+
+            // 遮罩层（点空白=关闭）
+            final android.widget.FrameLayout overlay = new android.widget.FrameLayout(this);
+            overlay.setBackgroundColor(C_SCRIM);
+            overlay.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { dismissSettings(); }
+            });
+            // 卡片（拦掉点击，免得点卡片内部也关掉）
+            root.setBackground(pill(C_BG, C_STROKE, 16));
+            root.setElevation(dp(12));
+            root.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { }
+            });
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            int cw = Math.round(dm.widthPixels * 0.92f);
+            int chh = Math.round(dm.heightPixels * 0.96f);
+            android.widget.FrameLayout.LayoutParams cardLp = new android.widget.FrameLayout.LayoutParams(cw, chh);
+            cardLp.gravity = Gravity.CENTER;
+            overlay.addView(root, cardLp);
+            android.view.ViewGroup contentView = (android.view.ViewGroup) findViewById(android.R.id.content);
+            contentView.addView(overlay, new android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+            setOverlay = overlay;
+            overlay.post(new Runnable() {
+                @Override public void run() {
+                    try { sv.scrollTo(0, 0); } catch (Throwable ignored) { }
+                    Log.i(TAG, "settings-layout 卡片=" + root.getHeight() + " 页签行=" + hs.getHeight()
+                            + " 滚动区=" + sv.getHeight() + " 关闭=" + closeBtn.getHeight()
+                            + " 内容=" + pages.getHeight());
+                }
+            });
+        } catch (Throwable e) {
+            setHud("原生播放器 · 设置面板失败：" + e);
+        }
+    }
+
+    private android.widget.FrameLayout setOverlay = null;
+
+    /** 关掉设置覆盖层（以及顺带那些 Dialog）。 */
+    private void dismissSettings() {
+        try {
+            if (setOverlay != null && setOverlay.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) setOverlay.getParent()).removeView(setOverlay);
+            }
+        } catch (Throwable ignored) { }
+        setOverlay = null;
+        try { if (dlgRef[0] != null) { dlgRef[0].dismiss(); dlgRef[0] = null; } } catch (Throwable ignored) { }
+    }
+
+    // ---- 面板小工具（卡片标题 / 整行按钮 / 灰字说明）----
+    private android.widget.TextView setHead(String t) {
+        android.widget.TextView v = new android.widget.TextView(this);
+        v.setText(t);
+        v.setTextColor(C_TX);
+        v.setTextSize(14f);
+        v.setPadding(dp(2), dp(12), dp(2), dp(4));
+        return v;
+    }
+    private android.widget.TextView setNoteTxt(String t) {
+        android.widget.TextView v = new android.widget.TextView(this);
+        v.setText(t);
+        v.setTextColor(C_TX2);
+        v.setTextSize(11f);
+        v.setPadding(dp(4), dp(2), dp(4), dp(6));
+        return v;
+    }
+    private Button setItem(android.widget.LinearLayout box, String label, final Runnable cb) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(13.5f);
+        b.setTextColor(C_TX);
+        b.setBackground(btnBg(10));
+        try { b.setStateListAnimator(null); } catch (Throwable ignored) { }
+        b.setMinWidth(0); b.setMinimumWidth(0);
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(2), dp(3), dp(2), dp(3));
+        b.setLayoutParams(lp);
+        b.setPadding(dp(12), dp(11), dp(12), dp(11));
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try { cb.run(); } catch (Throwable e) { Log.w(TAG, "setItem: " + e); }
+            }
+        });
+        box.addView(b);
+        return b;
+    }
+    private void reopenSettings() {
+        try { dismissSettings(); } catch (Throwable ignored) { }
+        ui.postDelayed(new Runnable() { @Override public void run() { openNativeSettings(); } }, 250);
+    }
+
+    /** 常用：画质与流量 + 连接与画面 + 界面（页面「连接与画面」「画质与流量」「界面」三节） */
+    private void buildSetBasic(android.widget.LinearLayout box, int[] c, String statusJson) {
+        int maxW = c[0] > 0 ? c[0] : 2560, maxF = c[1] > 0 ? c[1] : 120, maxK = c[2] > 0 ? c[2] : 50000;
+        int curW = c[3] > 0 ? c[3] : streamW, curF = c[4] > 0 ? c[4] : streamFps, curK = c[5] > 0 ? c[5] : lastReqKbps;
+        box.addView(setHead("画质与流量"));
+        box.addView(setNoteTxt("这台电脑上限：" + maxW + " 宽 · " + maxF + "fps · " + (maxK / 1000) + "M"
+                + "　当前：" + curW + "×" + curF + "fps · " + (curK / 1000) + "M"
+                + "\n流量只由码率决定；分辨率/帧率改的是清晰度和流畅度。"));
+        setItem(box, "清晰（拉满）", new Runnable() { public void run() { onSettingsPick(0); } });
+        setItem(box, "流畅（1600 宽 · 8M）", new Runnable() { public void run() { onSettingsPick(1); } });
+        setItem(box, "自动（按这台设备收敛）", new Runnable() { public void run() { onSettingsPick(2); openNativeSettings(); } });
+        setItem(box, "分辨率：切到下一档", new Runnable() { public void run() { onSettingsPick(3); } });
+        setItem(box, "帧率：60 / 90 切换", new Runnable() { public void run() { onSettingsPick(4); } });
+        setItem(box, "码率：20M / 50M 切换", new Runnable() { public void run() { onSettingsPick(5); } });
+        setItem(box, "按宽送流：" + (fitWidth ? "开（只送 " + displayCapW() + " 宽）" : "关（按面板宽）"),
+                new Runnable() { public void run() { onSettingsPick(17); reopenSettings(); } });
+
+        box.addView(setHead("连接与画面"));
+        setItem(box, "声音：" + (audio != null && audio.isMuted() ? "关" : "开"), new Runnable() { public void run() { toggleAudio(); reopenSettings(); } });
+        setItem(box, "画面：铺满 / 完整", new Runnable() { public void run() { toggleFillMode(); reopenSettings(); } });
+        setItem(box, "缩放复位 1:1", new Runnable() { public void run() { resetZoom(); setHud("原生播放器 · 缩放已复位（1:1）"); } });
+        setItem(box, "小窗（画中画）", new Runnable() { public void run() { enterMiniWindow(); } });
+        setItem(box, "改地址 / 密钥", new Runnable() { public void run() { showAddressDialog(); } });
+        setItem(box, "重新连接", new Runnable() { public void run() { reconnectNow(); } });
+
+        box.addView(setHead("界面"));
+        setItem(box, (hud != null && hud.getVisibility() == View.VISIBLE ? "状态数值：显示中（点一下隐藏）" : "状态数值：已隐藏（点一下显示）"),
+                new Runnable() { public void run() {
+                    try { hud.setVisibility(hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE); } catch (Throwable ignored) { }
+                    reopenSettings();
+                } });
+        setItem(box, "全部屏幕（多显示器）", new Runnable() { public void run() { captureWholeScreen(); } });
+        setItem(box, "桌面（最小化所有窗口）", new Runnable() { public void run() { showDesktopNow(); } });
+    }
+
+    /** 功能：光标 / 鼠标 / 键盘 —— 与页面「外观（主题 / 光标）」+「更多」里的功能开关对齐 */
+    private void buildSetFunc(android.widget.LinearLayout box, int[] c) {
+        box.addView(setHead("光标"));
+        setItem(box, "光标显示：" + ("dot".equals(curMode) ? "圆点（跟手）" : "系统真光标"),
+                new Runnable() { public void run() { onSettingsPick(12); reopenSettings(); } });
+        setItem(box, "光标形状：" + shapeName(dotShape), new Runnable() { public void run() { onSettingsPick(13); reopenSettings(); } });
+        setItem(box, "光标大小：" + dotSize + "（6~24）", new Runnable() { public void run() { onSettingsPick(14); reopenSettings(); } });
+        setItem(box, "光标预测：" + (predOn ? "开" : "关（默认）"), new Runnable() { public void run() { onSettingsPick(15); reopenSettings(); } });
+        setItem(box, dotCustomImg != null ? "重新导入自定义光标图片" : "导入自定义光标图片",
+                new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } pickCursorImage(); } });
+
+        box.addView(setHead("鼠标 / 键盘"));
+        setItem(box, "鼠标捕获（游戏 / 指针锁定）：" + (mouseCapture ? "开" : "关"),
+                new Runnable() { public void run() { toggleMouseCapture(); reopenSettings(); } });
+        setItem(box, "游戏右键：" + (gameRightToggle ? "开关（点一下保持）" : "按住（默认）"),
+                new Runnable() { public void run() { onSettingsPick(18); reopenSettings(); } });
+        setItem(box, "鼠标模式（拖动 = 拖拽窗口）：" + (controlMouse ? "开" : "关"),
+                new Runnable() { public void run() { toggleControl(); reopenSettings(); } });
+        setItem(box, "输入文字到电脑（中文可直接打）", new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } openKeyboard(); } });
+        setItem(box, "键盘快捷键", new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } showKeysDialog(); } });
+
+        box.addView(setHead("控制"));
+        setItem(box, "控制总闸：" + (controlOn ? "开（会注入到电脑）" : "关（只读）"),
+                new Runnable() { public void run() { toggleControlOn(); reopenSettings(); } });
+        setItem(box, "命令（在电脑上执行 PowerShell）", new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } showCommandDialog(); } });
+    }
+
+    /** 网络：连接体检 + 剪贴板（页面「网络连接体检」「剪贴板」） */
+    private void buildSetNet(android.widget.LinearLayout box, String statusJson) {
+        String kind = jStr(statusJson, "linkKind");
+        String pv = jStr(statusJson, "pv");
+        boolean direct = statusJson != null && statusJson.indexOf("\"peerDirect\":true") >= 0;
+        String relay = jStr(statusJson, "peerRelay");
+        String peerHost = jStr(statusJson, "peerHost");
+        box.addView(setHead("连接"));
+        box.addView(setNoteTxt("入口：" + base
+                + "\n链路：" + (kind == null || kind.length() == 0 ? "-" : kind)
+                + (direct ? " · 直连" : (relay != null && relay.length() > 0 ? " · 中继（" + relay + "）" : ""))
+                + (peerHost != null && peerHost.length() > 0 ? "\n对端：" + peerHost : "")
+                + "\n服务端版本：" + (pv == null ? "-" : pv)));
+        setItem(box, "重新连接", new Runnable() { public void run() { reconnectNow(); } });
+        setItem(box, "打开网页设置（网络体检 / 体检报告在那边）", new Runnable() { public void run() { openWebSettings(); } });
+
+        box.addView(setHead("剪贴板（手机 ↔ 电脑）"));
+        setItem(box, "粘贴到电脑（把本机剪贴板写进电脑）", new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } pushClipboardToPc(); } });
+        setItem(box, "取电脑剪贴板（读回本机）", new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } pullClipboardFromPc(); } });
+        box.addView(setNoteTxt("传文件 / 离线模式 / 防窥屏 / 定时开关机 这些要桌面侧配合，在网页设置里。"));
+    }
+
+    /** 应用：网页应用（页面「网页应用」一节）—— 原生播放器里点一下用系统浏览器打开 */
+    private void buildSetApps(android.widget.LinearLayout box, String appsJson) {
+        box.addView(setHead("网页应用"));
+        boolean any = false;
+        try {
+            org.json.JSONObject j = new org.json.JSONObject(appsJson == null ? "{}" : appsJson);
+            org.json.JSONArray arr = j.optJSONArray("apps");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    final org.json.JSONObject a = arr.optJSONObject(i);
+                    if (a == null) continue;
+                    final String name = a.optString("name", "应用");
+                    final String url = a.optString("url", "");
+                    if (url.length() == 0) continue;
+                    any = true;
+                    boolean on = a.optBoolean("enabled", true);
+                    setItem(box, (on ? "打开：" : "（已停用）") + name, new Runnable() {
+                        public void run() {
+                            try {
+                                android.content.Intent it = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                                it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                startActivity(it);
+                                setHud("原生播放器 · 已在浏览器打开 " + name);
+                            } catch (Throwable e) { setHud("原生播放器 · 打不开：" + e); }
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (!any) box.addView(setNoteTxt("还没有网页应用。加/改/删在网页设置 →「应用」里（跟这里同一份清单）。"));
+        setItem(box, "打开网页设置（管理网页应用）", new Runnable() { public void run() { openWebSettings(); } });
+    }
+
+    /** 关于：版本 / 诊断导出（页面「版本与更新」「出问题时导出诊断」） */
+    private void buildSetAbout(android.widget.LinearLayout box, String statusJson) {
+        String ver = "?";
+        try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable ignored) { }
+        String pv = jStr(statusJson, "pv");
+        String enc = jStr(statusJson, "encoder");
+        String codec = jStr(statusJson, "codec");
+        box.addView(setHead("版本"));
+        box.addView(setNoteTxt("轻屏 原生播放器 " + ver
+                + "\n服务端：" + (pv == null ? "-" : pv)
+                + "\n编码：" + (enc == null ? "-" : enc) + " / " + (codec == null ? "-" : codec)
+                + "\n设备：" + android.os.Build.MODEL + " · Android " + android.os.Build.VERSION.RELEASE));
+        setItem(box, "关于（当前连接与画面详情）", new Runnable() { public void run() { try { dismissSettings(); } catch (Throwable ignored) { } showAbout(); } });
+        setItem(box, "导出诊断（存到 App 私有目录）", new Runnable() { public void run() { exportDiagnose(); } });
+        setItem(box, "返回网页版", new Runnable() { public void run() {
+            try { dismissSettings(); } catch (Throwable ignored) { }
+            explicitExit = true; finish();
+        } });
+        box.addView(setNoteTxt("版本更新、许可证、机器码在网页设置里（那边才能联网检查更新）。"));
+    }
+
+    /** 诊断导出：GET /diagnose 存到 App 私有目录（不需要存储权限），再把路径告诉用户。 */
+    private void exportDiagnose() {
+        setHud("原生播放器 · 正在导出诊断…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String t = httpGet(joinHttp(base, "/diagnose") + "?k=" + enc(key), false);
+                    java.io.File f = new java.io.File(getFilesDir(), "diagnose-" + System.currentTimeMillis() + ".txt");
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
+                    fo.write((t == null ? "" : t).getBytes("UTF-8"));
+                    fo.close();
+                    final String msg = "已导出 " + Math.round(f.length() / 1024.0) + "KB →\n" + f.getAbsolutePath();
+                    Log.i(TAG, "诊断导出 " + msg);
+                    ui.post(new Runnable() { @Override public void run() { setHud("原生播放器 · " + msg.replace("\n", " ")); } });
+                } catch (Throwable e) {
+                    setHud("原生播放器 · 导出诊断失败：" + e);
+                }
+            }
+        }, "diagnose").start();
+    }
+
+    private final android.app.Dialog[] dlgRef = new android.app.Dialog[1];
 
     /** 2026-11-19：按钮回归入口（adb：--es action xxx）。只由测试参数触发，正常启动不跑。 */
     private void runTestAction(String act) {
@@ -2157,6 +2484,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile long forcePixBudget = 0;
     /** 测试口 --es noPerfHints 1：不下发解码器性能提示（A/B 用） */
     private volatile boolean noPerfHints = false;
+    /** 2026-11-25：设置面板初始页签（自检口 `--es tab net|apps|about`） */
+    private volatile String initTab = "";
 
     // =========================================================================
     //   2026-11-25（**按宽推送** · 照抄网页版 `_dispCapW()`）
