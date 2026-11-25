@@ -228,6 +228,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private float zoomStartCx = 0, zoomStartCy = 0, panStartTx = 0, panStartTy = 0;
     /** true=画面缩放（默认，手机口径）/ false=系统缩放（三指＝Ctrl+滚轮） */
     private volatile boolean zoomViewMode = true;
+    /** 2026-11-25：手选档位是否写进电脑配置（页面「固定这个选择」同义；默认关，防误改别人档位） */
+    private volatile boolean pinQuality = false;
     private android.widget.LinearLayout zoomCtl = null;
     // 系统缩放（三指 → Ctrl+滚轮）的累计器
     private double sysAcc = 0;
@@ -490,6 +492,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try { controlOn = nativePrefs().getBoolean("ctl", true); } catch (Throwable ignored) { }
         // 2026-11-25：缩放模式（页面 zoomMode：手机默认 view=画面缩放）
         try { zoomViewMode = nativePrefs().getBoolean("zoomView", true); } catch (Throwable ignored) { }
+        try { pinQuality = nativePrefs().getBoolean("pinQuality", false); } catch (Throwable ignored) { }
         // 2026-11-25：游戏右键语义（页面 paGameRightMode：默认 hold=按住）
         try { gameRightToggle = "toggle".equals(nativePrefs().getString("gameRight", "hold")); } catch (Throwable ignored) { }
         // 2026-11-25：设置面板初始页签（自检用）
@@ -1590,9 +1593,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         setItem(box, "清晰（拉满）", new Runnable() { public void run() { onSettingsPick(0); } });
         setItem(box, "流畅（1600 宽 · 8M）", new Runnable() { public void run() { onSettingsPick(1); } });
         setItem(box, "自动（按这台设备收敛）", new Runnable() { public void run() { onSettingsPick(2); openNativeSettings(); } });
-        setItem(box, "分辨率：切到下一档", new Runnable() { public void run() { onSettingsPick(3); } });
-        setItem(box, "帧率：60 / 90 切换", new Runnable() { public void run() { onSettingsPick(4); } });
-        setItem(box, "码率：20M / 50M 切换", new Runnable() { public void run() { onSettingsPick(5); } });
+        setItem(box, "分辨率：" + curW + " 宽（点开选档）", new Runnable() { public void run() { onSettingsPick(3); } });
+        setItem(box, "帧率：" + curF + "fps（点开选档）", new Runnable() { public void run() { onSettingsPick(4); } });
+        setItem(box, "码率：" + (curK / 1000) + "M（点开选档）", new Runnable() { public void run() { onSettingsPick(5); } });
+        // 2026-11-25（照页面「固定这个选择」）：默认不落盘 —— 否则一个查看端随手点 1280，
+        // 就把**电脑配置永久降档**（我自己测试时就这么干了一次，见文档 §16）。
+        setItem(box, "固定画质选择：" + (pinQuality ? "开（写进电脑配置）" : "关（只在本次生效）"),
+                new Runnable() { public void run() { onSettingsPick(19); reopenSettings(); } });
         setItem(box, "按宽送流：" + (fitWidth ? "开（只送 " + displayCapW() + " 宽）" : "关（按面板宽）"),
                 new Runnable() { public void run() { onSettingsPick(17); reopenSettings(); } });
 
@@ -1803,6 +1810,24 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "zoom-in": if (surfaceView != null) zoomViewAt(surfaceView.getWidth() / 2f, surfaceView.getHeight() / 2f, 1.25f); Log.i(TAG, "zoom-in → " + viewScale); break;
                 case "zoom-out": if (surfaceView != null) zoomViewAt(surfaceView.getWidth() / 2f, surfaceView.getHeight() / 2f, 0.8f); Log.i(TAG, "zoom-out → " + viewScale); break;
                 case "zoom-mode": setZoomMode(!zoomViewMode, true); break;
+                case "quality-w": case "quality-f": case "quality-k": {
+                    // 自检：--es action quality-w --es v 1920（不走对话框，直接按档位下发）
+                    // 2026-11-25：fetchQualityCaps 是网络调用，**必须在后台线程**（第一版放主线程直接
+                    // NetworkOnMainThreadException → 全 0 兜底 → 把 width 写成了运行中的 1728，污染了配置）
+                    final int v = parseIntSafe(str(getIntent().getStringExtra("v")), 0);
+                    final String act0 = act;
+                    if (v > 0) new Thread(new Runnable() { @Override public void run() {
+                        int[] cc = fetchQualityCaps();
+                        int w0 = cc[3] > 0 ? cc[3] : streamW;
+                        int f0 = cc[4] > 0 ? cc[4] : streamFps;
+                        int k0 = cc[5] > 0 ? cc[5] : 30000;
+                        if (act0.endsWith("-w")) postQualityManual(v, f0, k0, "分辨率 " + v);
+                        else if (act0.endsWith("-f")) postQualityManual(w0, v, k0, "帧率 " + v);
+                        else postQualityManual(w0, f0, v, "码率 " + (v / 1000) + "M");
+                    } }, "q-test").start();
+                    break;
+                }
+                case "quality-pin": pinQuality = !pinQuality; try { nativePrefs().edit().putBoolean("pinQuality", pinQuality).apply(); } catch (Throwable ignored) { } setHud("原生播放器 · 固定画质选择：" + (pinQuality ? "开（写进电脑配置）" : "关（只在本次生效）")); break;
                 case "zoom-at": {
                     // 自检：以 (zx,zy) 为不动点放大 1.25，看 tx/ty 是否等于公式值
                     float zx = 0, zy = 0;
@@ -2034,60 +2059,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 } }, "auto").start();
                 break;
             }
-            case 3: {   // 分辨率：在当前宽度的上下档之间切
-                new Thread(new Runnable() { @Override public void run() {
-                    int[] c = fetchQualityCaps();
-                    int cur = c[3] > 0 ? c[3] : streamW;
-                    int maxW = c[0] > 0 ? c[0] : 2368;
-                    int[] ladder = {2560, 2432, 2368, 2304, 2048, 1920, 1600, 1440, 1280};
-                    int next = 1600;
-                    for (int i = 0; i < ladder.length; i++) {
-                        if (ladder[i] <= maxW && ladder[i] < cur) { next = ladder[i]; break; }
-                    }
-                    if (cur <= 1280) next = Math.min(2368, maxW);
-                    int f = c[4] > 0 ? c[4] : streamFps;
-                    int k = c[5] > 0 ? c[5] : 30000;
-                    try {
-                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
-                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + next + ",\"fps\":" + f
-                                + ",\"kbps\":" + k + ",\"persist\":true}", false);
-                        setHud("原生播放器 · 分辨率 → " + jNum(r, "width") + "×" + jNum(r, "fps"));
-                    } catch (Throwable e) { setHud("原生播放器 · 改分辨率失败：" + e.getMessage()); }
-                } }, "res").start();
-                break;
-            }
-            case 4: {   // 帧率 60/90 切换
-                new Thread(new Runnable() { @Override public void run() {
-                    int[] c = fetchQualityCaps();
-                    int cur = c[4] > 0 ? c[4] : 90;
-                    int next = cur > 60 ? 60 : Math.min(c[1] > 0 ? c[1] : 90, 90);
-                    int w = c[3] > 0 ? c[3] : streamW;
-                    int k = c[5] > 0 ? c[5] : 30000;
-                    try {
-                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
-                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + next
-                                + ",\"kbps\":" + k + ",\"persist\":true}", false);
-                        setHud("原生播放器 · 帧率 → " + jNum(r, "fps") + "fps");
-                    } catch (Throwable e) { setHud("原生播放器 · 改帧率失败：" + e.getMessage()); }
-                } }, "fps").start();
-                break;
-            }
-            case 5: {   // 码率 20M/50M 切换
-                new Thread(new Runnable() { @Override public void run() {
-                    int[] c = fetchQualityCaps();
-                    int cur = c[5] > 0 ? c[5] : 50000;
-                    int next = cur > 30000 ? 20000 : Math.min(c[2] > 0 ? c[2] : 50000, 50000);
-                    int w = c[3] > 0 ? c[3] : streamW;
-                    int f = c[4] > 0 ? c[4] : 90;
-                    try {
-                        String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
-                        String r = httpPostBody(url, "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
-                                + ",\"kbps\":" + next + ",\"persist\":true}", false);
-                        setHud("原生播放器 · 码率 → " + (jNum(r, "kbps") / 1000) + "M");
-                    } catch (Throwable e) { setHud("原生播放器 · 改码率失败：" + e.getMessage()); }
-                } }, "kbps").start();
-                break;
-            }
+            case 3: pickQualityWidth(); break;
+            case 4: pickQualityFps(); break;
+            case 5: pickQualityKbps(); break;
             case 6: toggleAudio(); break;
             case 7: setHud("原生播放器 · 画面固定「完整」（铺满已按网页版口径删除）"); break;
             case 8: resetZoom(); setHud("原生播放器 · 缩放已复位（1:1）"); break;
@@ -2149,6 +2123,12 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                         ? "开关（点一下保持，适合边瞄准边开火）—— 记得再点一下松开"
                         : "按住（按下开镜、松开结束）"));
                 Log.i(TAG, "gameRight=" + (gameRightToggle ? "toggle" : "hold") + "（只在鼠标捕获模式下生效）");
+                break;
+            }
+            case 19: {
+                pinQuality = !pinQuality;
+                try { nativePrefs().edit().putBoolean("pinQuality", pinQuality).apply(); } catch (Throwable ignored) { }
+                setHud("原生播放器 · 固定画质选择：" + (pinQuality ? "开（手选的档位写进电脑配置，下次打开还生效）" : "关（只在本次生效，不动电脑配置）"));
                 break;
             }
             default: break;
@@ -3733,6 +3713,166 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable ignored) { }
     }
 
+    /** 2026-11-25：容错的 parseInt（别的地方都用 try/catch，这里做个小的）。 */
+    private static int parseIntSafe(String s, int def) {
+        try { return Integer.parseInt(str(s).trim()); } catch (Throwable ignored) { return def; }
+    }
+
+    // =========================================================================
+    // 画质档位选择（2026-11-25 · 照页面 `app/page.mjs:12999` 的三个下拉框）
+    //
+    // 页面档位表（一字不差搬过来）：
+    //   分辨率 20 档 640/800/960/1024/1152/1280/1366/1440/1536/1600/1680/1728/1800/1920/2048/2160/2304/2368/2432/2560
+    //   帧率     30 / 60 / 90 / 120 / 240（需设备支持）
+    //   码率     8 / 12 / 15 / 20 / 30 / 50 / 80 / 100 Mbps（页面带"≈GB/时"估算）
+    //   页面原话："流量只由码率决定；分辨率/帧率改的是清晰度和流畅度，几乎不加减流量"
+    //
+    // 原生原来只有"切到下一档"的循环 —— 用户没法直接点到想要的档（我自己设 1728/60/30M 时就得算循环次数）。
+    // =========================================================================
+    private static final int[] Q_WIDTHS = { 640, 800, 960, 1024, 1152, 1280, 1366, 1440, 1536, 1600, 1680,
+            1728, 1800, 1920, 2048, 2160, 2304, 2368, 2432, 2560 };
+    private static final int[] Q_FPS = { 30, 60, 90, 120, 240 };
+    private static final int[] Q_KBPS = { 8000, 12000, 15000, 20000, 30000, 50000, 80000, 100000 };
+
+    /** 2026-11-25 真机事故修正：页面手选档位**默认不落盘**（「固定这个选择」不勾就不写电脑配置），
+     *  否则一个查看端随手点 1280 就把所有人的配置永久降档。这里同款：`pinQuality` 关（默认）→ persist:false。 */
+    private void postQualityManual(final int w, final int f, final int k, final String why) {
+        setHud("原生播放器 · " + why + "…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String url = joinHttp(base, "/h264-quality") + "?k=" + enc(key);
+                    String body = "{\"client\":\"" + client + "\",\"width\":" + w + ",\"fps\":" + f
+                            + ",\"kbps\":" + k + ",\"auto\":false,\"persist\":" + (pinQuality ? "true" : "false")
+                            + ",\"explicitDown\":true}";   // 用户手选 = 允许下调（服务端 persist-guard 只放行显式降档）
+                    String r = httpPostBody(url, body, false);
+                    int rw = jNum(r, "width"), rf = jNum(r, "fps"), rk = jNum(r, "kbps");
+                    // 2026-11-25（真机踩到）：手选 30fps 后，`maybeRaiseFpsForResolution`（"按像素预算补提帧率"）
+                    // 把 30 当成"自己算错的档"又顶回 60。用户手选必须赢：标记已提过 + 记住这次是用户要的帧率。
+                    fpsRaiseTried = true;
+                    lastAskedFps = rf > 0 ? rf : f;
+                    Log.i(TAG, "手动画质 请求 " + w + "@" + f + "/" + (k / 1000) + "M → 服务端给 "
+                            + rw + "x" + rf + "@" + (rk / 1000) + "M");
+                    setHud("原生播放器 · 已切到 " + rw + " 宽 · " + rf + "fps · " + (rk / 1000) + "M");
+                    // 改完把设置面板重开一次，让里面的"当前档"跟着变
+                    ui.postDelayed(new Runnable() { @Override public void run() { reopenSettingsSafely(); } }, 900);
+                } catch (Throwable e) {
+                    setHud("原生播放器 · 改画质失败：" + e.getMessage());
+                }
+            }
+        }, "quality").start();
+    }
+
+    private void reopenSettingsSafely() {
+        try { if (setOverlay != null) openNativeSettings(); } catch (Throwable ignored) { }
+    }
+
+    /** 通用：竖向滚动单选列表（三个档位选择器共用；20 项要能滚）。 */
+    private void pickList(String title, final String[] labels, final Runnable[] actions) {
+        try {
+            android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            box.setPadding(dp(6), dp(4), dp(6), dp(4));
+            final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                    .setTitle(title).setNegativeButton("取消", null).create();
+            for (int i = 0; i < labels.length; i++) {
+                final Runnable a = actions[i];
+                Button b = new Button(this);
+                b.setText(labels[i]);
+                b.setAllCaps(false);
+                b.setTextSize(13f);
+                b.setTextColor(C_TX);
+                b.setBackground(btnBg(10));
+                try { b.setStateListAnimator(null); } catch (Throwable ignored) { }
+                b.setPadding(dp(8), dp(10), dp(8), dp(10));
+                android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+                b.setLayoutParams(lp);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        try { dlg.dismiss(); } catch (Throwable ignored) { }
+                        try { a.run(); } catch (Throwable e) { Log.w(TAG, "pickList: " + e); }
+                    }
+                });
+                box.addView(b);
+            }
+            android.widget.ScrollView sv = new android.widget.ScrollView(this);
+            sv.addView(box);
+            dlg.setView(sv);
+            dlg.show();
+            try {
+                android.view.Window w = dlg.getWindow();
+                if (w != null) {
+                    android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                    w.setLayout(Math.round(dm.widthPixels * 0.46f), Math.round(dm.heightPixels * 0.78f));
+                }
+            } catch (Throwable ignored) { }
+        } catch (Throwable e) { setHud("原生播放器 · 列表失败：" + e); }
+    }
+
+    private void pickQualityWidth() {
+        new Thread(new Runnable() { @Override public void run() {
+            final int[] c = fetchQualityCaps();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                int maxW = c[0] > 0 ? c[0] : 2560;
+                int cur = c[3] > 0 ? c[3] : streamW;
+                final int f = c[4] > 0 ? c[4] : streamFps;
+                final int k = c[5] > 0 ? c[5] : 30000;
+                java.util.List<String> lb = new java.util.ArrayList<String>();
+                java.util.List<Runnable> ac = new java.util.ArrayList<Runnable>();
+                for (final int wv : Q_WIDTHS) {
+                    if (wv > maxW) continue;
+                    lb.add(wv + " 宽" + (wv == cur ? "　← 当前" : ""));
+                    ac.add(new Runnable() { public void run() { postQualityManual(wv, f, k, "改分辨率到 " + wv); } });
+                }
+                pickList("分辨率（这台电脑上限 " + maxW + "）", lb.toArray(new String[0]), ac.toArray(new Runnable[0]));
+            } });
+        } }, "q-pick-w").start();
+    }
+
+    private void pickQualityFps() {
+        new Thread(new Runnable() { @Override public void run() {
+            final int[] c = fetchQualityCaps();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                int maxF = c[1] > 0 ? c[1] : 120;
+                int cur = c[4] > 0 ? c[4] : streamFps;
+                final int w = c[3] > 0 ? c[3] : streamW;
+                final int k = c[5] > 0 ? c[5] : 30000;
+                java.util.List<String> lb = new java.util.ArrayList<String>();
+                java.util.List<Runnable> ac = new java.util.ArrayList<Runnable>();
+                for (final int fv : Q_FPS) {
+                    if (fv > maxF) continue;
+                    lb.add(fv + " fps" + (fv == 240 ? "（需设备支持）" : "") + (fv == cur ? "　← 当前" : ""));
+                    ac.add(new Runnable() { public void run() { postQualityManual(w, fv, k, "改帧率到 " + fv); } });
+                }
+                pickList("帧率（这台电脑上限 " + maxF + "）", lb.toArray(new String[0]), ac.toArray(new Runnable[0]));
+            } });
+        } }, "q-pick-f").start();
+    }
+
+    private void pickQualityKbps() {
+        new Thread(new Runnable() { @Override public void run() {
+            final int[] c = fetchQualityCaps();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                int maxK = c[2] > 0 ? c[2] : 50000;
+                int cur = c[5] > 0 ? c[5] : 30000;
+                final int w = c[3] > 0 ? c[3] : streamW;
+                final int f = c[4] > 0 ? c[4] : streamFps;
+                java.util.List<String> lb = new java.util.ArrayList<String>();
+                java.util.List<Runnable> ac = new java.util.ArrayList<Runnable>();
+                for (final int kv : Q_KBPS) {
+                    if (kv > maxK) continue;
+                    // 页面同款估算：1 Mbps ≈ 0.45 GB/时
+                    String gb = String.format(java.util.Locale.US, "%.1f", kv / 1000.0 * 0.45);
+                    lb.add((kv / 1000) + " Mbps（≈" + gb + " GB/时）" + (kv == cur ? "　← 当前" : ""));
+                    ac.add(new Runnable() { public void run() { postQualityManual(w, f, kv, "改码率到 " + (kv / 1000) + "M"); } });
+                }
+                pickList("码率（上限 " + (maxK / 1000) + "M；流量只由码率决定）", lb.toArray(new String[0]), ac.toArray(new Runnable[0]));
+            } });
+        } }, "q-pick-k").start();
+    }
     // =========================================================================
     //   #2 右键「按住 / 开关」语义（2026-11-25 完美移植 · 页面 `__paGameMouse.rightMode`）
     //
