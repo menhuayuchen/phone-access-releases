@@ -358,6 +358,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // （页面也是"画面里藏，出了画面交还"）。
         hideSystemPointer();
         loadCursorPrefs();   // 光标样式（页面 p13n 那套）+ 预测开关，都记住
+        // 2026-11-25：按宽推送开关（默认开 = 照页面 `_dispCapW()` 只送"画面能占到的宽"）
+        try { fitWidth = nativePrefs().getBoolean("fitWidth", true); } catch (Throwable ignored) { }
+        // 2026-11-25：控制总闸（页面「控制」按钮 = 只读）记忆
+        try { controlOn = nativePrefs().getBoolean("ctl", true); } catch (Throwable ignored) { }
 
         hud = new TextView(this);
         // 2026-11-24（P1·UI token）：颜色/圆角照页面 CSS（--s1/--tx/--stroke + 10px 圆角）
@@ -471,7 +475,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             @Override public void onClick(View v) { toggleAudio(); }
         }));
         l.addView(makeBarButton("控制", new View.OnClickListener() {
-            @Override public void onClick(View v) { toggleControl(); }
+            @Override public void onClick(View v) { toggleControlOn(); }
         }));
         l.addView(makeBarButton("缩放", new View.OnClickListener() {
             @Override public void onClick(View v) { toggleZoomMode(); }
@@ -511,12 +515,21 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     /** 一段文字 → input 通道。格式必须和网页版 postEvents 完全一致：
-     *  外层 {"t":"in","ev":[...]}，内层 {"t":"text","s":"..."}。发裸文字服务端不认。 */
+     *  外层 {"t":"in","ev":[...]}，内层 {"t":"text","s":"..."}。发裸文字服务端不认。
+     *  2026-11-25：**单个 ASCII 字母/数字/控制符改走真实按键**（游戏只认按键事件），见 vkFromChar。 */
     private void sendTextToPc(String s) {
         if (s == null || s.length() == 0) return;
+        if (!controlOn) { setHud("原生播放器 · 控制已关（只读），文字没有发出去"); return; }
         InputClient ic = inputWs;
         if (ic == null) { setHud("原生播放器 · 输入通道未就绪"); return; }
         try {
+            int vk = vkFromChar(s);
+            if (vk != 0) {
+                sendKey(vk, true);
+                sendKey(vk, false);
+                setHud("原生播放器 · 已发送按键 vk=" + vk);
+                return;
+            }
             String json = "{\"t\":\"in\",\"ev\":[{\"t\":\"text\",\"s\":\"" + jsonEsc(s) + "\"}]}";
             ic.sendInput(json);
             setHud("原生播放器 · 已发送 " + s.length() + " 字");
@@ -578,6 +591,30 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     private volatile boolean controlMouse = false;
     private volatile boolean zoomViewMode = false;
 
+    /**
+     * 2026-11-25（**控制总闸** · 页面的「控制」按钮 = 只读模式）：
+     * 页面里 `state.control=false` 时触摸/鼠标/键盘**一律不注入**，只剩画面可看（"只读"）。
+     * 原生原来的「控制」按钮其实是"鼠标模式"，语义跟页面不是一回事 —— 现在按页面对齐：
+     *   · 这里 = 总闸（false → sendEvJson / sendTextToPc / dispatchKeyEvent 全部不发）
+     *   · 「鼠标模式」（拖动=拖拽窗口）挪进「更多」抽屉
+     * 注意：画面缩放/平移是**本机操作**，不受这个开关限制（AGENTS R6 的口径）。
+     */
+    private volatile boolean controlOn = true;
+
+    private void setControlOn(boolean on, boolean persist) {
+        controlOn = on;
+        if (persist) {
+            try { nativePrefs().edit().putBoolean("ctl", on).apply(); } catch (Throwable ignored) { }
+        }
+        setHud(on ? "原生播放器 · 控制已开（触摸/鼠标/键盘都会发到电脑）"
+                : "原生播放器 · 控制已关（只读：画面照看，触摸/鼠标/键盘都不发到电脑）");
+        Log.i(TAG, "controlOn=" + on);
+        // 关的时候把按着的东西全收干净，别让电脑那头卡着按键
+        if (!on) { try { releaseAllKeys("控制关闭"); } catch (Throwable ignored) { } }
+    }
+
+    private void toggleControlOn() { setControlOn(!controlOn, true); }
+
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     // ---- 2026-11-19（用户：按画面自行调整按钮比例，特别是小窗模式）----
@@ -596,6 +633,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             if (root == null) return;
             int w = root.getWidth(), h = root.getHeight();
             if (w < 2 || h < 2) return;
+            rootW = w; rootH = h;                 // displayCapW() 的基准（见字段注释）
             if (w == lastUiW && h == lastUiH) return;
             lastUiW = w; lastUiH = h;
             float d = getResources().getDisplayMetrics().density;
@@ -697,6 +735,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         g.addView(makeSheetBtn("设置", new Runnable() { public void run() { openNativeSettings(); } }));
         // 2026-11-24：外接鼠标的"游戏/指针锁定"开关（等价网页版「更多 → 鼠标捕获」）
         g.addView(makeSheetBtn("鼠标捕获", new Runnable() { public void run() { toggleMouseCapture(); closeSheet(); } }));
+        // 2026-11-25：老的「控制」按钮其实语义是"鼠标模式（拖动=拖拽窗口）"—— 总闸已按页面对齐到工具排，
+        // 这个策略开关挪进抽屉，避免两个"控制"打架。
+        g.addView(makeSheetBtn("鼠标模式", new Runnable() { public void run() { toggleControl(); closeSheet(); } }));
         // 2026-11-24：光标显示（真光标 / 圆点）一键切换 —— 用户要对比页面那两种样式，不用进两层设置
         g.addView(makeSheetBtn("光标", new Runnable() { public void run() {
             setCursorMode("dot".equals(curMode) ? "real" : "dot");
@@ -709,6 +750,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         // 2026-11-19（移植补齐）：网页端有的「来源选择」「键盘快捷键」原生也要有
         g.addView(makeSheetBtn("来源", new Runnable() { public void run() { showSourcesDialog(); } }));
         g.addView(makeSheetBtn("快捷键", new Runnable() { public void run() { showKeysDialog(); } }));
+        // 2026-11-25（完美移植）：网页版底部「输入」条 —— 中文/整段文字打到电脑（走 {"t":"text"}）
+        g.addView(makeSheetBtn("输入文字", new Runnable() { public void run() { closeSheet(); openKeyboard(); } }));
         g.addView(makeSheetBtn("粘贴到电脑", new Runnable() { public void run() { pushClipboardToPc(); } }));
         g.addView(makeSheetBtn("取电脑剪贴板", new Runnable() { public void run() { pullClipboardFromPc(); } }));
         // 第四行
@@ -940,6 +983,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             out[3] = jNum(r, "width");
             out[4] = jNum(r, "fps");
             out[5] = jNum(r, "kbps");
+            lastQualityJson = r == null ? "" : r;
+            // 2026-11-25（与页面同口径）：把桌面**宽高比**学下来 —— /h264-quality 的 width/height 就是
+            // 当前流的宽高，比例与采集区域一致（页面 `PA_STREAM_ASPECT` 也是这么学的）。
+            // displayCapW() 用它算"画面在屏上实际能占多宽"。
+            try {
+                int aw = jNum(r, "width"), ah = jNum(r, "height");
+                if (aw > 0 && ah > 0) deskAspect = (float) aw / (float) ah;
+            } catch (Throwable ignored) { }
         } catch (Throwable e) {
             Log.w(TAG, "fetchQualityCaps: " + e);
         }
@@ -1194,7 +1245,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                                     "光标形状：" + shapeName(dotShape) + "（点一下换一种）",
                                     "光标大小：" + dotSize + "（6~24，点一下 +2）",
                                     "光标预测：" + (predOn ? "开" : "关（默认）"),
-                                    dotCustomImg != null ? "重新导入自定义光标图片" : "导入自定义光标图片"};
+                                    dotCustomImg != null ? "重新导入自定义光标图片" : "导入自定义光标图片",
+                                    // 2026-11-25：按宽推送（照网页版 `_dispCapW()`；关掉 = 按面板宽要）
+                                    "按宽送流：" + (fitWidth ? "开（只送 " + displayCapW() + " 宽）" : "关（按面板宽）")};
                             android.widget.LinearLayout list = new android.widget.LinearLayout(NativePlayerActivity.this);
                             list.setOrientation(android.widget.LinearLayout.VERTICAL);
                             for (int i = 0; i < labels.length; i++) {
@@ -1320,6 +1373,48 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     break;
                 }
                 case "zoom-2": viewScale = 2f; viewTx = 0; viewTy = 0; applyZoom(); setHud("缩放 2.0×（测试）"); break;
+                case "fit-width": onSettingsPick(17); break;   // 按宽送流开关（A/B 用）
+                // 2026-11-25（键盘/文字自检）：一条走按键通道（单 ASCII），一条走 text 通道（中文）。
+                // 判据看 C:\Program Files\PhoneAccessInput\input.log：应出现 {"t":"key","vk":65,..} 与 {"t":"text","s":"你好"}
+                case "text-test":
+                    sendTextToPc("a");
+                    sendTextToPc("你好");
+                    break;
+                case "key-test":
+                    Log.i(TAG, "key-test: 直接发 A down/up（vk=65）");
+                    sendKey(0x41, true); sendKey(0x41, false);
+                    break;
+                case "control-off": setControlOn(false, true); break;
+                case "control-on": setControlOn(true, true); break;
+                case "control-toggle": toggleControlOn(); break;
+                // 2026-11-25（按宽推送自检）：把"面板 / 窗口 / 桌面比例 / 可显示宽 / 预算 / 最终请求"一次打全
+                case "quality-state": {
+                    int pw = 0, ph = 0;
+                    try {
+                        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                        android.view.WindowManager wm = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+                        if (wm != null) {
+                            try { wm.getDefaultDisplay().getRealMetrics(dm); } catch (Throwable e) { wm.getDefaultDisplay().getMetrics(dm); }
+                            pw = Math.max(dm.widthPixels, dm.heightPixels);
+                            ph = Math.min(dm.widthPixels, dm.heightPixels);
+                        }
+                    } catch (Throwable ignored) { }
+                    int dcw = displayCapW();
+                    int base = (fitWidth && dcw > 0 && dcw < pw) ? dcw : pw;
+                    int[] tier = chooseAutoTier(base);
+                    int th = estStreamH(tier[0]);
+                    Log.i(TAG, "quality-state fitWidth=" + fitWidth + " panel=" + pw + "x" + ph
+                            + " root=" + rootW + "x" + rootH
+                            + " aspect=" + String.format(java.util.Locale.US, "%.3f", deskAspect)
+                            + " displayCapW=" + dcw + " budget=" + (pixBudget() / 1000000L) + "Msps"
+                            + " panelMaxHz=" + panelMaxHz() + " targetFps=" + targetFpsOf(lastQualityJson)
+                            + " → 请求 " + tier[0] + "x" + th + "@" + tier[1]
+                            + "（" + ((long) tier[0] * th * tier[1] / 1000000L) + " Mpix/s）"
+                            + " 当前流 " + streamW + "x" + streamH + "@" + streamFps
+                            + " surf=" + (surfaceView == null ? 0 : surfaceView.getWidth())
+                            + "x" + (surfaceView == null ? 0 : surfaceView.getHeight()));
+                    break;
+                }
                 case "cursor-img-clear":
                     try { java.io.File f = cursorImgFile(); if (f.exists()) f.delete(); } catch (Throwable ignored) { }
                     dotCustomImg = null;
@@ -1488,6 +1583,20 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 break;
             }
             case 16: pickCursorImage(); break;
+            // 2026-11-25：按宽送流开关（改完直接重连一次让它生效；可随时切回"按面板宽"）
+            case 17: {
+                fitWidth = !fitWidth;
+                try { nativePrefs().edit().putBoolean("fitWidth", fitWidth).apply(); } catch (Throwable ignored) { }
+                setHud("原生播放器 · 按宽送流：" + (fitWidth ? "开（只送画面能占到的 " + displayCapW() + " 宽）"
+                        : "关（按面板宽要，缩放看细节更清楚但多送 30%+）"));
+                Log.i(TAG, "fitWidth=" + fitWidth + " displayCapW=" + displayCapW()
+                        + " panel=" + Math.max(rootW, rootH) + " root=" + rootW + "x" + rootH
+                        + " aspect=" + deskAspect);
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() { reconnectNow(); }
+                }, 600);
+                break;
+            }
             default: break;
         }
     }
@@ -1717,6 +1826,14 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         fillMode = !fillMode;
         try { if (surfaceView != null) surfaceView.setFillMode(fillMode); } catch (Throwable ignored) { }
         setHud("原生播放器 · " + (fillMode ? "铺满（裁边）" : "完整（留黑边）"));
+        // 2026-11-25：铺满时"可显示宽度"变成窗口宽（见 displayCapW），所以要让服务端按新宽度出流 ——
+        // 只在按宽送流开着时才重连（关着时宽度本来就固定按面板，跟显示模式无关）。
+        if (fitWidth) {
+            Log.i(TAG, "显示模式=" + (fillMode ? "铺满" : "完整") + " → 可显示宽 " + displayCapW() + "，重连让服务端按新宽度出流");
+            ui.postDelayed(new Runnable() {
+                @Override public void run() { reconnectNow(); }
+            }, 600);
+        }
     }
 
     private Button makeBarButton(String text, View.OnClickListener cb) {
@@ -1822,7 +1939,10 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         capW = cw;
         capH = ch;
         if (ch > 0) {
-            Log.i(TAG, "采集坐标系 " + cw + "x" + ch + "（流 " + sw + "x" + sh + "）");
+            // 采集坐标系的比例 = 桌面比例（displayCapW 用它算"画面能占多宽"）
+            deskAspect = (float) cw / (float) ch;
+            Log.i(TAG, "采集坐标系 " + cw + "x" + ch + "（流 " + sw + "x" + sh + "，桌面比例 "
+                    + String.format(java.util.Locale.US, "%.3f", deskAspect) + "）");
         }
     }
 
@@ -1994,6 +2114,27 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     /** 测试口 --es noPerfHints 1：不下发解码器性能提示（A/B 用） */
     private volatile boolean noPerfHints = false;
 
+    // =========================================================================
+    //   2026-11-25（**按宽推送** · 照抄网页版 `_dispCapW()`）
+    //
+    // 面板物理宽 ≠ 该送多宽的流。桌面 16:10 在 1080 高的屏上 contain 之后，
+    // 画面只占 1080×1.6 = 1728 宽，剩下 626px 全是黑边；按面板宽 2354 去要，
+    // 那 626px 会被缩掉（实测：原生 `sz=2354x1470` 而 `surf=1729x1080` → 多编多解 36%，
+    // 像素率 311 vs 168 Mpix/s，后者在同一台机上够跑 120fps）。
+    //
+    // 页面的算法（`app/page.mjs:1797 _dispCapW()`）：
+    //   pw = 可视宽(物理) = visualViewport.width × dpr；ph = 可视高(物理)
+    //   w = min(pw, round(ph × 桌面比例))  →  round8 → 下限 1280 → 不能超 pw → 下限 640
+    // 原生这边的 pw/ph 用**根视图**尺寸（横屏挖孔会把窗口左边裁掉 116px，面板宽 2354 里
+    // 这 116px 本来就用不到）；桌面比例从 /h264-quality 回包的 width/height 学（页面同款，不写死）。
+    //
+    // `fitWidth=false` 可一键回到"按面板宽要"（缩放看细节时更大更清楚，代价是多送 36%）。
+    // =========================================================================
+    private volatile boolean fitWidth = true;
+    private volatile float deskAspect = 0f;          // 桌面宽高比（0 = 还没学到，按 1.6 保守）
+    private volatile int rootW = 0, rootH = 0;       // 根视图尺寸（物理 px，已排除挖孔）
+    private volatile String lastQualityJson = "";    // 最近一次 /h264-quality 回包（学比例 / 取 target.fps）
+
     private android.content.SharedPreferences nativePrefs() {
         return getSharedPreferences("pa-native", MODE_PRIVATE);
     }
@@ -2086,25 +2227,86 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     }
 
     /**
-     * 选档（**分辨率优先**，产品口径）：先保屏幕宽、把帧率降到地板 60；
-     * 连 60 都放不下才按阶梯降宽度（这时掉的是清晰度，但保住了流畅）。
+     * 2026-11-25（**照抄网页版 `_dispCapW()`**）：画面在这块屏上**实际能占多少像素宽**。
+     *
+     * 面板 2354 宽不等于该送 2354：16:10 的桌面在 1080 高的屏上 contain 后只占 1728，
+     * 剩下 626px 是黑边（实测：原生 `sz=2354x1470` vs `surf=1729x1080` → 多编多解 36%）。
+     * 取整与夹取**完全照页面的规则**：8 的倍数 → 下限 1280 → 不超 pw → 下限 640。
+     * 基准用**根视图**宽高（横屏挖孔把窗口左边裁掉 116px，那部分面板宽也用不到），
+     * 与页面用 visualViewport 同口径；拿不到就退回面板物理尺寸。
+     *
+     * @return 0 = 算不出来（调用方沿用面板宽）
+     */
+    private int displayCapW() {
+        int pw = rootW, ph = rootH;
+        if (pw <= 0 || ph <= 0) {
+            try {
+                android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                android.view.WindowManager wm = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
+                if (wm != null) {
+                    try { wm.getDefaultDisplay().getRealMetrics(dm); } catch (Throwable e) { wm.getDefaultDisplay().getMetrics(dm); }
+                    pw = Math.max(dm.widthPixels, dm.heightPixels);
+                    ph = Math.min(dm.widthPixels, dm.heightPixels);
+                }
+            } catch (Throwable ignored) { }
+        }
+        if (pw <= 0 || ph <= 0) return 0;
+        // 2026-11-25：**铺满（cover）时不能用桌面比例收窄** —— 那时画面按宽度铺满窗口、
+        // 高度被裁掉，可显示的宽就是窗口宽（页面没有这种模式，所以 `_dispCapW()` 里没有这一支）。
+        if (fillMode) return (pw / 8) * 8;
+        float asp = (deskAspect > 0.5f && deskAspect < 4f) ? deskAspect : 1.6f;
+        int w = Math.round(Math.min(pw, ph * asp));
+        w = Math.round(w / 8f) * 8;                 // 页面同款：8 的倍数
+        if (w < 1280) w = 1280;
+        if (pw > 0 && w > pw) w = (pw / 8) * 8;     // 下限也不能超过可用宽
+        if (w < 640) w = 640;
+        return w;
+    }
+
+    /**
+     * 2026-11-25（照页面 `capF = min(caps.maxFps, target.fps)` 的口径）：
+     * 自动档请求的帧率不得越过**配置目标**（本机配置 90）—— 否则每次连上都会白提一次
+     * "预算内可 120fps"，服务端再夹回 90，日志里看着像没生效。
+     */
+    private int targetFpsOf(String r) {
+        if (r == null || r.length() == 0) return 0;
+        try {
+            int t = r.indexOf("\"target\"");
+            if (t < 0) return 0;
+            int f = r.indexOf("\"fps\"", t);
+            if (f < 0) return 0;
+            int c = r.indexOf(':', f);
+            if (c < 0) return 0;
+            int j = c + 1;
+            while (j < r.length() && !Character.isDigit(r.charAt(j))) j++;
+            int st = j;
+            while (j < r.length() && Character.isDigit(r.charAt(j))) j++;
+            if (j <= st) return 0;
+            return Integer.parseInt(r.substring(st, j));
+        } catch (Throwable e) { return 0; }
+    }
+
+    /**
+     * 选档（**分辨率优先**，产品口径）：先保"画面能占到的宽"（= displayCapW()，见字段注释），
+     * 把帧率降到地板 60；连 60 都放不下才按阶梯降宽度（这时掉的是清晰度，但保住了流畅）。
+     * @param usableW 本机画面能占到的最大宽度（fitWidth 关时就是面板长边）
      * @return {宽, 帧率}
      */
-    private int[] chooseAutoTier(int screenW) {
+    private int[] chooseAutoTier(int usableW) {
         int maxF = tierFpsForHz(panelMaxHz());
         if (maxFpsCap > 0 && maxF > maxFpsCap) maxF = maxFpsCap;
         if (maxF < 30) maxF = 30;
         long budget = pixBudget();
-        // ① 保屏幕宽，帧率从高往低试到 60
-        int hW = estStreamH(screenW);
+        // ① 保"可显示宽"，帧率从高往低试到 60
+        int hW = estStreamH(usableW);
         for (int i = FPS_STEPS.length - 1; i >= 0; i--) {
             int f = FPS_STEPS[i];
             if (f > maxF || f < 60) continue;
-            if ((long) screenW * hW * f <= budget) return new int[] { screenW, f };
+            if ((long) usableW * hW * f <= budget) return new int[] { usableW, f };
         }
         // ② 60fps 都放不下 → 按阶梯降宽
         for (int w : WIDTH_LADDER) {
-            if (w >= screenW) continue;
+            if (w >= usableW) continue;
             int h = estStreamH(w);
             for (int i = FPS_STEPS.length - 1; i >= 0; i--) {
                 int f = FPS_STEPS[i];
@@ -2132,6 +2334,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             int hzTier = tierFpsForHz(panelMaxHz());
             if (hzTier > 0 && want > hzTier) want = hzTier;      // 面板跑不了那么多
             if (maxFpsCap > 0 && want > maxFpsCap) want = maxFpsCap;
+            // 2026-11-25：也不越过配置目标帧率（否则每次都白提一次、服务端再夹回来）
+            try {
+                int tFps = targetFpsOf(lastQualityJson);
+                if (tFps > 0 && want > tFps) want = tFps;
+            } catch (Throwable ignored) { }
             if (want <= 0 || Math.abs(want - streamFps) <= 2) return;   // 已经匹配
             fpsRaiseTried = true;
             final int f = want;
@@ -2183,14 +2390,28 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 }
             } catch (Throwable ignored) { }
             if (sw < 200) return out;
+            // 2026-11-25（按宽推送）：**请求宽 = 画面在屏上实际能占的宽**，不是面板宽。
+            // 页面是同一套（`_dispCapW()`）；关掉可回滚到"按面板宽要"（缩放看细节更清楚，但多送 36%）。
+            int baseW = sw;
+            if (fitWidth) {
+                int capw = displayCapW();
+                if (capw > 0 && capw < baseW) {
+                    baseW = capw;
+                    Log.i(TAG, "按宽推送：请求 " + sw + " → " + baseW + "（窗口 " + rootW + "x" + rootH
+                            + " + 桌面比例 " + String.format(java.util.Locale.US, "%.3f", deskAspect > 0 ? deskAspect : 1.6f)
+                            + " → 画面只占 " + baseW + " 宽，其余是黑边）");
+                }
+            }
             // 2026-11-23（设备自检 · 规则照网页版）：档位由「这台设备的解码预算」+「面板帧率档」共同决定，
             // 分辨率优先（先保屏幕宽、帧率降到底线 60；连 60 都放不下才按阶梯降宽）。见 chooseAutoTier()。
-            int[] tier = chooseAutoTier(sw);
+            int[] tier = chooseAutoTier(baseW);
             int fps = tier[1];
             int wantW = tier[0];
             if (cap[1] > 0 && fps > cap[1]) fps = cap[1];                  // 服务端上限
-            if (wantW != sw) {
-                Log.i(TAG, "解码预算不足 → 主动降宽请求 " + sw + " → " + wantW + "（预算 "
+            int tFps = targetFpsOf(lastQualityJson);                       // 配置目标（页面 capF 同口径）
+            if (tFps > 0 && fps > tFps) fps = tFps;
+            if (wantW != baseW) {
+                Log.i(TAG, "解码预算不足 → 主动降宽请求 " + baseW + " → " + wantW + "（预算 "
                         + (pixBudget() / 1000000L) + " Mpix/s）");
             }
             return postAutoQuality(wantW, fps);
@@ -2213,6 +2434,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             int[] cap = fetchQualityCaps();     // [maxWidth, maxFps, maxKbps, curW, curF, curK]
             int hz = panelMaxHz();
             if (cap[1] > 0 && fps > cap[1]) fps = cap[1];
+            // 2026-11-25（页面 `capF` 同口径）：不越过配置目标帧率（本机 90）—— 越过也只是被服务端夹回来。
+            int tFps = targetFpsOf(lastQualityJson);
+            if (tFps > 0 && fps > tFps) fps = tFps;
             // 2026-11-23（唯一的收口）：**任何**自动请求都不许超这台设备的解码像素预算。
             // 放在这里是因为踩过一次：首次请求被"非主人"回绝后，实际到的是网页版那档 1728x1080，
             // 补提逻辑按 1728x1080 算"能给 120"，但请求宽度用的是屏幕 2354 → 变成 2354x1470@120
@@ -2447,6 +2671,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     .putBoolean("wants", !explicitExit)
                     .apply();
         } catch (Throwable ignored) { }
+        // 2026-11-25（硬件键盘）：切后台必须把按着的键全部补 up —— 否则电脑上一直卡着 Ctrl/Shift。
+        try { releaseAllKeys("onPause"); } catch (Throwable ignored) { }
         // 2026-11-24（外接鼠标）：切后台必须把捕获和"按住的键"都收干净 ——
         // 否则远端会留下一只**按住不放**的鼠标键（用户的电脑就点不了东西了）。
         try {
@@ -2784,6 +3010,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     private String moveJson(float vx, float vy) {
         int cx = mapX(vx), cy = mapY(vy);
+        // 2026-11-25（控制总闸）：只读模式下连"本地落位"都不做 —— 电脑没动，画面上就不该动。
+        if (controlOn) curLocalPlace(cx, cy, vx, vy);
         // 2026-11-24（光标显示）：**每一条下发的 move 都顺带做一次本地落位**。
         // 这就是页面 `window.__paCurLocal(pm.x, pm.y)` 的调用点 —— 页面在触摸/外接鼠标两条路上
         // 都是"发 move 的同时立刻把光标画到那儿"，原生原来只等 /ws-exp 回传，所以光标永远慢半拍、
@@ -2947,6 +3175,174 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             try { Log.w(TAG, "pointerCapture 失败: " + t); } catch (Throwable ignored) { }
             setHud("原生播放器 · 这台设备不支持鼠标捕获");
         }
+    }
+
+    // =========================================================================
+    //   2026-11-25（**完美移植**：硬件键盘 + 文字输入）—— 网页版有、原生原来一条都没有
+    //
+    // 页面那条路：`MainActivity.dispatchKeyEvent`（Android 键 → DOM code/key）→ 页面
+    //   `keydown/keyup` → `{t:'key', vk, down}`；中文走「输入」条 → `{t:'text', s}`
+    //   （input.exe 用 KEYEVENTF_UNICODE 直接敲字符）。原生这两条都缺：
+    //   接上键盘只能看到电脑毫无反应、也没法把一段中文打到电脑上。
+    //
+    // 必须守住的三点（与页面注释同源，都是踩过的坑）：
+    //   ① 修饰键 down/up 必须成对 —— 少了 up 电脑上会卡住 Ctrl/Shift（粘键），
+    //      表现为「莫名其妙全选 / 快捷键全乱」，用户只会以为电脑坏了；
+    //   ② 长按自动重复要自己转（SendInput 注入的键电脑那边不会自己重复）；
+    //   ③ 切后台/失焦要把按着的键全部补 up。
+    // =========================================================================
+
+    /** Android 物理键 → Windows 虚拟键码（照页面 `VK_BY_CODE` / `vkFromCode` 同一张表）。0 = 不转发。 */
+    private static int vkFromAndroid(int kc) {
+        if (kc >= android.view.KeyEvent.KEYCODE_A && kc <= android.view.KeyEvent.KEYCODE_Z) {
+            return 'A' + (kc - android.view.KeyEvent.KEYCODE_A);
+        }
+        if (kc >= android.view.KeyEvent.KEYCODE_0 && kc <= android.view.KeyEvent.KEYCODE_9) {
+            return '0' + (kc - android.view.KeyEvent.KEYCODE_0);
+        }
+        if (kc >= android.view.KeyEvent.KEYCODE_F1 && kc <= android.view.KeyEvent.KEYCODE_F12) {
+            return 0x70 + (kc - android.view.KeyEvent.KEYCODE_F1);
+        }
+        if (kc >= android.view.KeyEvent.KEYCODE_NUMPAD_0 && kc <= android.view.KeyEvent.KEYCODE_NUMPAD_9) {
+            return 0x60 + (kc - android.view.KeyEvent.KEYCODE_NUMPAD_0);
+        }
+        switch (kc) {
+            case android.view.KeyEvent.KEYCODE_DEL: return 0x08;            // Backspace
+            case android.view.KeyEvent.KEYCODE_TAB: return 0x09;
+            case android.view.KeyEvent.KEYCODE_ENTER: return 0x0D;
+            case android.view.KeyEvent.KEYCODE_NUMPAD_ENTER: return 0x0D;
+            case android.view.KeyEvent.KEYCODE_ESCAPE: return 0x1B;
+            case android.view.KeyEvent.KEYCODE_SPACE: return 0x20;
+            case android.view.KeyEvent.KEYCODE_CAPS_LOCK: return 0x14;
+            case android.view.KeyEvent.KEYCODE_SHIFT_LEFT:
+            case android.view.KeyEvent.KEYCODE_SHIFT_RIGHT: return 0x10;
+            case android.view.KeyEvent.KEYCODE_CTRL_LEFT:
+            case android.view.KeyEvent.KEYCODE_CTRL_RIGHT: return 0x11;
+            case android.view.KeyEvent.KEYCODE_ALT_LEFT:
+            case android.view.KeyEvent.KEYCODE_ALT_RIGHT: return 0x12;
+            case android.view.KeyEvent.KEYCODE_META_LEFT: return 0x5B;
+            case android.view.KeyEvent.KEYCODE_META_RIGHT: return 0x5C;
+            case android.view.KeyEvent.KEYCODE_FORWARD_DEL: return 0x2E;
+            case android.view.KeyEvent.KEYCODE_INSERT: return 0x2D;
+            case android.view.KeyEvent.KEYCODE_MOVE_HOME: return 0x24;
+            case android.view.KeyEvent.KEYCODE_MOVE_END: return 0x23;
+            case android.view.KeyEvent.KEYCODE_PAGE_UP: return 0x21;
+            case android.view.KeyEvent.KEYCODE_PAGE_DOWN: return 0x22;
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT: return 0x25;
+            case android.view.KeyEvent.KEYCODE_DPAD_UP: return 0x26;
+            case android.view.KeyEvent.KEYCODE_DPAD_RIGHT: return 0x27;
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN: return 0x28;
+            case android.view.KeyEvent.KEYCODE_SEMICOLON: return 0xBA;
+            case android.view.KeyEvent.KEYCODE_EQUALS: return 0xBB;
+            case android.view.KeyEvent.KEYCODE_COMMA: return 0xBC;
+            case android.view.KeyEvent.KEYCODE_MINUS: return 0xBD;
+            case android.view.KeyEvent.KEYCODE_PERIOD: return 0xBE;
+            case android.view.KeyEvent.KEYCODE_SLASH: return 0xBF;
+            case android.view.KeyEvent.KEYCODE_GRAVE: return 0xC0;
+            case android.view.KeyEvent.KEYCODE_LEFT_BRACKET: return 0xDB;
+            case android.view.KeyEvent.KEYCODE_BACKSLASH: return 0xDC;
+            case android.view.KeyEvent.KEYCODE_RIGHT_BRACKET: return 0xDD;
+            case android.view.KeyEvent.KEYCODE_APOSTROPHE: return 0xDE;
+            case android.view.KeyEvent.KEYCODE_NUMPAD_ADD: return 0x6B;
+            case android.view.KeyEvent.KEYCODE_NUMPAD_SUBTRACT: return 0x6D;
+            case android.view.KeyEvent.KEYCODE_NUMPAD_MULTIPLY: return 0x6A;
+            case android.view.KeyEvent.KEYCODE_NUMPAD_DIVIDE: return 0x6F;
+            case android.view.KeyEvent.KEYCODE_NUMPAD_DOT: return 0x6E;
+            default: return 0;
+        }
+    }
+
+    // 按着的物理键（keyCode → vk）与"同一个 vk 按了几个"（左右 Shift 共用 0x10，不能提前发 up）
+    private final java.util.Map<Integer, Integer> heldKeyVk = new java.util.HashMap<Integer, Integer>();
+    private final java.util.Map<Integer, Integer> heldVkCount = new java.util.HashMap<Integer, Integer>();
+
+    private void sendKey(int vk, boolean down) {
+        sendEvJson("{\"t\":\"key\",\"vk\":" + vk + ",\"down\":" + (down ? 1 : 0) + "}");
+    }
+
+    /** 切后台/失焦/退出时把按着的键全部补 up（只补 up，绝不补 down）。 */
+    private void releaseAllKeys(String why) {
+        try {
+            if (heldKeyVk.isEmpty()) return;
+            java.util.Set<Integer> vks = new java.util.HashSet<Integer>(heldKeyVk.values());
+            heldKeyVk.clear();
+            heldVkCount.clear();
+            for (Integer vk : vks) if (vk != null) sendKey(vk.intValue(), false);
+            Log.i(TAG, "键盘：补发 " + vks.size() + " 个键的 up（" + why + "）");
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * 硬件键盘直通：外接键盘的每个按键都注入电脑（页面 `keydown/keyup` → `{t:'key'}` 的同一条协议）。
+     * 返回/音量/Home 保留系统语义；自己弹的对话框（AlertDialog）有独立窗口，不会走到这里。
+     */
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent ev) {
+        try {
+            if (ev == null) return super.dispatchKeyEvent(ev);
+            // 2026-11-25（控制总闸）：只读模式下键盘不转发，也不吞键（交给系统）。
+            if (!controlOn) return super.dispatchKeyEvent(ev);
+            int kc = ev.getKeyCode();
+            if (kc == android.view.KeyEvent.KEYCODE_BACK || kc == android.view.KeyEvent.KEYCODE_HOME
+                    || kc == android.view.KeyEvent.KEYCODE_MENU
+                    || kc == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                    || kc == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+                    || kc == android.view.KeyEvent.KEYCODE_VOLUME_MUTE) {
+                return super.dispatchKeyEvent(ev);          // 既有语义：返回/音量交给系统
+            }
+            int vk = vkFromAndroid(kc);
+            if (vk == 0) return super.dispatchKeyEvent(ev);  // 认不出的键也交回系统
+            boolean mod = (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5B || vk == 0x5C);
+            int act = ev.getAction();
+            if (act == android.view.KeyEvent.ACTION_DOWN) {
+                if (ev.getRepeatCount() == 0) {
+                    if (heldKeyVk.containsKey(Integer.valueOf(kc))) return true;   // 已经按着
+                    heldKeyVk.put(Integer.valueOf(kc), Integer.valueOf(vk));
+                    Integer n0 = heldVkCount.get(Integer.valueOf(vk));
+                    int n = (n0 == null ? 0 : n0.intValue()) + 1;
+                    heldVkCount.put(Integer.valueOf(vk), Integer.valueOf(n));
+                    if (n == 1) sendKey(vk, true);
+                } else if (!mod) {
+                    // 长按自动重复：注入的键电脑那边不会自己重复，得自己转过去（修饰键不转）
+                    sendKey(vk, true);
+                }
+                return true;
+            }
+            if (act == android.view.KeyEvent.ACTION_UP) {
+                if (heldKeyVk.remove(Integer.valueOf(kc)) == null) return true;
+                Integer n0 = heldVkCount.get(Integer.valueOf(vk));
+                int n = (n0 == null ? 0 : n0.intValue()) - 1;
+                if (n <= 0) { heldVkCount.remove(Integer.valueOf(vk)); sendKey(vk, false); }
+                else heldVkCount.put(Integer.valueOf(vk), Integer.valueOf(n));
+                return true;
+            }
+            if (act == android.view.KeyEvent.ACTION_MULTIPLE) {
+                String s = ev.getCharacters();
+                if (s != null && s.length() > 0) { sendTextToPc(s); return true; }
+            }
+        } catch (Throwable ignored) { }
+        return super.dispatchKeyEvent(ev);
+    }
+
+    /**
+     * 2026-11-25（页面 `sendText()` 的原样移植）：**单个 ASCII 字母/数字/控制符走真实 keydown+keyup**，
+     * 其余（中文/多字符）走 KEYEVENTF_UNICODE 的 text 通道。
+     * 为什么：游戏（Raw Input / DirectInput）只认按键事件，只发 text 的话游戏里打字/按 WASD 完全没反应
+     * （页面 2026-11-24 踩过同一个坑）。
+     */
+    private static int vkFromChar(String s) {
+        try {
+            if (s == null || s.length() != 1) return 0;
+            char c = s.charAt(0);
+            if (c == '\r' || c == '\n') return 13;
+            if (c == '\t') return 9;
+            if (c == ' ') return 32;
+            if (c == '\b') return 8;
+            if (c == 0x1B) return 27;
+            char u = Character.toUpperCase(c);
+            if (u >= 'A' && u <= 'Z') return u;
+            if (c >= '0' && c <= '9') return c;
+        } catch (Throwable ignored) { }
+        return 0;
     }
 
     // 2026-11-22（P0·真光标同源移植）：订阅 /ws-exp 的 {t:"cur"}，图片与网页版完全一致（含形状切换）。
@@ -3396,6 +3792,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // **键名没引号**，服务端 JSON.parse 直接抛异常（被 catch 吞掉），所以点了没反应。
     // 现在事件体由调用方直接给合法 JSON。
     private void sendEvJson(String evJson) {
+        // 2026-11-25（控制总闸）：关掉「控制」= 只读，一个事件都不许注入（页面 state.control 同款）
+        if (!controlOn) return;
         InputClient c = inputWs;
         if (c == null) return;
         String msg = "{\"t\":\"in\",\"ev\":[" + evJson + "]}";
@@ -3525,7 +3923,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                             + " draw=" + Math.round(drawX) + "," + Math.round(drawY)
                             + " csize=" + Math.round(curSizeW) + "x" + Math.round(curSizeH)
                             + " hxr=" + String.format(java.util.Locale.US, "%.3f", curHxr)
-                            + " pred=" + (predOn ? 1 : 0) + " srvvis=" + (curSrvVisible ? 1 : 0);
+                            + " pred=" + (predOn ? 1 : 0) + " srvvis=" + (curSrvVisible ? 1 : 0)
+                            // 2026-11-25（按宽推送验证一句话）：sz ≈ surf 就说明"送的就是显示的"
+                            + " surf=" + (surfaceView == null ? 0 : surfaceView.getWidth())
+                            + "x" + (surfaceView == null ? 0 : surfaceView.getHeight())
+                            + " fit=" + (fitWidth ? 1 : 0) + " capW=" + displayCapW();
                     Log.i(TAG, String.format(java.util.Locale.US,
                             "stat present=%.1f decode=%.1f drop=%.1f gapmax=%dms jank=%d arrgap=%dms arrjank=%d backlog=%d backlogN=%d ovf=%d budget=%dMsps rebuild=%d freeze=%d sz=%dx%d",
                             d.lastPresentFps, d.lastDecodeFps, d.lastDropFps, d.lastGapMaxMs, d.lastJank,
