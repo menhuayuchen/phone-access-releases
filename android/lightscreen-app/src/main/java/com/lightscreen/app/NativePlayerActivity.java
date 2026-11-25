@@ -1721,6 +1721,30 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     break;
                 }
                 case "zoom-2": viewScale = 2f; viewTx = 0; viewTy = 0; applyZoom(); setHud("缩放 2.0×（测试）"); break;
+                case "mouse-synth": {
+                    // 2026-11-25（自检）：不接鼠标也能验"一次点击只发一次"——
+                    // 先模拟触摸那条（SOURCE_MOUSE 的 ACTION_DOWN，应当只发 move、不发按钮），
+                    // 再模拟通用运动那条（BUTTON_PRESS/RELEASE，应当发 down/up b:0 各一次）。
+                    // 判据看 input.log：整段只应出现 1 条 move + 1 条 down b:0 + 1 条 up b:0。
+                    try {
+                        long t = android.os.SystemClock.uptimeMillis();
+                        MotionEvent d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 600, 500, 0);
+                        d.setSource(android.view.InputDevice.SOURCE_MOUSE);
+                        if (surfaceView != null) surfaceView.dispatchTouchEvent(d);
+                        d.recycle();
+                        MotionEvent p = MotionEvent.obtain(t, t + 10, MotionEvent.ACTION_BUTTON_PRESS, 600, 500, 0);
+                        p.setSource(android.view.InputDevice.SOURCE_MOUSE);
+                        onGenericMotionEvent(p);
+                        p.recycle();
+                        MotionEvent u = MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_BUTTON_RELEASE, 600, 500, 0);
+                        u.setSource(android.view.InputDevice.SOURCE_MOUSE);
+                        onGenericMotionEvent(u);
+                        u.recycle();
+                        setHud("mouse-synth：已注入 触摸DOWN + BUTTON_PRESS/RELEASE（看 input.log 应各 1 条）");
+                        Log.i(TAG, "mouse-synth 完成");
+                    } catch (Throwable e) { Log.w(TAG, "mouse-synth: " + e); }
+                    break;
+                }
                 // 2026-11-25（hover 坐标等价性自检，没鼠标也能验）：`--es hx 600 --es hy 500`
                 // 走的是 hover 那条换算（toViewLocal），日志里给它算出的采集坐标；
                 // 再在同一个屏幕点 `input tap` 一次，两者的 capture 坐标必须一致（= 没有"飞一下"）。
@@ -3200,12 +3224,17 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         final int n = e.getPointerCount();
 
         // 2026-11-24（P1·外接鼠标）：鼠标点击**不能走触摸语义** —— 右键会被翻译成"长按→右键"、
-        // 中键直接丢，而且手指那套"点哪指哪/双击/拖动"对鼠标是错的。这里按设备来源分流：
-        // 位置照发 move（远端光标跟着走），按键只认 getButtonState() 位掩码。
+        // 中键直接丢，而且手指那套"点哪指哪/双击/拖动"对鼠标是错的。这里按设备来源分流。
+        //
+        // 2026-11-25（用户实测「左键又默认按了一下右键」）：**同一次物理点击，Android 会两条路都送**——
+        // 通用运动那条（`dispatchGenericMotionEvent` 的 ACTION_BUTTON_PRESS/RELEASE）和触摸这条
+        // （ACTION_DOWN/UP）。两条都调 handleMouseButtons 就会各发一次，实测 input.log：
+        //     {"t":"down","b":1}   ← 通用运动那条（它按 buttonState 位掩码算，这台机算错了按钮）
+        //     {"t":"down","b":0}   ← 触摸这条（位掩码已被上一条清空，落到"else → 左键"）
+        // 规则：**位置走触摸/悬停，按键身份只认通用运动那条**。触摸这条不再碰按钮。
         try {
             if ((e.getSource() & android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE) {
                 if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) sendEvJson(moveJson(e.getX(), e.getY()));
-                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_UP) handleMouseButtons(e, a == MotionEvent.ACTION_DOWN);
                 return;
             }
         } catch (Throwable ignored) { }
@@ -3459,41 +3488,66 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
      */
     private void handleMouseButtons(MotionEvent ev, boolean press) {
         int st = ev.getButtonState();
+        // 2026-11-25（用户实测「左键又默认按了一下右键」）：
+        //   ① 同一次物理点击原来被"通用运动 + 触摸"两条路各处理一次 → 现在只有通用运动这条调这里；
+        //   ② 按钮身份**优先用 getActionButton()**（它是"这一下具体是哪个键"，位掩码差分在
+        //      state 丢掉前一次按键时会把左键算成右键）；拿不到（这台机可能是恒 0）才退回差分。
+        //   ③ 抬起时**不要先 remove 再交给 onRightButtonPhysical** —— 那样它里面 remove 失败、
+        //      补发的 up 就发不出去 → 电脑上右键卡住（日志里 down b:1 比 up b:1 多 4 次就是这么来的）。
+        int ab = 0;
+        try { ab = ev.getActionButton(); } catch (Throwable ignored) { }
         if (press) {
             int newBits = st & ~mouseBtnState;
             mouseBtnState = st;
             int b;
-            if ((newBits & MotionEvent.BUTTON_SECONDARY) != 0) b = 1;
+            if (ab == MotionEvent.BUTTON_SECONDARY) b = 1;
+            else if (ab == MotionEvent.BUTTON_TERTIARY) b = 2;
+            else if (ab == MotionEvent.BUTTON_PRIMARY) b = 0;
+            else if ((newBits & MotionEvent.BUTTON_SECONDARY) != 0) b = 1;
             else if ((newBits & MotionEvent.BUTTON_TERTIARY) != 0) b = 2;
             else if ((newBits & MotionEvent.BUTTON_PRIMARY) != 0) b = 0;
             else b = 0;
+            btnDiag(press, st, ab, b);
             // 2026-11-25（页面 paGameRightToggle 语义）：右键在**捕获模式 + 开关式**下走"点一下保持"
             if (b == 1) { onRightButtonPhysical(true); return; }
             if (!mouseHeld.contains(Integer.valueOf(b))) {
                 mouseHeld.add(Integer.valueOf(b));
                 sendEvJson("{\"t\":\"down\",\"b\":" + b + "}");
-                Log.i(TAG, "鼠标按下 b=" + b + "（state=" + st + "）");
+                Log.i(TAG, "鼠标按下 b=" + b + "（state=" + st + " ab=" + ab + "）");
             }
         } else {
             mouseBtnState = st;
             int b = -1;
             if (st == 0) {
-                if (!mouseHeld.isEmpty()) b = mouseHeld.remove(mouseHeld.size() - 1).intValue();
+                if (!mouseHeld.isEmpty()) b = mouseHeld.get(mouseHeld.size() - 1).intValue();   // 只看不删
             } else {
                 for (int i = mouseHeld.size() - 1; i >= 0; i--) {
                     int cand = mouseHeld.get(i).intValue();
                     int bit = cand == 1 ? MotionEvent.BUTTON_SECONDARY
                             : cand == 2 ? MotionEvent.BUTTON_TERTIARY : MotionEvent.BUTTON_PRIMARY;
-                    if ((st & bit) == 0) { b = cand; mouseHeld.remove(i); break; }
+                    if ((st & bit) == 0) { b = cand; break; }                                    // 只看不删
                 }
             }
-            // 2026-11-25：右键抬起同样交给开关式那一支（开关式下"物理抬起不影响"，见该函数）
+            btnDiag(press, st, ab, b);
+            // 2026-11-25：右键抬起交给开关式那一支（内部自己 remove + 发 up）
             if (b == 1) { onRightButtonPhysical(false); return; }
             if (b >= 0) {
+                mouseHeld.remove(Integer.valueOf(b));
                 sendEvJson("{\"t\":\"up\",\"b\":" + b + "}");
-                Log.i(TAG, "鼠标抬起 b=" + b + "（state=" + st + "）");
+                Log.i(TAG, "鼠标抬起 b=" + b + "（state=" + st + " ab=" + ab + "）");
             }
         }
+    }
+
+    /** 鼠标按键前 12 次打点：真机上一眼看出"这台机到底把左键报成哪一位"。 */
+    private volatile int btnDiagN = 0;
+    private void btnDiag(boolean press, int st, int ab, int b) {
+        if (btnDiagN >= 12) return;
+        btnDiagN++;
+        try {
+            Log.i(TAG, "mouse-btn #" + btnDiagN + (press ? " 按下" : " 抬起") + " state=" + st + " actionButton=" + ab
+                    + " → b=" + b + "（0=左 1=右 2=中）");
+        } catch (Throwable ignored) { }
     }
 
     // =========================================================================
