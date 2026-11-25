@@ -362,6 +362,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try { fitWidth = nativePrefs().getBoolean("fitWidth", true); } catch (Throwable ignored) { }
         // 2026-11-25：控制总闸（页面「控制」按钮 = 只读）记忆
         try { controlOn = nativePrefs().getBoolean("ctl", true); } catch (Throwable ignored) { }
+        // 2026-11-25：游戏右键语义（页面 paGameRightMode：默认 hold=按住）
+        try { gameRightToggle = "toggle".equals(nativePrefs().getString("gameRight", "hold")); } catch (Throwable ignored) { }
 
         hud = new TextView(this);
         // 2026-11-24（P1·UI token）：颜色/圆角照页面 CSS（--s1/--tx/--stroke + 10px 圆角）
@@ -1247,7 +1249,9 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                                     "光标预测：" + (predOn ? "开" : "关（默认）"),
                                     dotCustomImg != null ? "重新导入自定义光标图片" : "导入自定义光标图片",
                                     // 2026-11-25：按宽推送（照网页版 `_dispCapW()`；关掉 = 按面板宽要）
-                                    "按宽送流：" + (fitWidth ? "开（只送 " + displayCapW() + " 宽）" : "关（按面板宽）")};
+                                    "按宽送流：" + (fitWidth ? "开（只送 " + displayCapW() + " 宽）" : "关（按面板宽）"),
+                                    // 2026-11-25：游戏右键语义（页面 paGameRightMode）
+                                    "游戏右键：" + (gameRightToggle ? "开关（点一下保持）" : "按住（默认）")};
                             android.widget.LinearLayout list = new android.widget.LinearLayout(NativePlayerActivity.this);
                             list.setOrientation(android.widget.LinearLayout.VERTICAL);
                             for (int i = 0; i < labels.length; i++) {
@@ -1282,6 +1286,20 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
 
     /** 2026-11-19：按钮回归入口（adb：--es action xxx）。只由测试参数触发，正常启动不跑。 */
     private void runTestAction(String act) {
+        // 2026-11-25：支持 "--es action a,b,c" 逗号分隔顺序执行（自检常要连着开捕获 + 切模式 + 打事件）
+        try {
+            if (act != null && act.indexOf(',') > 0) {
+                final String[] parts = act.split(",");
+                for (int i = 0; i < parts.length; i++) {
+                    final String one = parts[i].trim();
+                    if (one.length() == 0) continue;
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() { runTestAction(one); }
+                    }, i * 400L);
+                }
+                return;
+            }
+        } catch (Throwable ignored) { }
         Log.i(TAG, "test-action " + act);
         try {
             switch (act) {
@@ -1391,6 +1409,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "audio-stat": Log.i(TAG, "audiostream " + (audio == null ? "no player" : audio.stat())); break;
                 case "audio-skip-test": if (audio != null) audio.testSkip(); break;
                 case "audio-stale-test": if (audio != null) audio.testStale(); break;
+                // 2026-11-25（#2/#3 自检）：捕获模式开关、右键语义、右键物理事件序列
+                case "capture": toggleMouseCapture(); break;
+                case "right-mode": onSettingsPick(18); break;
+                case "right-test":
+                    Log.i(TAG, "right-test：模拟 4 次物理按下（开关式=翻转两次，结束时必须是「松开」）");
+                    for (int i = 0; i < 4; i++) {
+                        onRightButtonPhysical(true);
+                        onRightButtonPhysical(false);
+                        Log.i(TAG, "right-test[" + i + "] gameRightHeld=" + gameRightHeld
+                                + " mode=" + (gameRightToggle ? "toggle" : "hold") + " cap=" + mouseCapture);
+                    }
+                    releaseGameRight("right-test 收尾");
+                    break;
                 // 2026-11-25（按宽推送自检）：把"面板 / 窗口 / 桌面比例 / 可显示宽 / 预算 / 最终请求"一次打全
                 case "quality-state": {
                     int pw = 0, ph = 0;
@@ -1599,6 +1630,15 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 ui.postDelayed(new Runnable() {
                     @Override public void run() { reconnectNow(); }
                 }, 600);
+                break;
+            }
+            case 18: {
+                gameRightToggle = !gameRightToggle;
+                try { nativePrefs().edit().putString("gameRight", gameRightToggle ? "toggle" : "hold").apply(); } catch (Throwable ignored) { }
+                setHud("原生播放器 · 游戏右键：" + (gameRightToggle
+                        ? "开关（点一下保持，适合边瞄准边开火）—— 记得再点一下松开"
+                        : "按住（按下开镜、松开结束）"));
+                Log.i(TAG, "gameRight=" + (gameRightToggle ? "toggle" : "hold") + "（只在鼠标捕获模式下生效）");
                 break;
             }
             default: break;
@@ -2677,6 +2717,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable ignored) { }
         // 2026-11-25（硬件键盘）：切后台必须把按着的键全部补 up —— 否则电脑上一直卡着 Ctrl/Shift。
         try { releaseAllKeys("onPause"); } catch (Throwable ignored) { }
+        // 2026-11-25（游戏右键开关式）：切后台也要把"点一下保持"的右键补 up。
+        try { releaseGameRight("onPause"); } catch (Throwable ignored) { }
         // 2026-11-24（外接鼠标）：切后台必须把捕获和"按住的键"都收干净 ——
         // 否则远端会留下一只**按住不放**的鼠标键（用户的电脑就点不了东西了）。
         try {
@@ -2870,7 +2912,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             }
             touchMode = TM_PENDING;
             sendEvJson(moveJson(touchDownX, touchDownY));   // 点哪指哪：按下就把光标放过去
-            startLongPress();
+            startLongPress(touchDownX, touchDownY);
             return;
         }
         if (a == MotionEvent.ACTION_POINTER_DOWN) {
@@ -2970,22 +3012,41 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         }
     }
 
+    // 2026-11-25（#3 长按进度环 · 页面 `#paRing`）：按住 550ms 才触发右键，这 0.55 秒里原来屏幕上
+    // 什么都没有 → 用户以为没按到就提前松手（页面注释原话）。现在画一圈进度，转满变绿 = 右键已触发。
+    // 尺寸/颜色全照页面 CSS：40dp 圆、2.5dp 描边、底环 rgba(53,214,196,.25)、本体 #35D6C4、完成 #6EE7A0。
+    private static final long PA_LONG_MS = 550;
+    private volatile boolean ringActive = false, ringOk = false;
+    private volatile long ringAt = 0, ringOkAt = 0;
+    private volatile float ringX = 0, ringY = 0;
+
     /** 长按 550ms = 右键（与网页版同一套语义；远控里没有右键等于用不了上下文菜单）。 */
-    private void startLongPress() {
+    private void startLongPress(float vx, float vy) {
         stopLongPress();
+        ringX = ovX(vx);
+        ringY = ovY(vy);
+        ringAt = System.currentTimeMillis();
+        // 控制关着（只读）时不给进度环：页面那边 overlay 是 pointer-events:none，本来就不会有反馈，
+        // 而且这里也不会有右键真的发出去 —— 画个进度环等于骗用户。
+        ringActive = controlOn;
+        ringOk = false; ringOkAt = 0;
         longPressRun = new Runnable() {
             @Override public void run() {
                 if (touchMode != TM_PENDING) return;
                 touchMode = TM_RIGHT;
                 sendEvJson("{\"t\":\"down\",\"b\":1}");
+                ringOk = true;
+                ringOkAt = System.currentTimeMillis();    // 变绿，300ms 后自己消失
             }
         };
-        ui.postDelayed(longPressRun, 550);
+        ui.postDelayed(longPressRun, PA_LONG_MS);
     }
 
     private void stopLongPress() {
         try { if (longPressRun != null) ui.removeCallbacks(longPressRun); } catch (Throwable ignored) { }
         longPressRun = null;
+        // 环：没触发就立刻撤；已经触发过的留给绘制那边 300ms 淡出（页面 stopLongRing 同款）
+        if (ringActive && !ringOk) ringActive = false;
     }
 
     /** 双指：光标固定在两指中点，只累计纵向位移发滚轮（网页版同款，18dp 一格）。 */
@@ -3081,6 +3142,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             else if ((newBits & MotionEvent.BUTTON_TERTIARY) != 0) b = 2;
             else if ((newBits & MotionEvent.BUTTON_PRIMARY) != 0) b = 0;
             else b = 0;
+            // 2026-11-25（页面 paGameRightToggle 语义）：右键在**捕获模式 + 开关式**下走"点一下保持"
+            if (b == 1) { onRightButtonPhysical(true); return; }
             if (!mouseHeld.contains(Integer.valueOf(b))) {
                 mouseHeld.add(Integer.valueOf(b));
                 sendEvJson("{\"t\":\"down\",\"b\":" + b + "}");
@@ -3099,11 +3162,59 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                     if ((st & bit) == 0) { b = cand; mouseHeld.remove(i); break; }
                 }
             }
+            // 2026-11-25：右键抬起同样交给开关式那一支（开关式下"物理抬起不影响"，见该函数）
+            if (b == 1) { onRightButtonPhysical(false); return; }
             if (b >= 0) {
                 sendEvJson("{\"t\":\"up\",\"b\":" + b + "}");
                 Log.i(TAG, "鼠标抬起 b=" + b + "（state=" + st + "）");
             }
         }
+    }
+
+    // =========================================================================
+    //   #2 右键「按住 / 开关」语义（2026-11-25 完美移植 · 页面 `__paGameMouse.rightMode`）
+    //
+    // 背景（页面注释原话）：游戏模式右键原来只有"开关式"（点一下一直按住），那是 2026-11-21 为了
+    // 绕开"系统不投递第二个鼠标键、没法边瞄准边开火"的权宜之计；2026-11-22 改成可选，默认 **hold**
+    // （物理语义：按下开镜、松开结束）。toggle 才能"边瞄准边开火"。
+    // 只在**捕获模式**（游戏/指针锁定）下生效 —— 页面也是只在 paGameOn() 时走这套。
+    // =========================================================================
+    private volatile boolean gameRightToggle = false;   // false=按住（默认）/ true=点一下保持
+    private volatile boolean gameRightHeld = false;     // 开关式下"当前是否按着"
+
+    private void onRightButtonPhysical(boolean down) {
+        if (mouseCapture && gameRightToggle) {
+            if (!down) return;                          // 开关式：物理抬起不影响
+            if (gameRightHeld) {
+                gameRightHeld = false;
+                sendEvJson("{\"t\":\"up\",\"b\":1}");
+            } else {
+                gameRightHeld = true;
+                sendEvJson("{\"t\":\"down\",\"b\":1}");
+            }
+            Log.i(TAG, "右键（开关式）→ " + (gameRightHeld ? "按住" : "松开"));
+            return;
+        }
+        if (down) {
+            if (!mouseHeld.contains(Integer.valueOf(1))) {
+                mouseHeld.add(Integer.valueOf(1));
+                sendEvJson("{\"t\":\"down\",\"b\":1}");
+                Log.i(TAG, "鼠标按下 b=1（按住式）");
+            }
+        } else {
+            if (mouseHeld.remove(Integer.valueOf(1))) {
+                sendEvJson("{\"t\":\"up\",\"b\":1}");
+                Log.i(TAG, "鼠标抬起 b=1（按住式）");
+            }
+        }
+    }
+
+    /** 开关式留下的"按住的右键"必须收干净（切捕获/切后台/退出），否则远端右键一直按着。 */
+    private void releaseGameRight(String why) {
+        if (!gameRightHeld) return;
+        gameRightHeld = false;
+        sendEvJson("{\"t\":\"up\",\"b\":1}");
+        Log.i(TAG, "右键（开关式）补发 up（" + why + "）");
     }
 
     /** 滚轮/悬停/侧键都在这里（Activity 级，因为 SurfaceView 只吃触摸）。 */
@@ -3166,9 +3277,13 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 surfaceView.setFocusableInTouchMode(true);
                 surfaceView.requestFocus();
                 surfaceView.requestPointerCapture();
-                setHud("原生播放器 · 鼠标捕获已开（游戏/3D 用；左键=点，右键=按住，Esc 类功能用「快捷键」）");
+                setHud("原生播放器 · 鼠标捕获已开（游戏/3D 用；左键=点，右键="
+                        + (gameRightToggle ? "开关式（点一下保持）" : "按住（松开即结束）")
+                        + "，Esc 类功能用「快捷键」）");
             } else {
                 try { surfaceView.releasePointerCapture(); } catch (Throwable ignored) { }
+                // 2026-11-25：开关式留下的"按住的右键"也要收，否则远端一直按着右键
+                releaseGameRight("关捕获");
                 mouseHeld.clear();
                 mouseBtnState = 0;
                 setHud("原生播放器 · 鼠标捕获已关（回到触屏语义）");
@@ -3630,8 +3745,28 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             try {
                 if ("dot".equals(curMode)) drawDot(canvas);
                 else drawReal(canvas);
+                drawRing(canvas);      // 长按进度环（页面 #paRing）与光标模式无关，独立画
             } catch (Throwable ignored) { }
             postInvalidateOnAnimation();
+        }
+
+        /** 长按进度环（页面 `#paRing`）：40dp 圆环，550ms 转满，转满变绿、300ms 后消失。 */
+        private void drawRing(Canvas canvas) {
+            if (!ringActive) return;
+            long now = System.currentTimeMillis();
+            if (ringOk && ringOkAt > 0 && now - ringOkAt > 300) { ringActive = false; return; }
+            float d = dpf(40), stroke = dpf(2.5f), r = d / 2f - stroke;
+            float p = Math.min(1f, (now - ringAt) / (float) PA_LONG_MS);
+            if (ringOk) p = 1f;
+            pStroke.setStyle(Paint.Style.STROKE);
+            pStroke.setStrokeWidth(stroke);
+            pStroke.setColor(0x4035D6C4);                     // rgba(53,214,196,.25) 底环
+            canvas.drawCircle(ringX, ringY, r, pStroke);
+            rf.set(ringX - r, ringY - r, ringX + r, ringY + r);
+            pStroke.setColor(ringOk ? 0xFF6EE7A0 : 0xFF35D6C4);  // 完成变绿 #6EE7A0
+            pStroke.setStrokeCap(Paint.Cap.ROUND);
+            canvas.drawArc(rf, -90f, 360f * p, false, pStroke);
+            pStroke.setStrokeCap(Paint.Cap.BUTT);
         }
 
         /** 页面 `#dot`（p13n `styleShapeEl`）的原生版：**本地跟随**手指/鼠标，完全不依赖服务端。 */
