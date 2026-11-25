@@ -197,12 +197,12 @@ const cfgH264 = cfgScreen.h264 || {};
 // 这就是 UU 那种"静止 2.4M ↔ 滚动几十 M"的曲线，而延迟参数（p1/ull/zerolatency）完全不变。
 // 想回老的固定码率：product.config.json → screen.h264.rateControl = "cbr"（不用改代码、不用重打包）。
 const H264_RC = (String(cfgH264.rateControl || 'vbr').toLowerCase() === 'cbr') ? 'cbr' : 'vbr';
-// 2026-11-25【文字清晰度】：默认 CQ 28 → 24。
-// 现场证据（真机截图放大对比同一段桌面图标文字）：笔画边缘色度噪声 sd=33.4、平均 |R−B|=26.9（黄蓝彩边）；
-// 同链路对照 UU 是 sd=14.3 / |R−B|=11.4；两边字芯都是中性白（R−B≈−3）→ "发黄"来自**低码率下的色度量化**，
-// 不是色彩映射。CQ 24 让编码器在同样 maxrate 下把量化收一档（文字这类高频内容最先受益）；
-// 带宽不够时 ABR/maxrate 仍会兜住。想回老行为：product.config.json → screen.h264.cq = 28。
-const H264_CQ = Math.max(10, Math.min(40, Number(cfgH264.cq) || 24));
+// 2026-11-25【回滚 CQ 24 → 28】：白天为治"文字发黄"把默认 CQ 收到 24，用户实测**拖动画面延迟明显变高、
+// 不如之前**（CQ 越低 = 运动帧越大 = 发送队列越容易堆 → 手感变差；手动档 30M 上限下尤其明显）。
+// 结论：**不要用"全局降 CQ"去换文字清晰度** —— 它同时把运动场景的码率抬上去了，和低延迟直接冲突。
+// 文字清晰度改走不涨码率的路子（preset/分辨率，见 docs/待发布改动-2026-11-25.md §7 的"未做"项）。
+// 想再试低 CQ：product.config.json → screen.h264.cq = 24（单机实验，不改进默认）。
+const H264_CQ = Math.max(10, Math.min(40, Number(cfgH264.cq) || 28));
 // 2026-11-20：**新编码后端开关** screen.h264.encoders.mf（默认 false）。
 // 语义：nvenc（自研零拷贝）可用 → 仍用 nvenc（一行都不动）；nvenc 不可用但本开关 true 且
 // bin\mf-dual.exe 在 → 用自研 Media Foundation 编码器起流；再不行 → 现有 ffmpeg 路径。
