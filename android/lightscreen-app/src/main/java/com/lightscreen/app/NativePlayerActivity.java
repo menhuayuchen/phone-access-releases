@@ -210,13 +210,29 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
     // 2026-11-19（触摸语义补全，对齐网页版）：单击/拖动/双击/长按右键/双指滚轮。
     // 原生端原来只有"按下=左键 down、抬起=左键 up"——右键永远用不了、轻微手抖就变成拖拽、
     // 双指滚动完全没有。这三件事在远控里都是"用不了"级别的缺陷。
-    private static final int TM_NONE = 0, TM_PENDING = 1, TM_DRAG = 2, TM_RIGHT = 3, TM_SCROLL = 4, TM_ZOOM = 5, TM_PAN = 6;
+    private static final int TM_NONE = 0, TM_PENDING = 1, TM_DRAG = 2, TM_RIGHT = 3, TM_SCROLL = 4, TM_ZOOM = 5, TM_PAN = 6, TM_ZOOM_SYS = 7;
 
-    // 2026-11-19（三指缩放）：缩放的是**画面视图**（view 的 scale/translation），不动解码器、不动流。
-    // 放大以后触摸落点必须做**逆变换**（mapX/mapY），否则点哪偏哪 —— 网页版 2026-11-06 踩过同一个坑。
+    // 2026-11-25（缩放手势 · 按网页版口径重做）
+    //
+    // 页面（`app/page.mjs:817/865/886/897`）那套的完整口径：
+    //   · 两种模式：`view`（放大手机画面，本机操作）/ `system`（三指＝给电脑发 Ctrl+滚轮）
+    //   · 画面缩放：scale 夹在 **1~5**，以**手心**为锚点（起始下压点对应的内容点钉在当前位置），
+    //     tx/ty 夹到"内容框始终盖住视口"（不能拖出黑边）
+    //   · **＋/－/⟳ 浮条与手势共用同一套数学**（`zoomViewAt` → `viewApplyGesture`），
+    //     页面注释原话："保证两个控制源永远一致"
+    //   · 2026-11-21 用户定的死规矩：**双指只许滚轮**；**缩放别依赖三指**（系统手势会吃事件），
+    //     唯一可靠通道是右侧 ＋/－/⟳ 浮条 —— 所以浮条是必须的，不是装饰
+    private static final float MAX_ZOOM = 5f;      // 页面 `viewApplyGesture` 里 Math.min(5, …)
     private volatile float viewScale = 1f, viewTx = 0, viewTy = 0;
     private float zoomStartSpan = 0, zoomStartScale = 1f, zoomStartTx = 0, zoomStartTy = 0;
     private float zoomStartCx = 0, zoomStartCy = 0, panStartTx = 0, panStartTy = 0;
+    /** true=画面缩放（默认，手机口径）/ false=系统缩放（三指＝Ctrl+滚轮） */
+    private volatile boolean zoomViewMode = true;
+    private android.widget.LinearLayout zoomCtl = null;
+    // 系统缩放（三指 → Ctrl+滚轮）的累计器
+    private double sysAcc = 0;
+    private float sysLastSpan = 0;
+    private boolean sysCtrlDown = false;
 
     private void applyZoom() {
         try {
@@ -230,9 +246,119 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable ignored) { }
     }
 
+    /** 平移夹取：画面必须一直盖住视口（页面 `Math.min(0, Math.max(w*(1-k), tx))` 的中心轴等价式）。 */
+    private void clampViewPan() {
+        try {
+            if (surfaceView == null) return;
+            float mx = surfaceView.getWidth() * (viewScale - 1f) / 2f;
+            float my = surfaceView.getHeight() * (viewScale - 1f) / 2f;
+            viewTx = Math.max(-mx, Math.min(mx, viewTx));
+            viewTy = Math.max(-my, Math.min(my, viewTy));
+        } catch (Throwable ignored) { }
+    }
+
+    /**
+     * 以视口点 (cx,cy) 为**不动点**缩放画面 —— 页面 `zoomViewAt()` 的同款：
+     * 手势和 ＋/－ 按钮都走这里，保证"两个控制源一致"（页面注释原话）。
+     */
+    private void zoomViewAt(float cx, float cy, float factor) {
+        try {
+            if (surfaceView == null) return;
+            float s0 = viewScale;
+            float s1 = Math.max(1f, Math.min(MAX_ZOOM, s0 * factor));
+            if (s1 <= 1.0001f) { resetZoom(); return; }          // 缩到底 = 复位（与页面一致）
+            if (Math.abs(s1 - s0) < 0.0005f) return;
+            float px = surfaceView.getWidth() / 2f, py = surfaceView.getHeight() / 2f;
+            // (cx,cy) 下面那个内容点，缩放前后必须还落在 (cx,cy)
+            float kx = (cx - px - viewTx) / s0 + px;
+            float ky = (cy - py - viewTy) / s0 + py;
+            viewScale = s1;
+            viewTx = cx - px - (kx - px) * s1;
+            viewTy = cy - py - (ky - py) * s1;
+            clampViewPan();
+            applyZoom();
+            updateZoomCtl();
+        } catch (Throwable ignored) { }
+    }
+
     private void resetZoom() {
         viewScale = 1f; viewTx = 0; viewTy = 0;
         applyZoom();
+        updateZoomCtl();
+    }
+
+    private void setZoomMode(boolean view, boolean persist) {
+        zoomViewMode = view;
+        if (!view) resetZoom();          // 切到系统缩放时复位画面（页面 `setZoomMode` 同款）
+        if (persist) {
+            try { nativePrefs().edit().putBoolean("zoomView", view).apply(); } catch (Throwable ignored) { }
+        }
+        updateZoomCtl();
+        setHud(view ? "原生播放器 · 画面缩放（只放大手机画面；右侧 ＋/－/⟳）"
+                    : "原生播放器 · 系统缩放（三指＝Ctrl+滚轮给电脑，手机画面不动）");
+    }
+
+    /** 右侧 ＋/－/⟳ 浮条（页面 `#zoomCtl`）：28dp 按钮、半透明、仅在「画面缩放」模式显示。 */
+    private void buildZoomCtl(android.widget.FrameLayout root) {
+        try {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setBackground(pill(0x3812141A, C_STROKE, 16));      // rgba(20,22,26,.22) 的半透明观感
+            box.setPadding(dp(3), dp(3), dp(3), dp(3));
+            box.setAlpha(0.62f);
+            String[] items = { "＋", "－", "⟳" };
+            for (int i = 0; i < items.length; i++) {
+                final int idx = i;
+                Button b = new Button(this);
+                b.setText(items[i]);
+                b.setAllCaps(false);
+                b.setTextSize(15f);
+                b.setTextColor(C_TX);
+                b.setBackground(pill(0x00000000, 0, 14));           // 透明底（浮条本身给底色）
+                try { b.setStateListAnimator(null); } catch (Throwable ignored) { }
+                b.setMinWidth(0); b.setMinimumWidth(0);
+                b.setMinHeight(0); b.setMinimumHeight(0);
+                b.setPadding(0, 0, 0, 0);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(30), dp(30));
+                lp.setMargins(0, dp(2), 0, dp(2));
+                b.setLayoutParams(lp);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        try {
+                            if (surfaceView == null) return;
+                            float cx = surfaceView.getWidth() / 2f, cy = surfaceView.getHeight() / 2f;
+                            if (idx == 0) zoomViewAt(cx, cy, 1.25f);
+                            else if (idx == 1) zoomViewAt(cx, cy, 0.8f);
+                            else resetZoom();
+                            box.setAlpha(0.95f);
+                        } catch (Throwable ignored) { }
+                    }
+                });
+                box.addView(b);
+            }
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+            lp.rightMargin = dp(34);
+            root.addView(box, lp);
+            zoomCtl = box;
+            updateZoomCtl();
+        } catch (Throwable e) { Log.w(TAG, "buildZoomCtl: " + e); }
+    }
+
+    private void updateZoomCtl() {
+        try {
+            if (zoomCtl == null) return;
+            zoomCtl.setVisibility(zoomViewMode ? View.VISIBLE : View.GONE);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 系统缩放结束：必须把 Ctrl 补起来，否则电脑上一直卡着 Ctrl（全选/快捷键全乱）。 */
+    private void sysReleaseCtrl() {
+        if (!sysCtrlDown) return;
+        sysCtrlDown = false;
+        sendEvJson("{\"t\":\"key\",\"vk\":17,\"down\":0}");
+        Log.i(TAG, "系统缩放结束 → Ctrl up");
     }
 
     /** 视图坐标 → 画面内容坐标（把 scale + translation 逆回去）。放大态下所有落点都必须走这里。 */
@@ -362,6 +488,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try { fitWidth = nativePrefs().getBoolean("fitWidth", true); } catch (Throwable ignored) { }
         // 2026-11-25：控制总闸（页面「控制」按钮 = 只读）记忆
         try { controlOn = nativePrefs().getBoolean("ctl", true); } catch (Throwable ignored) { }
+        // 2026-11-25：缩放模式（页面 zoomMode：手机默认 view=画面缩放）
+        try { zoomViewMode = nativePrefs().getBoolean("zoomView", true); } catch (Throwable ignored) { }
         // 2026-11-25：游戏右键语义（页面 paGameRightMode：默认 hold=按住）
         try { gameRightToggle = "toggle".equals(nativePrefs().getString("gameRight", "hold")); } catch (Throwable ignored) { }
         // 2026-11-25：设置面板初始页签（自检用）
@@ -409,6 +537,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         bar.setVisibility(View.GONE);
         hud.setVisibility(View.GONE);
 
+        buildZoomCtl(root);   // 2026-11-25：右侧 ＋/－/⟳ 浮条（与手势共用同一套缩放数学）
         setContentView(root);
         // 2026-11-19：每次窗口尺寸变化都重算（PiP/小窗/分屏/旋转都走这里）
         try {
@@ -579,7 +708,7 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         setHud("原生播放器 · " + (controlMouse ? "鼠标模式（拖动=拖拽）" : "触控模式（点哪指哪）"));
     }
 
-    /** 缩放：已经放大过 → 先复位到 1:1；否则切换"三指缩放"的落点方式（保留原语义）。 */
+    /** 缩放：已经放大过 → 先复位 1:1；否则切「画面缩放 / 系统缩放」（与页面「缩放」菜单同义）。 */
     private void toggleZoomMode() {
         if (viewScale > 1.01f || Math.abs(viewTx) > 1 || Math.abs(viewTy) > 1) {
             resetZoom();
@@ -587,13 +716,11 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             closeSheet();
             return;
         }
-        zoomViewMode = !zoomViewMode;
-        setHud("原生播放器 · 三指缩放：" + (zoomViewMode ? "画面缩放" : "系统缩放") + "（三指捏合放大 / 三指拖动平移）");
+        setZoomMode(!zoomViewMode, true);
     }
 
     private volatile boolean audioToggle = true;
     private volatile boolean controlMouse = false;
-    private volatile boolean zoomViewMode = false;
 
     /**
      * 2026-11-25（**控制总闸** · 页面的「控制」按钮 = 只读模式）：
@@ -1673,6 +1800,19 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
                 case "sheet": openSheet(); break;
                 case "sound": toggleAudio(); break;
                 case "zoom-reset": resetZoom(); break;
+                case "zoom-in": if (surfaceView != null) zoomViewAt(surfaceView.getWidth() / 2f, surfaceView.getHeight() / 2f, 1.25f); Log.i(TAG, "zoom-in → " + viewScale); break;
+                case "zoom-out": if (surfaceView != null) zoomViewAt(surfaceView.getWidth() / 2f, surfaceView.getHeight() / 2f, 0.8f); Log.i(TAG, "zoom-out → " + viewScale); break;
+                case "zoom-mode": setZoomMode(!zoomViewMode, true); break;
+                case "zoom-at": {
+                    // 自检：以 (zx,zy) 为不动点放大 1.25，看 tx/ty 是否等于公式值
+                    float zx = 0, zy = 0;
+                    try { zx = Float.parseFloat(str(getIntent().getStringExtra("zx")).trim()); zy = Float.parseFloat(str(getIntent().getStringExtra("zy")).trim()); } catch (Throwable ignored) { }
+                    zoomViewAt(zx, zy, 1.25f);
+                    Log.i(TAG, "zoom-at (" + zx + "," + zy + ") → scale=" + viewScale + " tx=" + viewTx + " ty=" + viewTy
+                            + " surf=" + (surfaceView == null ? 0 : surfaceView.getWidth()) + "x" + (surfaceView == null ? 0 : surfaceView.getHeight()));
+                    break;
+                }
+                case "zoom-state": Log.i(TAG, "zoom-state scale=" + viewScale + " tx=" + viewTx + " ty=" + viewTy + " mode=" + (zoomViewMode ? "view" : "system") + " surf=" + (surfaceView == null ? 0 : surfaceView.getWidth()) + "x" + (surfaceView == null ? 0 : surfaceView.getHeight())); break;
                 // 2026-11-24（光标显示自检）：adb 直接切模式/形状/大小/预测，不用手点设置面板。
                 case "cursor-real": setCursorMode("real"); setHud("光标显示 → 系统真光标"); break;
                 case "cursor-dot": setCursorMode("dot"); setHud("光标显示 → 圆点（跟手）"); break;
@@ -3068,6 +3208,8 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         try { releaseAllKeys("onPause"); } catch (Throwable ignored) { }
         // 2026-11-25（游戏右键开关式）：切后台也要把"点一下保持"的右键补 up。
         try { releaseGameRight("onPause"); } catch (Throwable ignored) { }
+        // 2026-11-25（系统缩放）：切后台必须松 Ctrl，否则电脑上卡着 Ctrl
+        try { sysReleaseCtrl(); } catch (Throwable ignored) { }
         // 2026-11-24（外接鼠标）：切后台必须把捕获和"按住的键"都收干净 ——
         // 否则远端会留下一只**按住不放**的鼠标键（用户的电脑就点不了东西了）。
         try {
@@ -3240,15 +3382,30 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         } catch (Throwable ignored) { }
 
         // 2026-11-19（三指缩放）：三根手指落下 = 缩放（捏合放大/张开缩小），与网页版一致。
+        // 2026-11-25（按页面口径）：只有「画面缩放」模式才真的缩放画面；「系统缩放」模式下
+        // 三指 = 给电脑发 **Ctrl+滚轮**（页面 `zoomG` 那段：每累计 10% 张开/捏合走一格滚轮）。
         if (a == MotionEvent.ACTION_POINTER_DOWN && n >= 3) {
             stopLongPress();
-            touchMode = TM_ZOOM;
-            zoomStartSpan = spanOfThree(e);
-            zoomStartScale = viewScale;
-            zoomStartTx = viewTx;
-            zoomStartTy = viewTy;
-            zoomStartCx = centroidX(e, 3);
-            zoomStartCy = centroidY(e, 3);
+            if (zoomViewMode) {
+                touchMode = TM_ZOOM;
+                zoomStartSpan = spanOfThree(e);
+                zoomStartScale = viewScale;
+                zoomStartTx = viewTx;
+                zoomStartTy = viewTy;
+                zoomStartCx = centroidX(e, 3);
+                zoomStartCy = centroidY(e, 3);
+            } else {
+                touchMode = TM_ZOOM_SYS;
+                sysAcc = 0;
+                sysLastSpan = spanOfThree(e);
+                if (!sysCtrlDown) {
+                    // 先发 Ctrl down，后面的滚轮才是"缩放"；同时把光标放到手心
+                    sendEvJson("{\"t\":\"key\",\"vk\":17,\"down\":1}");
+                    sysCtrlDown = true;
+                }
+                sendEvJson(moveJson(centroidX(e, 3), centroidY(e, 3)));
+                setHud("原生播放器 · 系统缩放：以手心为中心，张开放大 / 捏合缩小");
+            }
             return;
         }
 
@@ -3275,17 +3432,40 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
         }
         if (a == MotionEvent.ACTION_MOVE) {
             if (touchMode == TM_ZOOM) {
+                // 2026-11-25（照页面 `viewApplyGesture`）：**把起始手心下的那个内容点钉在当前手心**，
+                // 而不是"绕中心缩放 + 平移手心增量" —— 后者手心一动锚点就漂（页面 2026-11-19 踩过）。
                 float span0 = Math.max(1f, zoomStartSpan);
-                float ns = Math.max(1f, Math.min(4f, zoomStartScale * (spanOfThree(e) / span0)));
+                float ns = Math.max(1f, Math.min(MAX_ZOOM, zoomStartScale * (spanOfThree(e) / span0)));
+                float cx = centroidX(e, 3), cy = centroidY(e, 3);
+                float vw = surfaceView == null ? 1 : Math.max(1, surfaceView.getWidth());
+                float vh = surfaceView == null ? 1 : Math.max(1, surfaceView.getHeight());
+                float pvx = vw / 2f, pvy = vh / 2f;
+                float kx = (zoomStartCx - pvx - zoomStartTx) / zoomStartScale + pvx;
+                float ky = (zoomStartCy - pvy - zoomStartTy) / zoomStartScale + pvy;
                 viewScale = ns;
-                // 平移跟着质心走，再按缩放比例钳住，别把画面拖出屏幕
-                float maxTx = (surfaceView == null ? 0 : surfaceView.getWidth()) * (ns - 1f) / 2f;
-                float maxTy = (surfaceView == null ? 0 : surfaceView.getHeight()) * (ns - 1f) / 2f;
-                viewTx = Math.max(-maxTx, Math.min(maxTx, zoomStartTx + (centroidX(e, 3) - zoomStartCx)));
-                viewTy = Math.max(-maxTy, Math.min(maxTy, zoomStartTy + (centroidY(e, 3) - zoomStartCy)));
+                viewTx = cx - pvx - (kx - pvx) * ns;
+                viewTy = cy - pvy - (ky - pvy) * ns;
+                clampViewPan();
                 applyZoom();
-                // 页面同款：捏合时黄点仍跟着手心（showDot(qp.x, qp.y) 在缩放分支里也调了）
-                curShowDotOnly(centroidX(e, 3), centroidY(e, 3));
+                updateZoomCtl();
+                // 页面同款：捏合时黄点仍跟着手心
+                curShowDotOnly(cx, cy);
+                return;
+            }
+            if (touchMode == TM_ZOOM_SYS) {
+                // 页面 `zoomG` 同款：每累计 10% 的张开/捏合走一格滚轮，光标跟着手心
+                float sp = spanOfThree(e);
+                float cx = centroidX(e, 3), cy = centroidY(e, 3);
+                sendEvJson(moveJson(cx, cy));
+                curShowDotOnly(cx, cy);
+                if (sp > 1 && sysLastSpan > 1) sysAcc += Math.log(sp / sysLastSpan);
+                sysLastSpan = sp;
+                final double STEP = 0.10;
+                if (Math.abs(sysAcc) >= STEP) {
+                    int steps = (int) (sysAcc / STEP);
+                    sysAcc -= steps * STEP;
+                    if (steps != 0) sendEvJson("{\"t\":\"wheel\",\"d\":" + steps + "}");
+                }
                 return;
             }
             if (touchMode == TM_PAN) {
@@ -3316,12 +3496,15 @@ public class NativePlayerActivity extends Activity implements SurfaceHolder.Call
             return;
         }
         if (a == MotionEvent.ACTION_POINTER_UP) {
-            if (touchMode == TM_SCROLL || touchMode == TM_ZOOM) touchMode = TM_NONE;
+            if (touchMode == TM_ZOOM || touchMode == TM_ZOOM_SYS) sysReleaseCtrl();
+            if (touchMode == TM_SCROLL || touchMode == TM_ZOOM || touchMode == TM_ZOOM_SYS) touchMode = TM_NONE;
             return;
         }
         if (a == MotionEvent.ACTION_UP) {
             stopLongPress();
-            if (touchMode == TM_ZOOM || touchMode == TM_SCROLL) { touchMode = TM_NONE; return; }
+            if (touchMode == TM_ZOOM || touchMode == TM_SCROLL || touchMode == TM_ZOOM_SYS) {
+                sysReleaseCtrl(); touchMode = TM_NONE; return;
+            }
             if (touchMode == TM_PAN) {
                 // 放大态：真拖动过就只平移（不点），没动过才算点击
                 if (Math.hypot(e.getX() - touchDownX, e.getY() - touchDownY) < dp(10)) {
