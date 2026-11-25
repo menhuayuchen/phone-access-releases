@@ -727,7 +727,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-24.17';
+  const PA_PAGE_VER = '2026-11-25.01';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -3922,10 +3922,12 @@ function hevcRowBind(box) {
         } else if (s.codec === "hevc") {
           msg.textContent = "正在用 HEVC（更省流量、更清晰）";
         } else if (window.__paPcEnc && window.__paPcEnc.hevc === false) {
-          // 2026-11-17：AMD/Intel 机器**没有 HEVC 编码器**（HEVC 只有 NVENC 一条路）。
-          // 以前这里说“本机支持 HEVC，点右边可切回”，用户点了永远失败。
-          msg.textContent = "这台电脑没有可用的 HEVC 编码器（只有 NVIDIA 显卡才能编 HEVC），画面固定用 H.264"
-            + (window.__paPcEnc.mfHw ? "；已启用 AMD/Intel 的硬件编码（Media Foundation）" : "（当前是 CPU 软件编码）");
+          // 2026-11-17：这台电脑编不了 HEVC 时如实说明，别让用户点右边白试。
+          // 2026-11-25：原文写死「只有 NVIDIA 显卡才能编 HEVC」，但 2026-11-24 起 AMD/Intel 也能
+          // 经 Media Foundation 编 HEVC（自研 mf-dual）。走到这里说明**这台机器实测编不出来**，
+          // 所以只说这台机器不行，不替显卡厂商下结论（文案别再把 AMD/Intel 一票否决）。
+          msg.textContent = "这台电脑实测编不了 HEVC（显卡或驱动不支持），画面固定用 H.264"
+            + (window.__paPcEnc.mfHw ? "；已启用显卡的硬件编码（Media Foundation）" : "（当前是 CPU 软件编码）");
           try { btn.disabled = true; btn.style.opacity = '.45'; btn.style.cursor = 'not-allowed'; } catch (e2) { }
         } else if (window.__paHevcSrvWhy) {
           // 2026-11-21：电脑端把"为什么没切成 HEVC"随 init 发过来了（还有别人在看 / 配置固定 H.264 /
@@ -5270,7 +5272,8 @@ async function startH264() {
   // 所以单开一个标记，别去污染 __paNativeEncoder（那个还管 HUD 文案）。
   // 页面据此让 HEVC 走 WS —— 否则会走 RTC，而 WebRTC 不认 H.265，只能退 H.264 低分辨率。
   try { window.__paWsBackend = !!(st && Number(st.wsHevc) === 1); } catch (e) { }
-  // 2026-11-17：电脑侧的编码能力（HEVC 只有 NVENC 一条路；AMD/Intel 只能 H.264 硬件编码）
+  // 2026-11-25：电脑侧的编码能力。注意 hevcAvail 现在**不只看 NVENC**（2026-11-24 起 AMD/Intel
+  // 经 Media Foundation 也能编 HEVC，服务端探针通过才置 1），所以这里只当"电脑说能编"读。
   try {
     window.__paPcEnc = { hevc: !!(st && st.hevcAvail), kind: (st && st.encKind) || '', mfHw: !!(st && st.mfHw) };
   } catch (e) { }
@@ -14861,7 +14864,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-24.17';
+export const PAGE_VER = '2026-11-25.01';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

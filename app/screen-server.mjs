@@ -1368,14 +1368,21 @@ async function deviceAudit() {
       // 以前只有"自研 nvenc 想要"（p.nvenc）才算硬件编码 → 「自研 nvenc 没起来，但 ffmpeg 的
       // h264_nvenc/h264_mf 明明能硬编」的机器（客户 RTX 3070 Ti）被判成"没有可用的硬件编码"，
       // 等级压成 basic（1600 宽/30fps/12M），3070 Ti 白跑、画质白亏。
-      // 判据改成：只要探针**真编出帧**（h264_nvenc 或 h264_mf，都是硬件编码），就算硬件可用。
+      // 判据改成：探针**真编出帧**就算"能编码"。
+      // 2026-11-25【补一个洞·别把"能出帧"当"硬件编码"】：
+      // deviceProbeEncode() 的 mf 分支**不带 -hw_encoding 1**，ffmpeg 会选到系统自带的**软件** MFT
+      // （2026-11-25 实测：不带该参数时 MFT name = 'H264 Encoder MFT'（软件），exit=0；带上才选硬件 MFT）。
+      // 于是纯软编机器（老核显 / 老卡 / 无硬编）也会被判成"硬件编码可用"、抬到 good
+      // （2560 / 240fps / 100M），DEVICE_CAPS[1] 的两档保护（1600@30/12M、1920@60/20M）形同虚设。
+      // 现在只有**真硬件**才抬：nvenc 机器（h264_nvenc 本身是硬编），或 H264_MF_HW
+      // （启动时用 `-hw_encoding 1` 探通过 = 有 AMD VCN / Intel QuickSync 的硬件 MFT）。
       try {
-        const _hwProven = !busy && enc.ok;
+        const _hwProven = !busy && enc.ok && (H264_ENCODER === 'nvenc' || H264_MF_HW);
         if (level === 1 && _hwProven) {
           level = 0;
           const _ni = notes.findIndex(function (n) { return /没有可用的硬件编码/.test(String(n)); });
           if (_ni >= 0) notes.splice(_ni, 1);
-          notes.push('实测硬件编码可用（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : 'h264_mf') + ' 能编出帧）→ 等级按 good 处理');
+          notes.push('实测硬件编码可用（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : 'h264_mf -hw_encoding 1') + ' 能编出帧）→ 等级按 good 处理');
         }
       } catch { }
       // 2026-11-24：顺手探一次 HEVC 真编能力（约 1 秒，异步不阻塞审查结论）
@@ -3215,6 +3222,23 @@ function h264WsHevcCapable() {
     return HEVC_ENC_OK === true;
   } catch { return false; }
 }
+// 2026-11-25【A/I 的 HEVC 只有 mf-dual 能编】：判断"**这一轮**实际能不能编出 HEVC"，
+// 与上面的 h264WsHevcCapable()（回答"这台机器有没有这个能力"）是两件事，别混。
+// 为什么要它：生产 ffmpeg 精简版只有 h264_mf / h264_nvenc / hevc_nvenc，**没有 hevc_mf**；
+// 而 h264EncOnly() 在 codec=hevc 时写死 `-c:v hevc_nvenc`。于是"MF 探针证明能编 HEVC 的 AMD/Intel 机器"
+// 一旦 mf 冷却 10 分钟（或缺 exe / 被开关关掉），ffmpeg 会拿 hevc_nvenc 去起 → 秒退 →
+// 连续 2 次 <2 秒退出 → 清晰模式禁用 60 秒 → 空转整个冷却期（设计上本应回落到 H.264）。
+// 三条可用来源：①自研 nvenc.exe（桌面在 N 卡上）②自研 mf-dual ③ffmpeg 的 hevc_nvenc（同样要求桌面在 N 卡）。
+function h264HevcEncodableNow() {
+  try {
+    if (h264NativeWanted()) return true;
+    if (h264MfWanted()) return true;
+    if (H264_ENCODER !== 'nvenc') return false;            // 没有 NVENC → ffmpeg 也编不了 HEVC（无 hevc_mf）
+    const ad = h264AdapterState();
+    if (ad.known && !ad.nvidiaOwnsDesktop) return false;   // 混合显卡：ffmpeg 的 hevc_nvenc 同样打不开会话
+    return true;
+  } catch { return true; }   // 判断异常时不拦：宁可试一次，也别把 HEVC 直接关掉
+}
 // 2026-11-21：为什么在用这个后端（混合显卡/适配器归因）。排障、用户沟通只看这一条。
 function h264BackendWhy(backend, mfWhy) {
   try {
@@ -4027,6 +4051,16 @@ function h264Start() {
   } catch { }
   // 2026-11-12 HEVC P1：每一次真正起编码器都按"当前请求的 codec"落地。
   if (H264_WANT_CODEC === 'hevc' && !HEVC_AVAIL) H264_WANT_CODEC = 'h264';
+  // 2026-11-25【HEVC 的"这一轮能不能编"兜底】：见 h264HevcEncodableNow() 的注释。
+  // 典型现场：AMD/Intel 机器 MF 探针证明能编 HEVC（HEVC_AVAIL=true）→ 之后 mf-dual 冷却 10 分钟，
+  // ffmpeg 兜底却拿着 hevc_nvenc 起 → 秒退 → 清晰模式空转。这里把 codec 压回 H.264，
+  // 保证"冷却期仍然能看"；mf 恢复后下一次起流会按 HEVC_AVAIL 自动回到 HEVC（不需要人管）。
+  try {
+    if (H264_WANT_CODEC === 'hevc' && !h264HevcEncodableNow()) {
+      H264_WANT_CODEC = 'h264';
+      console.log('h264: [codec] 这一轮没有能编 HEVC 的后端（nvenc/mf 都不可用）→ 压回 H.264，保证画面还在');
+    }
+  } catch { }
   H264_CODEC = H264_WANT_CODEC;
   // 2026-11-23：事件日志挪到**赋值之后** —— 原来记的是上一次的旧 codec，诊断页会误导
   // （曾出现"事件环全是 hevc 启动、/h264-status 却报 h264"的假矛盾）。
