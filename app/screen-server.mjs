@@ -2208,7 +2208,20 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       const apply = (next, why) => {
         const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
         if (v === ABR.kbps) return;
+        const prev = ABR.kbps;
         ABR.kbps = v;
+        // 2026-11-26【死区 · 治低码率下的可见下探】：小幅"抬升"先攒着，攒够 8%（且 ≥400kbps）再重配编码器。
+        // 实测 1600×1000@30 / 8M 档：慢通道每 15 秒 +8% 都会重配一次，12 次采样里有 3 次出现
+        // 12~15% 的短暂下探，节奏与 5600→6000→6333 的抬升一致。**下降一律立即生效**（保流畅），只有"涨"才攒。
+        const applied = Number(ABR.applied) || prev;
+        const isUp = v > prev;
+        const delta = Math.abs(v - applied);
+        const needWrite = (!isUp) || delta >= Math.max(400, applied * 0.08);
+        if (!needWrite) {
+          try { console.log('h264: [abr] ' + why + ' → 目标 ' + v + 'kbps（距上次下发 ' + Math.round(delta) + 'kbps <8%，先攒着不动编码器）'); } catch { }
+          return;
+        }
+        ABR.applied = v;
         // 2026-11-20：mf-dual 不认热更新命令（只认 {"key":1}）→ 别往它 stdin 里灌无效 JSON，
         // 免得 stderr 每次刷一行"忽略控制"。ABR 数值照常记录（/h264-status 的 abr 仍可观测）。
         if (h264.proc.__mf) {
@@ -2389,7 +2402,11 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 原来每 15 秒 +8% 会一路顶到上限 → 一次抖动掉 30% → 再爬，这就是"横跳"本身。
         // 现在 70% 以上只在连续 30 秒（6 个窗口）完全干净时 +5%；以下仍走 15 秒 / +8%。
         const _nearTop = ABR.kbps >= ceiling * 0.7;
-        if (ABR.calm >= (_nearTop ? 6 : 3) && ABR.kbps < ceiling) {
+        // 2026-11-26【低码率放慢】：低码率下 8% 只值几百 kbps，却要重配一次编码器 —— 不划算。
+        // 实测 1600×1000@30 / 8M 档：每次 +8% 都伴随一次可见下探。改成 <12M 时 **+5% / 30 秒**。
+        const _lowRate = ABR.kbps < 12000;
+        const _calmNeed = (_lowRate || _nearTop) ? 6 : 3;
+        if (ABR.calm >= _calmNeed && ABR.kbps < ceiling) {
           // 2026-11-19（收敛 · 修"每两分钟又卡一次"）：别直接冲回上限。
           // 上一次卡顿时的码率记在 ABR.soft（软顶）里，只在它上面**小步试探**（+8%），
           // 3 分钟没再卡才允许忘掉软顶、重新冲上限 —— 这样"偶尔探一下"能保留向上收敛的能力，
@@ -2406,9 +2423,13 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
             else upTo = Math.min(ceiling, Math.max(Math.round(ABR.soft * 1.08), Math.round(ABR.soft) + 800));
           }
           if (ABR.kbps < upTo) {
-            const _gain = _nearTop ? 1.05 : 1.08;
-            const step = Math.max(ABR.kbps * _gain, ABR.kbps + (upTo - ABR.kbps) / (_nearTop ? 6 : 4));
-            apply(Math.min(step, upTo), '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应' + (_nearTop ? '（近上限：慢试探 +5%）' : '')
+            const _gain = (_lowRate || _nearTop) ? 1.05 : 1.08;
+            // 低码率只走纯 +5%（不让"追差距"的大步子把一次抬升变成大跳）
+            const step = _lowRate
+              ? ABR.kbps * 1.05
+              : Math.max(ABR.kbps * _gain, ABR.kbps + (upTo - ABR.kbps) / (_nearTop ? 6 : 4));
+            apply(Math.min(step, upTo), '连续 ' + ABR.calm + ' 个窗口无卡顿，向上自适应'
+              + (_lowRate ? '（低码率：+5%/30 秒）' : (_nearTop ? '（近上限：慢试探 +5%）' : ''))
               + (ABR.soft > 0 ? ('（软顶 ' + upTo + '）') : ''));
             ABR.calm = 0;
           }
