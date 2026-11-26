@@ -2283,6 +2283,9 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       const effGap = Math.max(dGap, cli.level, hardBad ? 2 : (softBad ? 1 : 0));
       // 2026-11-26：这条链路**最近发生过拥塞** → 快恢复走小步（见快恢复那段）。
       // 好链路从来不进这里，所以照样"一次到 0.8×上限"。
+      // 2026-11-26【回滚·台架实测】：曾把门控放宽成"只有硬信号才标记受限"，想让重连后恢复更快；
+      // 但台架 30M 档立刻从 0 丢帧变成 **566 丢帧**（不标记 → 一次跳到 0.8×上限 → 冲过头）。
+      // 结论：**只要链路可能受限，就必须先标记再小步**；恢复速度的代价可以接受，成批丢帧不行。
       try { if (effGap > 0) ABR.limitedAt = now; } catch { }
       const whyCli = (cli.level > 0 ? ('（客户端：5 秒内最大空档 ' + cli.gap + 'ms，≥120ms 的秒数 ' + cli.badSec + '）') : '')
         + ((dDrops || dAudio) ? ('（本窗口丢帧 ' + dDrops + ' / 丢音频块 ' + dAudio + '）') : '');
