@@ -3112,7 +3112,14 @@ let nvencProbePending = false;
 let h264LastHdr = null;
 try {
   const _hf = join(HERE, 'hdr-probe.json');
-  if (fileExists(_hf)) { const _j = JSON.parse(readFileSync(_hf, 'utf8')); if (typeof _j.hdr === 'boolean') h264LastHdr = _j.hdr; }
+  // ⚠ 2026-11-26 审出：没有过期时间 —— 用户把 HDR 关掉后，若探针恰好还没缓存，
+  // 会照着旧值多走一次 `mf-dual --pre`（白花 CPU，SDR 内容还可能被二次转换）。
+  // 10 分钟内才信，过期就当"未知"（探查针）。
+  if (fileExists(_hf)) {
+    const _j = JSON.parse(readFileSync(_hf, 'utf8'));
+    const _age = Date.now() - Number(_j.at || 0);
+    if (typeof _j.hdr === 'boolean' && _age >= 0 && _age < 10 * 60 * 1000) h264LastHdr = _j.hdr;
+  }
 } catch { }
 function h264NvencProbeReset() { nvencProbeCache = { at: 0, info: null, err: '' }; nvencProbeSig = ''; }
 // 2026-11-21【不许阻塞事件循环】：探测**异步**跑。
@@ -3476,7 +3483,12 @@ function h264AdapterJson() {
 // mf 起不来/不出帧时的统一冷却：10 分钟 + 写清原因，然后回落 ffmpeg。
 function h264MfDown(why) {
   try {
-    h264.mfDownUntil = Date.now() + 10 * 60 * 1000;
+    // 2026-11-26【冷却分级】：原来第一次失败就锁 10 分钟 —— 真机实测 mf-dual 跑到 181 秒以 code=-1 退出后，
+    // 用户被扔到 CPU 软编 2560×1600（约 15fps）+ 画面又糊又卡，而且整整 10 分钟不试硬件。
+    // 改成：第 1 次 60 秒、第 2 次 3 分钟、第 3 次起才 10 分钟（瞬时崩溃不该惩罚这么久）。
+    const _n = (h264.mfFailCount | 0) + 1;
+    const _downMs = _n >= 3 ? 10 * 60 * 1000 : (_n === 2 ? 3 * 60 * 1000 : 60 * 1000);
+    h264.mfDownUntil = Date.now() + _downMs;
     h264.mfLastWhy = String(why || '未知原因');
     h264.mfFailCount = (h264.mfFailCount | 0) + 1;
     console.log('h264: [mf] 冷却 10 分钟 → 回落 ffmpeg；原因：' + h264.mfLastWhy);
@@ -4450,6 +4462,18 @@ function h264Start() {
       h264MfDown('spawn 失败: ' + String((e && e.message) || e));
     }
   }
+  // 2026-11-26【软编能力上限·真机实测】：走到这里 = CPU 软件编码（native/mf 都没起来）。
+  // 实测 2560×1600 软编只有 ~15fps、CPU 0.36 核，还会害 ABR 把码率砍到地板（越卡越糊）。
+  // 按能力压到 1600 宽 / ≤30fps（与 DEVICE_CAPS 的 basic 档一致）—— 宁可糊一点，也不要卡成 PPT。
+  try {
+    if (Number(H264_W) > 1600) {
+      const _ar = (Number(H264_H) > 0 && Number(H264_W) > 0) ? (Number(H264_H) / Number(H264_W)) : 0.625;
+      H264_W = 1600;
+      H264_H = Math.max(2, Math.round((1600 * _ar) / 2) * 2);
+      if (Number(H264_FPS) > 30) H264_FPS = 30;
+      try { console.log('h264: [cap] CPU 软编 → 压到 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '（实测 2560 软编 ~15fps）'); } catch { }
+    }
+  } catch { }
   const args = [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
     // 2026-11-11（B2）：-y 是给「两路模式下第二路写命名管道」用的 —— ffmpeg 的 file 协议会把已存在的

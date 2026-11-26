@@ -2332,7 +2332,16 @@ float4 ps_main(VToP i) : SV_Target
                     try
                     {
                         int newGop = Math.Max(2, (int)Math.Round(targetFps * gopSeconds));
-                        if (newGop != gopFrames) { gopFrames = newGop; CodecApiSetGop("hot-fps"); }
+                        if (newGop != gopFrames)
+                        {
+                            gopFrames = newGop;
+                            // 2026-11-26【不要在运行中改 MFT 参数】：真机实测 mf-dual 跑到 181 秒后
+                            // 以 code=-1 退出（服务端据此冷却 10 分钟 → 回落 CPU 软编 2560×1600 = 15fps）。
+                            // 怀疑就是"边流边调 ICodecAPI"引起。改成：只更新帧数，关掉 CodecApi 路径，
+                            // 由主循环按 gopFrames **周期强制 IDR**（这条路径本来就是 GOPSize 不可用时的兜底）。
+                            gopByCodecApi = false;
+                            L("[stdin] GOP 改为周期强制 IDR：" + gopFrames + " 帧（运行中不再改 MFT 参数）");
+                        }
                     }
                     catch { }
                     L("[stdin] 帧率已热改为 " + targetFps + "fps（未重建编码器，GOP=" + gopFrames + " 帧）");
