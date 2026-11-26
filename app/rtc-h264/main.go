@@ -203,7 +203,10 @@ var (
 	// settingEngine 是全局 ICE/端口配置。H264 会话用全局 api（默认 codec 表，保持 1.0.22 行为）；
 	// HEVC 会话在 newHEVCAPI 里用它复制一份，只注册 H265+Opus。
 	settingEngine webrtc.SettingEngine
-	sampleDur     = time.Second / 60
+	// 2026-11-25【C】：本次启动对外广播的公网 IPv4（没传就是空）。
+	// 只用来在"链路取证"日志里判断"对端是不是连的公网候选"，不参与任何媒体逻辑。
+	advertisedPublicIP string
+	sampleDur          = time.Second / 60
 	// packetMTU 与 Pion 内部 outboundMTU 一致（1200，扣掉 12 字节 RTP 头）。
 	packetMTU = uint16(1188)
 
@@ -491,6 +494,55 @@ func newSession(opts offerOpts) (*session, error) {
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		logf("session %s connection=%s", id, st.String())
 		switch st {
+		case webrtc.PeerConnectionStateConnected:
+			// 2026-11-25【C：链路取证】连上之后把"实际选中的候选对"写进日志。
+			// 为什么需要：手机连不上/走了中继时，光看 offer 只能知道"发了哪些候选"，
+			// 不知道"最终用了哪条"。这一行能直接回答"是不是走了公网候选"。
+			go func(sess *session, sid string) {
+				time.Sleep(1200 * time.Millisecond)
+				rep := sess.pc.GetStats()
+				if len(rep) == 0 {
+					logf("session %s 链路取证：stats 为空（这个版本/时刻拿不到）", sid)
+					return
+				}
+				var pair *webrtc.ICECandidatePairStats
+				for _, v := range rep {
+					if p, ok := v.(webrtc.ICECandidatePairStats); ok && p.State == webrtc.StatsICECandidatePairStateSucceeded {
+						cp := p
+						pair = &cp
+						break
+					}
+				}
+				if pair == nil {
+					logf("session %s 链路取证：还没有成功的候选对（可能仍在打洞）", sid)
+					return
+				}
+				var loc, rem *webrtc.ICECandidateStats
+				if v, ok := rep[pair.LocalCandidateID]; ok {
+					if c, ok2 := v.(webrtc.ICECandidateStats); ok2 {
+						cp := c
+						loc = &cp
+					}
+				}
+				if v, ok := rep[pair.RemoteCandidateID]; ok {
+					if c, ok2 := v.(webrtc.ICECandidateStats); ok2 {
+						cp := c
+						rem = &cp
+					}
+				}
+				if loc == nil || rem == nil {
+					logf("session %s 链路取证：候选对里取不到两端地址", sid)
+					return
+				}
+				tag := ""
+				if advertisedPublicIP != "" && rem.IP == advertisedPublicIP {
+					tag = "（走公网候选 ✅ 这就是 UPnP 直连）"
+				} else if advertisedPublicIP != "" {
+					tag = "（没走公网候选，对端=" + rem.IP + "）"
+				}
+				logf("session %s 链路=%s：本地 %v:%v（%v）↔ 对端 %v:%v（%v）%s",
+					sid, pair.State, loc.IP, loc.Port, loc.CandidateType, rem.IP, rem.Port, rem.CandidateType, tag)
+			}(s, id)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			dropSession(id, "pc-"+st.String())
 		case webrtc.PeerConnectionStateDisconnected:
@@ -955,6 +1007,12 @@ func main() {
 	audioAlign := flag.Bool("audio-align", false, "自动把音频压后到与视频同拍（按实测到达差，每会话最多调两步；默认关，配置 rtc264.audioAutoAlign=true 打开）")
 	turnPort := flag.Int("turn-port", 3478, "内置 TURN 的 UDP 端口，0 表示关闭")
 	turnIP := flag.String("turn-ip", "", "覆盖 TURN 中继/监听地址（默认取第一个 tailnet IP）")
+	// 2026-11-25【C：直连兜底】UPnP 映射要求"端口固定"，而 Pion 默认用临时端口，
+	// 映射出来的公网口永远对不上。这两个参数只在上层真的建好映射后才传：
+	//   -ice-port   固定 ICE UDP 端口（0=不固定，行为与以前完全一致）
+	//   -public-ip  把这个公网 IPv4 作为 host 候选一起广播（公网口 = 内网口，1:1 映射）
+	icePort := flag.Int("ice-port", 0, "固定 ICE UDP 端口（0=不固定；配合 UPnP 映射用）")
+	publicIP := flag.String("public-ip", "", "对外公网 IPv4（配合 -ice-port 广播成 host 候选）")
 	logFile := flag.String("log", "", "日志文件（可选）")
 	flag.Parse()
 
@@ -990,9 +1048,33 @@ func main() {
 	if len(lan) > 0 {
 		ips = append(ips, lan...)
 	}
-	if len(ips) > 0 {
-		se.SetNAT1To1IPs(ips, webrtc.ICECandidateTypeHost)
-		logf("ICE 对外地址：%v", ips)
+	// 2026-11-25【C】：固定 ICE 端口 —— 只有端口固定，UPnP 那条公网映射才对得上。
+	// 绑定失败只记日志、回落到临时端口，绝不阻断起流（映射失败时上层根本不会传这个参数）。
+	// ⚠ 但"绑定失败"意味着这个进程用的是**临时端口**，此时绝不能广播 -public-ip：
+	//   公网映射映射的是固定端口，广播一个随机端口只会让手机连到黑洞（2026-11-25 自查发现）。
+	iceMuxBound := false
+	if *icePort > 0 {
+		if conn, lerr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: *icePort}); lerr != nil {
+			logf("ICE 固定端口 %d 绑定失败（%v），回落到临时端口（本次不广播公网候选）", *icePort, lerr)
+		} else {
+			se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, conn))
+			iceMuxBound = true
+			logf("ICE 固定 UDP 端口 %d（供 UPnP 1:1 映射）", *icePort)
+		}
+	}
+	// 对外广播的地址：公网地址排在前面，再跟原来的 tailnet/局域网地址。
+	// 注意 **不能** 把公网地址塞进 ips：ips 后面还要交给内置 TURN 用，那里要的是本机地址。
+	natIPs := ips
+	if *publicIP != "" && iceMuxBound {
+		natIPs = append([]string{*publicIP}, ips...)
+		advertisedPublicIP = *publicIP
+		logf("ICE 额外广播公网地址 %s（手机可直连这个候选）", *publicIP)
+	} else if *publicIP != "" {
+		logf("收到 -public-ip %s 但固定端口没绑上 → 不广播（否则手机连的端口是错的）", *publicIP)
+	}
+	if len(natIPs) > 0 {
+		se.SetNAT1To1IPs(natIPs, webrtc.ICECandidateTypeHost)
+		logf("ICE 对外地址：%v", natIPs)
 	} else {
 		logf("没有发现 tailnet/局域网 IP，只会有本机候选（真机跨网会连不上）")
 	}

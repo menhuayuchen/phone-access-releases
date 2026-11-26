@@ -8960,7 +8960,7 @@ async function pollStats() {
         const _chh = (h264.useTrack ? (vid.videoHeight || 0) : (h264.canvas ? h264.canvas.height : 0));
         const _cf = (h264.useTrack && h264.dispFps) ? h264.dispFps : (h264.fps || 0);
         hud.textContent = (String(h264.codec || '').toLowerCase() === 'hevc' ? 'HEVC' : 'H.264')
-          + (window.__paNativeEncoder ? ' 零拷贝' : (window.__paWsBackend ? ' 核显硬编' : ''))
+          + (window.__paNativeEncoder ? ' 零拷贝' : (window.__paEncBackend === 'mf' ? ' 核显硬编' : (window.__paEncBackend === 'ffmpeg' ? ' 通用编码' : '')))
           + ((h264.stream === 2) ? ' 流2' : '')
           + ' · ' + (_cw && _chh ? (_cw + '×' + _chh) : '连接中')
           + ' · ' + (_cf > 0.05 ? (Math.round(_cf) + 'fps') : '解码中…');
@@ -9733,7 +9733,11 @@ bindImg(img);
         var _dir = (b.getAttribute('data-direct') === '1');
         // 2026-11-24【子路径挂不住的 SPA】：带 url 的条目直接跳那个绝对地址（例如独立端口的服务）
         var _ext = b.getAttribute('data-ext') || '';
-        if (_ext) { try { location.href = _ext; } catch (e) { } return; }
+        if (_ext) {
+          // 2026-11-26：给绝对地址加一次性参数，强制 WebView 重新加载（否则可能复用旧的空白缓存页）
+          try { location.href = _ext + (_ext.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now(); } catch (e) { }
+          return;
+        }
         // 带上 k：包装页的「返回画面」要用它回到带密钥的轻屏页面
         var u = _dir ? ('/app/' + encodeURIComponent(id) + '/') : ('/appwrap/' + encodeURIComponent(id) + '/?k=' + encodeURIComponent(KEY));
         try { var w = window.open(u, '_blank'); if (!w) location.href = u; }
@@ -10056,6 +10060,35 @@ bindImg(img);
   }
   // 2026-11-11（B1）：网络体检结果的渲染。
   // 刻意把「失败」也渲染成可重试的按钮 —— 10287a02：任何失败态都必须有恢复路径，不能一错到底。
+  // 2026-11-26：手机侧 IPv6 探测（只探一次/会话）。结果写进 window.__paV6Probe，
+  // 与「连接自检」共用同一个变量，两边结论不会打架。
+  // 关键：**网络失败 ≠ 没有 IPv6**。只有"拿到了响应但不是 v6 地址"才判"没有"；
+  // 超时/被拦一律保持"未知"，否则 api6 域名被墙一次，所有手机都会被误判成没有 v6。
+  let __paV6Probing = false;
+  function probePhoneV6Once() {
+    try {
+      if (__paV6Probing) return;
+      __paV6Probing = true;
+      let finished = false;
+      const finish = function (v, known) {
+        if (finished) return;
+        finished = true;
+        try { if (known) { window.__paV6Probe = v; window.__paV6ProbeAt = Date.now(); } } catch (e) { }
+        __paV6Probing = false;
+      };
+      const to = setTimeout(function () { finish('', false); }, 4000);
+      fetch('https://api64.ipify.org', { cache: 'no-store' })
+        .then(function (r) { return r.text(); })
+        .then(function (t) {
+          clearTimeout(to);
+          const s = String(t || '').trim();
+          const isV6 = s.indexOf(':') >= 0 && /^[0-9a-f:]+$/i.test(s);
+          finish(isV6 ? s : '', true);       // 有响应 → 可以定性
+        })
+        .catch(function () { clearTimeout(to); finish('', false); });   // 失败 → 保持未知
+    } catch (e) { __paV6Probing = false; }
+  }
+
   function netcheckInner(r) {
     const retryBtn = '<div style="margin-top:8px"><button id="tsNetcheckRetry" data-tsnc="1" '
       + 'style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:8px;padding:5px 11px;'
@@ -10080,9 +10113,41 @@ bindImg(img);
     rows.push(setKv('NAT 类型', r.symmetric === true
       ? '<span style="color:#ffb454">对称型 SymmetricNAT · 远距离很难直接连上</span>'
       : (r.symmetric === false ? '<span style="color:#8CE58C">普通型 ConeNAT · 可以直接连上</span>' : '<span style="color:#868c96">—</span>')));
-    rows.push(setKv('端口映射', r.portMapping
-      ? '<span style="color:#8CE58C">已开（' + escHtml(r.portMapping) + '）</span>'
-      : '<span style="color:#ffb454">未开（无 UPnP / NAT-PMP）· 外部设备不能主动连入</span>'));
+    // 2026-11-26【显示修正·现场踩到】：CGNAT（运营商大内网）下，Tailscale 一样能建出 UPnP 映射，
+    // 体检就显示"已开（UPnP）"—— 但那个映射的下一跳仍是运营商大内网，**到不了公网**。
+    // 这行误导性极强（我本人就是被它带着查了半天），必须在有证据时直接标出来。
+    try {
+      const _pdErr = String((r.publicDirect && r.publicDirect.err) || '');
+      const _isCgnat = /CGNAT|公网 IP|公网IPv4/.test(_pdErr);
+      const _pdOk = !!(r.publicDirect && r.publicDirect.ok);
+      if (r.portMapping && _isCgnat) {
+        rows.push(setKv('端口映射', '<span style="color:#ffb454">已开（' + escHtml(r.portMapping) + '）'
+          + ' ⚠ 但处于运营商大内网（网关无公网 IPv4），这条映射到不了公网</span>'));
+      } else if (r.portMapping && _pdOk) {
+        rows.push(setKv('端口映射', '<span style="color:#8CE58C">已开（' + escHtml(r.portMapping) + '）'
+          + ' · 公网直连候选已就绪 ' + escHtml(String(r.publicDirect.ip || '')) + ':' + escHtml(String(r.publicDirect.port || '')) + '</span>'));
+      } else {
+        rows.push(setKv('端口映射', r.portMapping
+          ? '<span style="color:#8CE58C">已开（' + escHtml(r.portMapping) + '）</span>'
+          : '<span style="color:#ffb454">未开（无 UPnP / NAT-PMP）· 外部设备不能主动连入</span>'));
+      }
+    } catch (ePm) {
+      rows.push(setKv('端口映射', r.portMapping
+        ? '<span style="color:#8CE58C">已开（' + escHtml(r.portMapping) + '）</span>'
+        : '<span style="color:#ffb454">未开（无 UPnP / NAT-PMP）· 外部设备不能主动连入</span>'));
+    }
+    // 2026-11-25【IPv6 大包】：有地址 ≠ 能用。大包被拦时 ICE 会先选 v6 再中途卡死，
+    // 现场（同一个移动网络两次跑出 0/10 与 1/10）就是这么来的。这里直接给出"能过多大的包"。
+    try {
+      const _mtu = r.mtu6;
+      if (_mtu && String(r.ipv6 || '').trim()) {
+        rows.push(setKv('IPv6 大包', _mtu.ok
+          ? ('<span style="color:#8CE58C">' + escHtml(String(_mtu.detail || '通')) + '</span>')
+          : (_mtu.unknown
+            ? ('<span style="color:#868c96">无法判断：' + escHtml(String(_mtu.detail || '')) + '</span>')
+            : ('<span style="color:#ffb454">' + escHtml(String(_mtu.detail || '不通')) + ' · 这条 IPv6 不适合传画面</span>'))));
+      }
+    } catch (eM) { }
     if (r.nearest) {
       rows.push(setKv('最近 DERP 中继', '<span style="color:#aeb3bb">' + escHtml(String(r.nearest.zh || r.nearest.city || ''))
         + '（' + escHtml(String(r.nearest.code || '').toUpperCase()) + '）延迟 ' + escHtml(String(r.nearest.ms)) + ' ms</span>'));
@@ -10121,13 +10186,53 @@ bindImg(img);
         // 2026-11-23【IPv6 视角】：走中继时，先看"本机有没有 IPv6"——
         // 有 → 说明是手机那侧没走 IPv6（去 APN 开 IPv4/IPv6，比端口映射有效得多）
         // 没有 → 才轮到"局域网直连 / 端口映射"这两条
+        // 2026-11-26【补盲区】：现场有一台"电脑有 v6、手机根本没有 v6"（控制端 kuro）。
+        // 这种情况再让人去改 APN 就是瞎指挥 —— IPv4 和 IPv6 不能配对，v6 这条路对他不成立。
+        // 所以这里同时看两件事：①手机到底有没有 v6（页面已有探测）②本机 UPnP 公网候选就绪没有。
         const _hasV6 = !!String(r.ipv6 || '').trim();
-        _verdict = '<span style="color:#ffb454">现在走的是中继 —— 所以会比直连慢。</span>'
-          + (_hasV6
-            ? '<br>这台电脑<b>有公网 IPv6</b>，问题多半在手机那侧没走 IPv6：'
-              + '去手机「设置 → 移动网络 → APN → APN 协议」选 <b>IPv4/IPv6</b>，开关一次飞行模式再试。'
-            : '<br>这台电脑也没有公网 IPv6：同一个 Wi-Fi 下用「设置 → 离线/局域网」直连；'
-              + '在外面用则让路由器开 UPnP 或做 UDP 41641 端口映射。');
+        // 手机的 v6 探测结果：undefined=没探过/false=没有/字符串=有
+        const _pv6Raw = window.__paV6Probe;
+        const _pv6Known = (typeof _pv6Raw !== 'undefined');
+        const _pv6Has = !!_pv6Raw;
+        const _pd = r.publicDirect || null;
+        // 没探过就顺手探一次（不阻塞渲染；下一次点「再体检一次」就能看到结果）
+        try { if (!_pv6Known) probePhoneV6Once(); } catch (ePv) { }
+        _verdict = '<span style="color:#ffb454">现在走的是中继 —— 所以会比直连慢。</span>';
+        // 2026-11-26【先判 CGNAT】：运营商大内网下，UPnP/v6 都可能"看起来有"却用不了。
+        // 这时再说"去改 APN""去开 UPnP"全是无用功，必须先把话说死。
+        if (_pd && /CGNAT|公网 IP|公网IPv4/.test(String(_pd.err || ''))) {
+          _verdict += '<br><b>这台电脑处在运营商大内网（CGNAT）</b>：网关没有公网 IPv4，'
+            + '所以端口映射（哪怕显示"已开 UPnP"）也到不了公网，IPv4 打洞同样不可能成功。';
+          _verdict += _hasV6
+            ? '<br>唯一的免费路是 <b>IPv6</b>：被控端有，但控制端没有 → 现在也用不上。'
+              + '让控制端接上支持 IPv6 的网络（或换一条能拿到 v6 的线路）才可能直连。'
+            : '<br>这台连 IPv6 也没有，三条免费路全部不成立 —— <b>只能走中继</b>，'
+              + '除非找运营商要公网 IPv4。';
+        } else if (_hasV6 && _pv6Known && !_pv6Has) {
+          // 2026-11-26【文案修正】：对端不一定是手机 —— 现场有"两台电脑互连"（控制端是 Windows）。
+          // 所以这里统一说"控制端"，只在需要给手机专属步骤时才提手机。
+          _verdict += '<br><b>控制端这片网络没有 IPv6</b> → IPv6 直连这条路对它不成立'
+            + '（IPv4 和 IPv6 不能互相配对，只靠被控端有 v6 是连不上的）。';
+          _verdict += (_pd && _pd.ok)
+            ? ('<br>但本机的<b>公网直连候选已就绪</b>（' + escHtml(String(_pd.ip)) + ':' + escHtml(String(_pd.port))
+              + '）→ 让控制端再连一次；还是中继就是控制端收不到（运营商/防火墙拦入站），换个网络再试一次即可确认。')
+            : '<br>可用的免费路只剩「路由器开 UPnP」这一条（让本机拿到公网直连候选）；'
+              + '开不了就只能走中继，这属于网络环境限制，不是设置问题。';
+        } else if (_hasV6) {
+          _verdict += '<br>这台电脑<b>有公网 IPv6</b>，问题多半在控制端那侧没走 IPv6：'
+            + '如果是手机，去「设置 → 移动网络 → APN → APN 协议」选 <b>IPv4/IPv6</b>，开关一次飞行模式再试；'
+            + '如果是电脑，检查那台电脑和它的路由器有没有开 IPv6。'
+            // 2026-11-25（现场：某用户两端都有 IPv6 仍走中继，test-ipv6 给出 0/10 与 1/10）：
+            // "有公网 IPv6" 不等于 "IPv6 能传画面" —— 大包（MTU）被拦时 v6 只通小包，
+            // ICE 会先选上 v6 候选然后中途卡死，比干脆没有 v6 更难受。所以这里补一条分流。
+            + '<br>如果改了还是一直走中继：这个网络的 IPv6 可能<b>只通小包</b>（大包被拦）：'
+            + '在控制端的浏览器打开 <b>test-ipv6.com</b> 看「readiness score」，0~2 分就说明 IPv6 不能用来传画面，'
+            + '把手机 APN 改成「仅 IPv4」（电脑则临时关掉 IPv6）反而更稳。'
+            + (!_pv6Known ? '<br><span style="color:#868c96">（控制端有没有 IPv6 正在探测，稍等再点一次「再体检一次」）</span>' : '');
+        } else {
+          _verdict += '<br>这台电脑也没有公网 IPv6：同一个 Wi-Fi 下用「设置 → 离线/局域网」直连；'
+            + '在外面用则让路由器开 UPnP 或做 UDP 41641 端口映射。';
+        }
       }
       if (_verdict) {
         rows.push('<div style="margin-top:10px;padding:9px 11px;border-radius:9px;background:#171d24;border:1px solid #2a3440;'
@@ -14845,7 +14950,7 @@ bindImg(img);
          try {
            fetch('https://api.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
              .then(function (t) { window.__paV4Probe = String(t || '').trim().slice(0, 48); }).catch(function () { window.__paV4Probe = ''; });
-           fetch('https://api6.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
+           fetch('https://api64.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
              .then(function (t) { window.__paV6Probe = String(t || '').trim().slice(0, 48); }).catch(function () { window.__paV6Probe = ''; });
          } catch (e0) { }
        }

@@ -9863,7 +9863,11 @@ function updatePublicState() {
 let _cspHeaderVal = '';
 let _cspComputing = false;
 function computeCspHeader() {
-  const connectSrc = ["'self'", 'ws:', 'wss:'];
+  const connectSrc = ["'self'", 'ws:', 'wss:',
+    // 2026-11-26【网络体检·手机侧 IPv6 探测】：页面会直连这两个只回显本机 IP 的公共服务。
+    // 不加进 CSP 的话 fetch 会被直接拦掉（现状 CSP 只有 self/ws/wss → 探测永远是"未知"，
+    // 那段"控制端没有 IPv6"的分支成了死代码）。只放这两个固定域名，不放开整个 https:。
+    'https://api6.ipify.org', 'https://api64.ipify.org'];
   const lanSet = new Set();
   // 只用已经算好的局域网 IP 缓存（不触发 PowerShell）：CSP 里那条 47989 探测白名单
   // 只影响页面的"局域网探测"，晚几十秒生效没有任何影响。
