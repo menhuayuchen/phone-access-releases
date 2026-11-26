@@ -433,7 +433,27 @@ while ($true) {
       $mAge = [regex]::Match($healthText0, '"audioAge"\s*:\s*(-?[\d.]+)')
       $hasAudioData = $mChunks.Success -and ([int]$mChunks.Groups[1].Value -gt 0)
       $viewerNow = $mView.Success -and ([int]$mView.Groups[1].Value -gt 0)
-      if ($viewerNow -and $hasAudioData -and $mAge.Success) {
+      # 2026-11-27【审计 F15】/health 的 audio={"pipe","running","clients","chunks","age"}：
+      # 分辨"用户没开声音（clients=0，不该动）"与"有人要听但一条块都没有（管道名错/consumer 不读，该重启）"。
+      $audioClients = -1
+      $audioRunning = $false
+      $mAudio = [regex]::Match($healthText0, 'audio=\s*\{([^}]*)\}')
+      if ($mAudio.Success) {
+        $ab = $mAudio.Groups[1].Value
+        $mc2 = [regex]::Match($ab, '"clients"\s*:\s*(\d+)')
+        if ($mc2.Success) { $audioClients = [int]$mc2.Groups[1].Value }
+        $mr2 = [regex]::Match($ab, '"running"\s*:\s*(true|false)')
+        if ($mr2.Success) { $audioRunning = ($mr2.Groups[1].Value -eq 'true') }
+      }
+      if ($audioClients -gt 0 -and $audioRunning -and (-not $hasAudioData)) {
+        # 有客户端在听、进程在跑、但一条块都没有 → 管道名不一致 / consumer 不读（2026-11-27 实际形态）
+        $audioStaleRounds++
+        Log ("audio 完全没有块：clients={0} chunks=0（连续 {1} 轮），管道名或 consumer 可能不对" -f $audioClients, $audioStaleRounds)
+        if ($audioStaleRounds -ge 2) {
+          $audioHung = $true
+          Log "audio 连续 2 轮「有客户端但零块」：按管道僵死处理，重启 screen viewer（会重建 audio 管道）"
+        }
+      } elseif ($viewerNow -and $hasAudioData -and $mAge.Success) {
         $ageNow = [double]$mAge.Groups[1].Value
         if ($ageNow -gt 3.0) {
           $audioStaleRounds++

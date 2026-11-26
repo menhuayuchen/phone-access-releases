@@ -24,6 +24,12 @@ export const RELAY_AUTO_LADDER = [
 
 export function relayStartTier(rttMs) {
   const r = Number(rttMs) || 0;
+  // 2026-11-27【缺数据不许当好消息】原来是 `r=0 → return 2`（"正常中继"最好档起点），
+  // 于是"页面还没报 RTT / 走 RTC 不报 diag / 旧页面"时，一条 948ms 的远中继也会按第 3 级
+  // （1920@30/8M）起，直到有 RTT 才收敛 —— 和 `Number(null)===0` 是同一个毛病。
+  // 现在：<=0（未知）→ **中性档 1**（1600@24/4M）：既不为未知链路压到最低（那是另一种误伤），
+  // 也不假装它很好。真直连不受影响（策略在直连时根本不 enforce）。
+  if (!(r > 0)) return 1;
   if (r > 600) return 0;
   if (r > 300) return 1;
   return 2;
@@ -39,6 +45,57 @@ export const MANUAL_LINK_HINT =
 export function ladderStep(tier) {
   const i = Math.max(0, Math.min(RELAY_AUTO_LADDER.length - 1, Number(tier) || 0));
   return RELAY_AUTO_LADDER[i];
+}
+
+// 2026-11-26【中继判定·按 Tailscale 的真实语义重写（用户指出）】
+// Tailscale 的行为是「**先 DERP 保底，跑起来之后才升级到直连**」（UDP 打洞/端口映射是在有流量后完成的）。
+// 所以：
+//   · 「刚连上的那一刻」几乎必然是 relay —— 这时候压档就是纯误伤；
+//   · 「control 面 online」≠「正在走流量」—— 一台早就息屏/闲置的平板也会 Online=true；
+//   · WireGuard 健康会话**每 120 秒重握手一次**，所以活跃度的窗口必须 > 120 秒；
+//   · `Relay` 字段在升级到直连后**不会清空**（现场实测：CurAddr=10.120.54.40:58048 且 Relay=sin），
+//     所以"直连"只能看 CurAddr 有没有值，不能看 Relay 有没有值。
+// 判据（按优先级）：
+//   ① 只认「≤ maxAgeMs 内真有握手/写入」的移动端 —— 没有这种 peer = **没有证据**，不判链路、不压档；
+//   ② 其中**任一**有 CurAddr（= 已经升级到直连）→ 直连；
+//   ③ 否则取最近活跃的那个 → 中继（这时才允许压档）。
+// 纯函数，可单测；不读时钟以外的任何状态（now 可注入）。
+export function pickLinkPeer(peers, opts) {
+  const o = opts || {};
+  const maxAge = Number(o.maxAgeMs) > 0 ? Number(o.maxAgeMs) : 150000;   // 默认 150 秒（>120 秒重握手周期）
+  const arr = Array.isArray(peers) ? peers : [];
+  const live = arr.filter(function (p) {
+    if (!p || !p.online) return false;
+    if (!/android|ios|iphone|ipad/i.test(String(p.os || ''))) return false;
+    // ⚠ 这里**必须先挡 null/undefined/''** —— `Number(null) === 0`、`Number('') === 0`，
+    // 否则"从未握手"会被当成"0 秒前刚握过手"（这个坑在单测第 1 例上当场现形）。
+    const raw = p.hsAgeMs;
+    if (raw === null || raw === undefined || raw === '') return false;
+    const a = Number(raw);
+    return Number.isFinite(a) && a >= -5000 && a <= maxAge;   // 负数=对端时钟略快，仍算活跃
+  });
+  if (!live.length) {
+    return {
+      pick: null, kind: '',
+      why: '没有"正在走流量"的移动端（' + Math.round(maxAge / 1000) + ' 秒内没有握手/写入）→ 不判链路、不压档',
+    };
+  }
+  const d = live.reduce(function (best, p) {
+    if (p.direct !== true) return best;
+    if (!best) return p;
+    return (Number(p.hsAgeMs) || 0) < (Number(best.hsAgeMs) || 0) ? p : best;
+  }, null);
+  if (d) {
+    return {
+      pick: d, kind: String(d.kind || 'direct'),
+      why: '已升级到直连（CurAddr 有值）→ 不压档',
+    };
+  }
+  const p = live.reduce(function (best, x) {
+    if (!best) return x;
+    return (Number(x.hsAgeMs) || 0) < (Number(best.hsAgeMs) || 0) ? x : best;
+  }, null);
+  return { pick: p, kind: 'relay', why: '最近活跃的移动端没有直连地址（只有中继路径）' };
 }
 
 // 自动档的"阶梯推进"：干净的一整场 → 抬一级；出现硬拥塞 → 退一级。

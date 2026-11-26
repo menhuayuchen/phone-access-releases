@@ -1711,6 +1711,19 @@ function hqApply(j) {
       }
     }
   } catch (eR) { }
+  // 2026-11-26【兜底编码被压档·告知用户】：服务端走到 ffmpeg 兜底（零拷贝/核显硬编没起来）时，
+  // 宽会被压到 1600 / 30fps。原来这是**静默**的 —— 用户选了 2560、画面却是 1600×686，面板还显示 2560
+  // （现场视频：用户以为是"配置档位坏了"，还被人指成 HDR 的锅）。这里在"真的被压"时提示一次并说明原因。
+  try {
+    HQMODE.fbCap = (j && j.fallbackCap) || null;
+    var _fb = HQMODE.fbCap;
+    if (_fb && _fb.capped === true && Number(_fb.at) > 0 && Number(_fb.at) !== Number(window.__paLastFbCapAt || 0)) {
+      window.__paLastFbCapAt = Number(_fb.at);
+      setNote('这台电脑现在走的是兜底编码（' + String(_fb.enc || 'ffmpeg') + '）：最高 ' + (Number(_fb.width) || 1600)
+        + ' 宽 / ' + (Number(_fb.fps) || 30) + 'fps，你选的 ' + (Number(_fb.askedW) || '') + ' 宽会被压回来。'
+        + '原因：' + String(_fb.why || '零拷贝编码后端没起来'), 20000);
+    }
+  } catch (eFb) { }
   if (!j || !j.ok) return;
   HQMODE.effFps = Number(j.fps) || 0; HQMODE.effKbps = Number(j.kbps) || 0;
   // 2026-11-17（换档提示）：记住服务端**实际发送宽度**，切档前用来判断"这次会不会真的变档"。
@@ -3897,6 +3910,9 @@ window.__paHevcRetry = function () {
       return { ok: false, why: "这台设备不支持 HEVC（" + hevcCapText() + "）" };
     }
     HEVC_OFF_AT_MEM = 0; HEVC_NEG_FAIL_AT = 0;
+    // 2026-11-27【审计 F11】：给服务端一个"这是用户手动点的"信号，用来清掉它那边的重试刹车
+    // （codecSwitchFailAt / autoHevcOffUntil）。10 秒内有效，见 WS URL 的 hevcRetry=1。
+    try { window.__paHevcManualAt = Date.now(); } catch (eM) { }
     // 2026-11-21：清掉上一次"电脑端没切"的原因，否则面板会一直显示旧理由
     try { window.__paHevcSrvWhy = ""; window.__paHevcSrvWhyAt = 0; } catch (e0b) { }
     // 2026-11-17：WS 这条路的回落标记也要清（以前只清 RTC 的，WS 模式下这个按钮等于没生效）
@@ -5308,16 +5324,18 @@ async function startH264() {
   try {
     window.__paPcEnc = { hevc: !!(st && st.hevcAvail), kind: (st && st.encKind) || '', mfHw: !!(st && st.mfHw) };
   } catch (e) { }
-  // 2026-11-24【中继自适应】：服务端发现手机↔电脑走中继 → 全自动档已压到 1080p@30/8M。
-  // 提示一次（并给出恢复高清的两条路），否则用户只会觉得"怎么糊了"。
+  // 2026-11-24【中继自适应】：服务端发现手机↔电脑走中继 → 全自动档按阶梯压档。
+  // 2026-11-26【把话说全】：现场实测客户以为"档位坏了/是 HDR 的锅"，因为这条提示原来只有数值，
+  // 没说"第几级、会不会自己升、怎么立刻要回高清"。现在补上阶梯位置与两条恢复路径（仍是纯文案）。
   try {
     if (st && st.relayCap && st.relayCap.applied && !window.__paRelayCapNoted) {
       window.__paRelayCapNoted = 1;
       setTimeout(function () {
         var _rc = (st.relayCap || {});
-        setNote('检测到你在走中继（' + (_rc.relay || '延迟高') + '）：画面已降到 ' + (_rc.w || 1920) + ' 宽 / ' + (_rc.fps || 30) + 'fps'
+        var _lv = (Number(_rc.tier) > 0 && Number(_rc.ladder) > 0) ? ('第 ' + _rc.tier + '/' + _rc.ladder + ' 级，') : '';
+        setNote('检测到你在走中继（' + (_rc.relay || '延迟高') + '）：全自动档' + _lv + '画面 ' + (_rc.w || 1920) + ' 宽 / ' + (_rc.fps || 30) + 'fps'
           + (_rc.kbps ? (' / ' + Math.round(_rc.kbps / 1000) + 'M 码率') : '（码率保持你的设置）')
-          + ' 保跟手；同一 Wi-Fi 用「设置 → 离线/局域网」的局域网直连可恢复高清', 18000);
+          + '；跑满一整场会自己往上抬一档。急用：切「全手动」自己选档（手动档不会被压），或同一 Wi-Fi 用「设置 → 离线/局域网」的局域网直连', 20000);
       }, 1200);
     }
   } catch (e) { }
@@ -5651,8 +5669,19 @@ async function startH264() {
   // 现在把想要的 codec 带在 URL 上，服务端在"唯一观众"时当场切编码器（见 screen-server.mjs 的 /ws-h264）。
   // 第二路固定是 H.264（nativeDualS2Codec），别替它要 HEVC。
   const _wantC = (h264.stream === 2) ? 'h264' : (h264.codec === 'hevc' ? 'hevc' : 'h264');
+  // 2026-11-27【审计 F11：手动重试的入口标记】
+  // 服务端有两条"自动重试刹车"：codecSwitchFailAt（10 分钟）、autoHevcOffUntil（2 小时）。
+  // 它们不该挡住用户显式点的「重试 HEVC」。这里在用户点按钮后的 10 秒内，给 WS 带上 hevcRetry=1，
+  // 服务端据此清一次冷却（自己还有 3 秒限流）。普通重连/自动重连**不带**这个参数，冷却照旧。
+  const _hevcRetryQ = (function () {
+    try {
+      if (h264.stream === 2) return '';
+      const at = Number(window.__paHevcManualAt) || 0;
+      return (at > 0 && (Date.now() - at) < 10000) ? '&hevcRetry=1' : '';
+    } catch (e) { return ''; }
+  })();
   const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID
-    + '&stream=' + (h264.stream === 2 ? 2 : 1) + '&codec=' + _wantC + (_cid ? ('&client=' + encodeURIComponent(_cid)) : ''));
+    + '&stream=' + (h264.stream === 2 ? 2 : 1) + '&codec=' + _wantC + _hevcRetryQ + (_cid ? ('&client=' + encodeURIComponent(_cid)) : ''));
   h264.ws = sock;
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
@@ -10430,6 +10459,14 @@ bindImg(img);
           if (HQMODE.autoFrom && HQMODE.autoTo && HQMODE.autoTo < HQMODE.autoFrom && !HQMODE.autoFps) {
             extra += ' · 系统临时降过档，约 30 秒自动回升';
           }
+          // 2026-11-26：兜底编码把宽压到 1600 时，在用户挑分辨率这一行里直接说清楚（不再静默）。
+          try {
+            var _fb2 = HQMODE.fbCap;
+            if (_fb2 && _fb2.capped === true) {
+              extra += ' · 本机走兜底编码（' + String(_fb2.enc || 'ffmpeg') + '），最高 '
+                + (Number(_fb2.width) || 1600) + ' 宽 / ' + (Number(_fb2.fps) || 30) + 'fps';
+            }
+          } catch (eFb2) { }
           modeTxt.textContent = '当前：' + x.t + extra;
           modeTxt.style.color = x.warn ? '#ffb454' : '#8f96a1';
         }
@@ -14847,6 +14884,28 @@ bindImg(img);
               ? ('有（' + _v6 + '）—— 手机也走 IPv6 就能直连，不需要打洞')
               : '没有 —— 远程只能靠 IPv4 打洞，对称 NAT 下会走中继'));
           } catch (eV6) { }
+          // 2026-11-26【档位为什么被压·一行说清】：链路判定（中继/直连）+ 依据 + 阶梯 + 兜底帽。
+          // 客户把「连接自检」截图发过来时，这一行就能回答"凭什么说我走中继、凭什么给我 1280"。
+          try {
+            var _lk = st.link || {};
+            if (_lk.kind) {
+              P('   链路判定     ：' + _lk.kind + (_lk.relay ? ('（' + _lk.relay + '）') : '')
+                + '  依据 ' + String(_lk.why || '?').slice(0, 64)
+                + (_lk.peerHsAgeMs != null ? ('；握手 ' + Math.round(Number(_lk.peerHsAgeMs) / 1000) + 's 前') : '')
+                + '；' + Math.round((Number(_lk.ageMs) || 0) / 1000) + 's 前探测');
+            } else {
+              P('   链路判定     ：未判定（' + String(_lk.why || '没有活跃移动端 / 还没探到') + '）');
+            }
+            var _po = st.policy || {};
+            if (_po.enforced && _po.caps) {
+              P('   自动档策略   ：第 ' + ((_po.tier | 0) + 1) + '/' + (_po.ladder || 5) + ' 级 → 上限 '
+                + _po.caps.w + ' 宽 / ' + _po.caps.fps + 'fps / ' + Math.round((Number(_po.caps.kbps) || 0) / 1000) + 'M（手动档不受此限）');
+            }
+            var _fc = st.fallbackCap;
+            if (_fc && _fc.capped) {
+              P('   兜底编码帽   ：' + _fc.enc + ' 最高 ' + _fc.width + ' 宽 / ' + _fc.fps + 'fps（你选的是 ' + _fc.askedW + 'x@' + _fc.askedFps + '）');
+            }
+          } catch (eLK) { }
           if (dg && dg.rtc) {
             P('   RTC会话=' + (dg.rtc.sessions | 0) + ' 第二路=' + (((dg.s2 && dg.s2.sessions) | 0))
               + ' 服务已运行 ' + (dg.uptimeSec || 0) + 's');

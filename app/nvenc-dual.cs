@@ -2083,6 +2083,10 @@ float4 ps_main(VToP i) : SV_Target
     static int Main(string[] args)
     {
         s_args = args;
+        // 2026-11-27【日志编码】：stderr 一律 UTF-8（同 mf-dual.cs 的同类修复）。
+        // node 按 UTF-8 解 stderr，.NET 默认按系统代码页(936)写 → `[native] 自定义 NV_ENC_CONFIG…`
+        // 这类关键行在服务端日志里是乱码。**只包 stderr**：stdout 的二进制帧协议不动。
+        try { Console.SetError(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { }
         // 2026-11-21：--probe 只枚举适配器、输出一行 JSON，不抓屏、不建会话。
         // 必须在 Console.SetOut(Console.Error) 之前返回 —— 它要往真正的 stdout 写。
         // DPI 感知要在探测**之前**设：不设的话 DesktopBounds 会被 DPI 虚拟化（实测 2560x1600 报成 1707x1067）。
@@ -2119,7 +2123,9 @@ float4 ps_main(VToP i) : SV_Target
         }
 
         try { timeBeginPeriod(1); } catch { }
-        try { Console.SetOut(Console.Error); } catch { }   // stdout 只放二进制协议，日志走 stderr
+        // stdout 只放二进制协议，日志走 stderr；**用显式 UTF-8 写入器**（Console.SetOut(Console.Error) 会
+        // 继承 Console.Out 的 GBK 编码器 → 服务端日志里中文全成乱码。2026-11-27 审计修）。
+        try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { }
         // （DPI 感知已在 Main 开头设过；这里不再重复。）
 
         // 2026-11-21：失败必须带**可区分**的退出码 —— 服务端靠它决定"换后端"还是"重试"。

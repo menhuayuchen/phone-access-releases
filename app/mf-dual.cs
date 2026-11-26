@@ -2111,7 +2111,7 @@ float4 ps_main(VToP i) : SV_Target
     {
         outW = w; outH = h; targetFps = fps;
         // stdout 只许放 NV12 二进制；所有日志一律走 stderr（与 ws 模式同一规则）
-        try { Console.SetOut(Console.Error); } catch { }
+        try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { }
         try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }
         try { timeBeginPeriod(1); } catch { }
         L("=== mf-dual --pre：DXGI -> tonemap(HDR) -> VideoProcessor(NV12) -> stdout ===");
@@ -2172,6 +2172,11 @@ float4 ps_main(VToP i) : SV_Target
 
     private static int Main(string[] args)
     {
+        // 2026-11-27【日志编码】：stderr 一律 UTF-8。
+        // 现场（发版审计 S2）：node 端按 UTF-8 解子进程 stderr，而 .NET 的 Console.Error 默认用
+        // 系统代码页(936/GBK) → 服务端日志里的 [hdr]/[motion] 全成乱码（"������飺bits=10"），
+        // 排障最依赖的那条通道等于废掉。**只包 stderr**：stdout 上的二进制帧协议一个字都不动。
+        try { Console.SetError(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { }
         // 2026-11-21 夜：ffmpeg 兜底路的 HDR 预处理器（见 PreMode 注释）。必须放在 usage 检查之前。
         if (args.Length >= 3 && args[0] == "--pre")
         {
@@ -2236,7 +2241,7 @@ float4 ps_main(VToP i) : SV_Target
 
         try { timeBeginPeriod(1); } catch { }
         // ws 模式：stdout 只许放二进制协议，所有日志一律 stderr（与 nvenc-dual.cs 同一做法）
-        if (wsMode) { try { Console.SetOut(Console.Error); } catch { } }
+        if (wsMode) { try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { } }
         try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }   // 拿物理像素（2560x1600），不是 DPI 缩放后的 1707x1067
         if (wsMode) StartStdinWatcher();   // 早启动：EOF 的"1.5 秒宽限"要从进程启动算
 

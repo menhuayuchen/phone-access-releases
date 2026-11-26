@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>promo-target - 可对齐的对比场景靶（轻屏 vs UU vs 原生）</title>
+<!--
+  promo-target.html —— 为「三路同步录制」设计的对比场景页（2026-11-26）
+
+  为什么要有它：UU / 轻屏 / 原生 三路不是同一时刻录的，要能剪到"同一帧"，
+  必须有一个**共同时间基准**。本页把时间码烧在画面外框上，并让内容**按周期循环**
+  （每个周期起点状态完全一致）→ 后期只要挑 (scene, t) 相同的帧即可对齐。
+
+  用法：
+    http://127.0.0.1:8099/promo-target.html?scene=motion&cycle=24
+      scene = quality | motion | scroll | gray | photo | video
+      cycle = 每周期秒数（默认 24）
+      t     = 定格到周期内第几秒（例：?scene=motion&t=6.000）→ 只渲染这一帧，用于
+              "PC 参考帧 + 手机帧"落在同一时刻（三路对齐靠它）
+      img   = photo 用的本地图（相对路径或 http），例：?scene=photo&img=hdr-scene.png
+      vid   = video 用的本地片，例：?scene=video&vid=test4k.mp4
+      scale = 内容框缩放（默认 1；0.8 表示留黑边，便于手机 contain 时整框可见）
+
+  三类东西在画面里的位置（后期裁剪就用它）：
+    ① 顶部时间码条：SCENE / CYCLE / t=秒.毫秒 / 帧号   ← 不裁进对比图，只用于对齐
+    ② 品红边框：内容框边界，quality-metrics.py --auto 就是靠它自动配准
+    ③ 内容框内：真正要对比的画面（16:10）
+-->
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden;
+    font-family:"Microsoft YaHei","Segoe UI",Consolas,monospace;cursor:none}
+  #bar{position:fixed;left:0;top:0;right:0;height:7vh;display:flex;align-items:center;
+    gap:24px;padding:0 2vw;background:#000;color:#fff;z-index:50;
+    font-variant-numeric:tabular-nums}
+  #bar .k{color:#7d848e;font-size:1.6vh}
+  #bar .v{font-size:3.2vh;font-weight:700;letter-spacing:.02em}
+  #bar .t{font-size:4vh;font-weight:700;color:#7CFC9A}
+  #bar .c{font-size:2.4vh;color:#ffd166}
+  #wrap{position:fixed;left:0;right:0;top:7vh;bottom:0;display:flex;
+    align-items:center;justify-content:center}
+  #box{position:relative;box-sizing:border-box;border:8px solid #ff00ff;background:#000;
+    overflow:hidden}
+  #content{position:absolute;left:0;top:0;right:0;bottom:0}
+  /* ---------- scene: quality ---------- */
+  .ql{position:absolute;left:0;top:0;right:0;bottom:0;background:#101418;color:#fff;
+    padding:1.2% 1.4%;box-sizing:border-box;display:flex;flex-direction:column;gap:.7vh}
+  .ql .h{font-size:2.2vw;font-weight:700;line-height:1.15;flex:none}
+  .ql .m{font-size:1.35vw;line-height:1.25;flex:none}
+  .ql .s{font-size:.95vw;line-height:1.35;color:#e8e8e8;flex:none}
+  .ql .grad{flex:1.4 1 0;min-height:6vh;
+    background:linear-gradient(90deg,#000,#1a1a40,#003060,#006080,#00a0a0,#60c000,#c0c000,#c06000,#a00000,#400020,#000)}
+  .ql .scale{display:flex;flex:1.2 1 0;min-height:6vh}
+  .ql .scale i{flex:1;display:block}
+  .ql #qlLines{display:flex;flex:1 1 0;min-height:5vh;background:#fff}
+  .ql #qlLines i{flex:1}
+  .ql #qlDetail{width:100%;flex:1.6 1 0;min-height:8vh;display:block}
+  /* ---------- scene: motion ---------- */
+  #mv{position:absolute;left:0;top:0;right:0;bottom:0;overflow:hidden}
+  #mv canvas{position:absolute;left:0;top:0;width:100%;height:100%}
+  /* 时间码/帧号一律只放画面外的顶栏，内容框保持干净（裁剪后可直接对比） */
+  #mv .fine{position:absolute;left:0;right:0;bottom:0;padding:1.2% 2%;color:#fff;
+    background:rgba(0,0,0,.55);font-size:.95vw;line-height:1.4;white-space:nowrap;overflow:hidden}
+  /* ---------- scene: scroll ---------- */
+  #sc{position:absolute;left:0;top:0;right:0;bottom:0;overflow:hidden;background:#fff;color:#111}
+  #scIn{position:absolute;left:0;top:0;width:100%}
+  #scIn .row{padding:.55vh 2%;border-bottom:1px solid #e2e2e2;font-size:.95vw;
+    display:flex;gap:1.2vw}
+  #scIn .row b{width:5vw;color:#c0392b;flex:none}
+  /* ---------- scene: gray ---------- */
+  #gr{position:absolute;left:0;top:0;right:0;bottom:0;display:flex}
+  #gr i{flex:1;display:flex;align-items:flex-end;justify-content:center;
+    font-size:.9vw;padding-bottom:1vh;box-sizing:border-box}
+  /* ---------- scene: photo / video ---------- */
+  #content img.full,#content video.full{width:100%;height:100%;object-fit:cover;display:block}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+
+<div id="bar">
+  <div><div class="k">SCENE</div><div class="v" id="bScene">-</div></div>
+  <div><div class="k">CYCLE</div><div class="c" id="bCycle">0</div></div>
+  <div><div class="k">TIME (同帧对齐就按这个)</div><div class="t" id="bTime">0.000</div></div>
+  <div><div class="k">FRAME</div><div class="v" id="bFrame">0</div></div>
+  <div style="margin-left:auto"><div class="k">promo-target · 2026-11-26</div>
+    <div class="v" id="bRes" style="font-size:2vh">-</div></div>
+</div>
+
+<div id="wrap"><div id="box"><div id="content"></div></div></div>
+
+<script>
+(function () {
+  var Q = new URLSearchParams(location.search);
+  var SCENE = (Q.get('scene') || 'motion').toLowerCase();
+  var CYCLE = Math.max(4, Number(Q.get('cycle') || 24));   // 秒
+  var SCALE = Math.max(0.3, Math.min(1, Number(Q.get('scale') || 1)));
+  var IMG = Q.get('img') || '';
+  var VID = Q.get('vid') || '';
+  var FT = Q.get('t');                       // 定格时刻（秒）；不给则正常循环播放
+
+  var box = document.getElementById('box');
+  var content = document.getElementById('content');
+  var bScene = document.getElementById('bScene');
+  var bCycle = document.getElementById('bCycle');
+  var bTime = document.getElementById('bTime');
+  var bFrame = document.getElementById('bFrame');
+  var bRes = document.getElementById('bRes');
+
+  bScene.textContent = SCENE.toUpperCase();
+
+  // 内容框：16:10，尽量大，留出顶栏与（SCALE<1 时的）黑边
+  function layout() {
+    var vw = window.innerWidth, vh = window.innerHeight, barH = Math.round(vh * 0.07);
+    var availW = vw * SCALE, availH = (vh - barH) * SCALE;
+    var w = Math.min(availW, availH * 1.6), h = w / 1.6;
+    box.style.width = Math.round(w) + 'px';
+    box.style.height = Math.round(h) + 'px';
+    bRes.textContent = Math.round(w) * 2 + 'x' + Math.round(h) * 2 + ' (框 ' + Math.round(w) + 'x' + Math.round(h) + ')';
+    if (typeof onResize === 'function') onResize();
+  }
+  window.addEventListener('resize', layout);
+
+  var t0 = performance.now(), cycleNo = 0;
+
+  // ---------- 各场景 ----------
+  var onResize = null, perFrame = null, perCycle = null;
+
+  function resetCycle() {
+    t0 = performance.now();
+    cycleNo++;
+    bCycle.textContent = cycleNo;
+    if (perCycle) perCycle();
+  }
+
+  /* ---- quality：文字/渐变/色条/细线/细节（全部留在框内，宽度按框算） ---- */
+  function buildQuality() {
+    content.innerHTML =
+      '<div class="ql">' +
+        '<div class="h">清晰度对比 SCREEN-QUALITY</div>' +
+        '<div class="m">这一行如果每个字都清楚，说明文字没有被压糊：轻屏 vs UU远程</div>' +
+        '<div class="s">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>' +
+        '<div class="s">细笔画：一丨丿乀亅乙乚亠冫丬丩亅亐乁 — 低码率下最容易糊成一团</div>' +
+        '<div class="s">小号数字：1234567890 ×8 · 这是 2560 宽下的真实观感测试</div>' +
+        '<div class="grad"></div>' +
+        '<div class="scale" id="qlScale"></div>' +
+        '<div id="qlLines"></div>' +
+        '<canvas id="qlDetail"></canvas>' +
+      '</div>';
+    var cols = ['#ff0000','#00ff00','#0000ff','#ffff00','#ff00ff','#00ffff',
+                '#ffffff','#808080','#ff8000','#8000ff','#000000','#7f0000'];
+    var sc = document.getElementById('qlScale');
+    cols.forEach(function (c) { var i = document.createElement('i'); i.style.background = c; sc.appendChild(i); });
+    var ln = document.getElementById('qlLines');
+    [2, 3, 4, 6, 8].forEach(function (px) {
+      var i = document.createElement('i');
+      i.style.background = 'repeating-linear-gradient(90deg,#000 0 ' + px + 'px,#fff ' + px + 'px ' + (px*2) + 'px)';
+      ln.appendChild(i);
+    });
+    onResize = function () {
+      var cv = document.getElementById('qlDetail'); if (!cv) return;
+      var w = box.clientWidth, h = Math.max(40, Math.round(box.clientHeight * 0.16));
+      cv.width = w; cv.height = h;
+      var g = cv.getContext('2d');
+      g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+      var x = 0;
+      [4, 8, 16].forEach(function (bw) {
+        for (var i = 0; i < 6; i++) { g.fillStyle = (i % 2) ? '#fff' : '#000'; g.fillRect(x, 0, bw, h); x += bw; }
+        x += 12;
+      });
+      var rem = w - x, n = 40, sw = Math.floor(rem / n);
+      for (var k = 0; k < n; k++) {
+        var v = Math.round(255 * k / (n - 1));
+        g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')';
+        g.fillRect(x + k * sw, 0, sw, h);
+      }
+    };
+    layout();
+  }
+
+  /* ---- motion：圆点按 t 确定性运动 + 底部细字条 + 毫秒时钟 + 帧号 ---- */
+  function buildMotion() {
+    content.innerHTML =
+      '<div id="mv">' +
+        '<canvas id="mvc"></canvas>' +
+        '<div class="fine" id="mvFine"></div>' +
+      '</div>';
+    var cv = document.getElementById('mvc'), g = cv.getContext('2d');
+    var fine = document.getElementById('mvFine');
+    fine.textContent = '细字条 fine-detail strip · 小五号宋体观感 · 1234567890 · 轻屏 vs UU vs 原生 · ' +
+      'ABCDEFGHIJ abcdefghij · 一二三四五六七八九十';
+    var dots = [];
+    for (var i = 0; i < 26; i++) {
+      dots.push({ x: (i * 0.137) % 1, y: (i * 0.291) % 1,
+                  vx: (i % 2 ? 1 : -1) * (0.18 + (i % 5) * 0.07),
+                  vy: (i % 3 ? 1 : -1) * (0.11 + (i % 4) * 0.05),
+                  r: 7 + (i % 4) * 4, c: 'hsl(' + (i * 37 % 360) + ',85%,58%)' });
+    }
+    onResize = function () { cv.width = box.clientWidth; cv.height = box.clientHeight; };
+    onResize();
+    perFrame = function (t) {
+      var w = cv.width, h = cv.height;
+      g.fillStyle = '#0b0f14'; g.fillRect(0, 0, w, h);
+      // 细碎纹理背景（最吃码率的那种）
+      for (var s = 0; s < 90; s++) {
+        var yy = (s * 37) % h, xx = (s * 211) % w;
+        g.fillStyle = s % 2 ? 'rgba(255,255,255,.06)' : 'rgba(255,255,255,.03)';
+        g.fillRect(xx, yy, 26, 2);
+      }
+      for (var i = 0; i < dots.length; i++) {
+        var d = dots[i];
+        var px = ((d.x + d.vx * t) % 1 + 1) % 1, py = ((d.y + d.vy * t) % 1 + 1) % 1;
+        g.beginPath(); g.arc(px * w, py * h, d.r, 0, 6.2832);
+        g.fillStyle = d.c; g.fill();
+      }
+      // 每 1.5 秒整屏切换一次背景（历史"最坏场景"）
+      if (Math.floor(t / 1.5) % 2 === 1) {
+        g.fillStyle = 'rgba(255,255,255,.10)'; g.fillRect(0, 0, w, h);
+      }
+    };
+    perCycle = function () { };
+  }
+
+  /* ---- scroll：长页匀速滚动（确定性） ---- */
+  function buildScroll() {
+    var rows = '';
+    for (var i = 0; i < 260; i++) {
+      rows += '<div class="row"><b>' + (i + 1) + '</b><span>滚动可读性测试 · 第 ' + (i + 1) +
+        ' 行 · 这一行的中文如果糊成一片，就说明降采样+低码率把细节吃掉了 · ABCDEFG 0123456789</span></div>';
+    }
+    content.innerHTML = '<div id="sc"><div id="scIn">' + rows + '</div></div>';
+    var inner = document.getElementById('scIn');
+    perFrame = function (t) {
+      var total = inner.scrollHeight, viewH = box.clientHeight;
+      inner.style.transform = 'translateY(' + (-((t * 260) % Math.max(1, total - viewH))) + 'px)';
+    };
+    perCycle = function () { inner.style.transform = 'translateY(0)'; };
+  }
+
+  /* ---- complex：高复杂度动态（1px 棋盘 + 随机噪点 + 色带 + 文字墙，匀速滚动）----
+     对标 2026-11-15 那轮「4K 高复杂度动态」：UU 在这类画面上会自己把码率拉到 35~47M，
+     白底文字页只会给几 Mbps（压缩率太高，看不出差距）。 */
+  function buildComplex() {
+    var cv = document.createElement('canvas');
+    content.innerHTML = ''; content.appendChild(cv);
+    var g = cv.getContext('2d');
+    // ① 1px 棋盘 pattern
+    var chk = document.createElement('canvas'); chk.width = 2; chk.height = 2;
+    var cg = chk.getContext('2d');
+    cg.fillStyle = '#fff'; cg.fillRect(0, 0, 2, 2);
+    cg.fillStyle = '#000'; cg.fillRect(0, 0, 1, 1); cg.fillRect(1, 1, 1, 1);
+    // ② 噪点 pattern（预生成一次，之后每帧只做一次 drawImage，避免每帧算随机数）
+    var nz = document.createElement('canvas'); nz.width = 256; nz.height = 256;
+    var ng = nz.getContext('2d'); var id = ng.createImageData(256, 256);
+    var seed = 12345;
+    function rnd() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+    for (var i = 0; i < id.data.length; i += 4) {
+      var v = Math.floor(rnd() * 256);
+      id.data[i] = v; id.data[i + 1] = v; id.data[i + 2] = v; id.data[i + 3] = 255;
+    }
+    ng.putImageData(id, 0, 0);
+    var chkPat = null, nzPat = null;
+    onResize = function () {
+      cv.width = box.clientWidth; cv.height = box.clientHeight;
+      chkPat = g.createPattern(chk, 'repeat');
+      nzPat = g.createPattern(nz, 'repeat');
+    };
+    onResize();
+    var rows = [];
+    for (var r = 0; r < 200; r++) {
+      rows.push('第 ' + (r + 1) + ' 行 · 细笔画 一丨丿乀亅乙乚亠冫丬 · ABCDEFGHIJ 0123456789 · 低码率下最先糊的就是这一行');
+    }
+    perFrame = function (t) {
+      var w = cv.width, h = cv.height;
+      g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+      var bandH = h / 6, off = (t * 340) % (bandH * 2.4);
+      // ③ 滚动 + 六条渐变色带
+      for (var b = -1; b < 7; b++) {
+        var y = b * bandH * 1.0 + off % (bandH || 1);
+        var hue = ((b + 6) * 55 + t * 3) % 360;
+        var grad = g.createLinearGradient(0, y, w, y + bandH);
+        grad.addColorStop(0, 'hsl(' + hue + ',85%,52%)');
+        grad.addColorStop(1, 'hsl(' + ((hue + 60) % 360) + ',85%,32%)');
+        g.fillStyle = grad; g.fillRect(0, y, w, bandH);
+      }
+      // ④ 1px 棋盘（最吃码率的部分）
+      g.save(); g.globalAlpha = 0.55;
+      g.translate(0, -((t * 220) % 400));
+      g.fillStyle = chkPat; g.fillRect(0, 0, w, h + 400);
+      g.restore();
+      // ⑤ 噪点
+      g.save(); g.globalAlpha = 0.35;
+      g.translate(-((t * 90) % 256), -((t * 130) % 256));
+      g.fillStyle = nzPat; g.fillRect(0, 0, w + 256, h + 256);
+      g.restore();
+      // ⑥ 文字墙（滚动）
+      var lineH = Math.max(16, Math.round(h * 0.016));
+      var y0 = -((t * 90) % (lineH * 3));
+      g.font = lineH + 'px "Microsoft YaHei",sans-serif';
+      g.textBaseline = 'top';
+      for (var i = 0; i < 90; i++) {
+        var yy = y0 + i * lineH * 1.35;
+        if (yy > h) break;
+        var k = Math.floor((i + Math.floor(t * 4)) % rows.length);
+        g.fillStyle = (i % 2) ? 'rgba(0,0,0,.85)' : 'rgba(255,255,255,.92)';
+        g.fillText(rows[k], (i % 3) * 40 + 20, yy);
+      }
+    };
+    perCycle = function () { };
+  }
+  function buildGray() {
+    var steps = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+    var h = '';
+    steps.forEach(function (v) {
+      h += '<i style="background:rgb(' + v + ',' + v + ',' + v + ');color:' +
+        (v > 128 ? '#000' : '#fff') + '">' + v + '</i>';
+    });
+    content.innerHTML = '<div id="gr">' + h + '</div>';
+  }
+
+  /* ---- photo：需要 ?img= ---- */
+  function buildPhoto() {
+    if (!IMG) { content.innerHTML = '<div style="color:#f66;font-size:2vw;padding:2vw">缺 ?img= 参数</div>'; return; }
+    content.innerHTML = '<img class="full" id="ph" src="' + IMG + '">';
+    perCycle = function () { var p = document.getElementById('ph'); if (p) { p.style.transform = 'none'; } };
+  }
+
+  /* ---- video：需要 ?vid= ---- */
+  function buildVideo() {
+    if (!VID) { content.innerHTML = '<div style="color:#f66;font-size:2vw;padding:2vw">缺 ?vid= 参数</div>'; return; }
+    content.innerHTML = '<video class="full" id="vd" src="' + VID + '" muted playsinline loop></video>';
+    var v = document.getElementById('vd');
+    try { v.play(); } catch (e) {}
+    perCycle = function () { var e2 = document.getElementById('vd'); if (e2) { try { e2.currentTime = 0; e2.play(); } catch (e) {} } };
+  }
+
+  switch (SCENE) {
+    case 'quality': buildQuality(); break;
+    case 'scroll':  buildScroll();  break;
+    case 'complex': buildComplex(); break;
+    case 'gray':    buildGray();     break;
+    case 'photo':   buildPhoto();    break;
+    case 'video':   buildVideo();    break;
+    default:        buildMotion();   break;
+  }
+  layout();
+
+  var FROZEN = (FT !== null && FT !== '' && isFinite(Number(FT)));
+  var FT_SEC = FROZEN ? Math.max(0, Math.min(CYCLE - 0.001, Number(FT))) : 0;
+
+  function tick(now) {
+    var t = FROZEN ? FT_SEC : (now - t0) / 1000;
+    if (!FROZEN && t >= CYCLE) { resetCycle(); t = 0; }
+    bTime.textContent = t.toFixed(3);
+    if (perFrame) perFrame(t);
+    requestAnimationFrame(tick);
+  }
+  if (FROZEN) bCycle.textContent = '1';
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

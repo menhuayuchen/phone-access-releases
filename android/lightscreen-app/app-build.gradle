@@ -18,8 +18,8 @@ android {
         applicationId 'com.lightscreen.app'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '0.1-spike'
+        versionCode 400
+        versionName '2.4'
     }
 
     buildTypes {

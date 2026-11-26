@@ -69,7 +69,7 @@ const count = (rel, re) => (read(rel).match(re) || []).length;
 
 // §4 工具与环境
 {
-  const ps1 = ['app/supervise.ps1', 'app/power-apply.ps1', 'app/start-screen.ps1'];
+  const ps1 = ['app/supervise.ps1', 'app/power-apply.ps1', 'app/start-screen.ps1', 'release-tools/build-capture.ps1'];
   const withBom = ps1.filter((f) => {
     try { const b = readFileSync(join(ROOT, f)); return b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF; } catch { return false; }
   });

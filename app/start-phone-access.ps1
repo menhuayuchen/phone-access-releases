@@ -356,14 +356,24 @@ if ($enableWebConsole) {
     Write-Qr $loginUrl (Join-Path $here 'login-url.txt') (Join-Path $here 'qr-login.png') | Out-Null
   }
   if ($qrPath -and -not $Quiet) { Start-Process -FilePath $qrPath }
+# 2026-11-27 S3: mask ?k= in printed URLs when stdout is redirected (supervisor/autostart logs).
+# The full URLs are still written to screen-url.txt / screen-url-ip.txt / phone-url.txt / QR files.
+$script:__maskKey = $true
+try { $script:__maskKey = [bool][Console]::IsOutputRedirected } catch { $script:__maskKey = $true }
+function Mask-KeyUrl([string]$u) {
+    if (-not $u) { return $u }
+    if (-not $script:__maskKey) { return $u }
+    return [regex]::Replace($u, '(?<=[?&])k=[^&\s]+', 'k=******')
+}
+
 
   Write-Host ''
   Write-Host 'Permanent login (never expires, no rescan):'
-  if ($loginUrl) { Write-Host "  $loginUrl" } else { Write-Host '  (screen key missing)' }
+  if ($loginUrl) { Write-Host ('  ' + (Mask-KeyUrl $loginUrl)) } else { Write-Host '  (screen key missing)' }
   Write-Host 'Tailnet by name (MagicDNS):'
-  if ($tailUrl) { Write-Host "  $tailUrl" } else { Write-Host '  (Tailscale not connected)' }
+  if ($tailUrl) { Write-Host ('  ' + (Mask-KeyUrl $tailUrl)) } else { Write-Host '  (Tailscale not connected)' }
   Write-Host 'Tailnet by IP (no DNS needed):'
-  if ($ipUrl) { Write-Host "  $ipUrl" }
+  if ($ipUrl) { Write-Host ('  ' + (Mask-KeyUrl $ipUrl)) }
 } else {
   Write-Host ''
   # 客户可见文案：不提控制台程序。顺带把"能装成 App"的 https 地址也标出来。
@@ -371,13 +381,13 @@ if ($enableWebConsole) {
   $surl = Join-Path $here 'screen-url.txt'
   $surlIp = Join-Path $here 'screen-url-ip.txt'
   if (Test-Path $surl) {
-    $main = (Get-Content $surl -Raw).Trim()
+    $main = (Get-Content $surl -Raw).Trim(); if ($script:__maskKey) { $main = Mask-KeyUrl $main }
     if ($main -match '^https://') {
       Write-Host ('  主入口（https，可在手机上"添加到主屏幕"）: ' + $main)
     } else {
       Write-Host ('  主入口: ' + $main)
     }
   } else { Write-Host '  主入口: (未生成，Tailscale 可能没连上)' }
-  if (Test-Path $surlIp) { Write-Host ('  备用入口（http，数字 IP）: ' + (Get-Content $surlIp -Raw).Trim()) }
+  if (Test-Path $surlIp) { Write-Host ('  备用入口（http，数字 IP）: ' + (Mask-KeyUrl ((Get-Content $surlIp -Raw).Trim()))) }
 }
 if (-not $Quiet) { Read-Host 'Press Enter to exit' }

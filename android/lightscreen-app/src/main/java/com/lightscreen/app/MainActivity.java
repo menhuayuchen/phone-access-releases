@@ -923,7 +923,7 @@ public class MainActivity extends Activity {
     }
 
     // 2026-11-14：检查安卓壳更新（读官网 version.json，只比 versionCode；有新版给下载按钮）
-    private static final int APP_CODE = 319;   // 与 build-apk.ps1 的 -VersionCode 保持同步
+    private static final int APP_CODE = 400;   // 与 build-apk.ps1 的 -VersionCode 保持同步（2026-11-27 发 2.4）
     private static final String UPDATE_JSON = "https://menhuayuchen.github.io/phone-access-releases/android/version.json";
     // 2026-11-18：原生播放器的请求码（它的「设置」按钮要把用户送回页面的设置面板）
     private static final int REQ_NATIVE = 0x4E41;

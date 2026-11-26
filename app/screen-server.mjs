@@ -1,5 +1,5 @@
 import { PAGE, PAGE_VER } from './page.mjs';
-import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes } from './policy.mjs';
+import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
 // Screen viewer for the phone/tablet: serves the JPEG frames written by capture.exe as a
@@ -272,7 +272,12 @@ function saveH264QualityState() {
     // 历史上这里还存 width/fps/kbps，但 2026-11-17 起配置文件的这三项已经优先，
     // loadH264QualityState() 也**只读 irMs** —— 留着它们只会误导（看文件的人以为还在生效，
     // 实际改了配置却看到状态文件里是别的值，会以为"配置没生效"）。
-    writeFileSync(H264Q_STATE, JSON.stringify({ irMs: H264_IR_MS, at: Date.now() }), 'utf8');
+    // 2026-11-26【补 autoTier】：中继自动档的阶梯位置也落盘 —— 否则每次重启服务都归 0，
+    // 真中继的用户每次重启都要从第 1 级（1280@20/2M）重新爬（要靠"一整场干净会话"才能+1）。
+    // 只存这一个整数，不碰 width/fps/kbps（那三项仍然只认配置）。
+    const o = { irMs: H264_IR_MS, at: Date.now() };
+    try { if (typeof AUTO_TIER === 'number' && AUTO_TIER >= 0) o.autoTier = AUTO_TIER; } catch { }
+    writeFileSync(H264Q_STATE, JSON.stringify(o), 'utf8');
   } catch { }
 }
 function loadH264QualityState() {
@@ -306,6 +311,12 @@ let H264_REQ = { width: H264_W, fps: H264_FPS, kbps: H264_KBPS };
 // 只在 auto:true 的请求里写；用户显式改档（不带 auto）时清空 —— 这条规则保证：
 // **自动调整永远不冒充用户的选择**。
 let H264_AUTO = { at: 0, from: 0, to: 0 };
+// 2026-11-26【兜底编码上限·如实告知】：走到 ffmpeg 分支后，宽被压到 1600 是**静默**的 ——
+// 用户在设置里选了 2560，画面却是 1600×686，面板还显示 2560（现场视频就是这么回事）。
+// 这里记一条"这次起流为什么被压"，随 /h264-quality 与 /h264-status 回给页面去解释。
+// 只在**真的压了**（用户要的比 1600 宽 / 30fps 大）时写；换到 native/mf 后端时清零。
+// 字段：{ at, enc, width, height, fps, askedW, askedFps, why }
+let H264_FB_CAP = null;
 // 2026-11-21（用户定的策略）：**只在「全自动」档**给一个"视觉无损"的码率上限；
 // 用户在设置里手动选的档位**一律照旧**（手动档有绝对权威，配置里的 kbps 就是它的上限）。
 // 判断依据：最近一次生效的画质请求是 auto:true 还是 auto:false。
@@ -322,13 +333,53 @@ const RELAY_CAP = { w: 1920, fps: 30, kbps: 8000 };
 // 自动档在中继上不是"一刀切 1080p"，而是「保守起点 + 干净会话逐级抬到设备上限」；
 // 手动档**绝不强制降档**（用户 2026-11-24 明确要求：手动挡不能被锁死上限）。
 let AUTO_TIER = 0;             // 中继自动档当前阶梯（0 最保守，进到最后一格=设备上限）
+// 2026-11-26【阶梯落盘】：重启服务不再归 0。**只读取回一个整数**，其它一律不改；
+// 文件里没有/非法/越界 → 保持 0（等价于"没这机制"，fail-open）。
+function loadAutoTierState() {
+  try {
+    const s = JSON.parse(readFileSync(H264Q_STATE, 'utf8').replace(/^\uFEFF/, ''));
+    const t = Number(s && s.autoTier);
+    if (Number.isInteger(t) && t >= 0 && t < RELAY_AUTO_LADDER.length) {
+      AUTO_TIER = t;
+      try { console.log('h264: [policy] 恢复中继自动档第 ' + (AUTO_TIER + 1) + '/' + RELAY_AUTO_LADDER.length + ' 级（来自 h264-quality.state.json）'); } catch { }
+    }
+  } catch { }
+}
+try { loadAutoTierState(); } catch { }
+// 2026-11-26【口径不一修复 · 真机排障时抓到】：同一个链路策略有两处调用，输入却不一样 ——
+//   `relayAutoCap()` 用 max(AUTO_TIER, relayStartTier(rtt))（按实测 RTT 选起点），
+//   而 `/h264-quality` 的 auto 夹子与 `/h264-status` 的回显只用了裸 AUTO_TIER（永远从第 1 级起）。
+// 后果：RTT 明明是"正常中继"（该从第 3 级 1920@30 起），自动档仍被夹在第 1 级 1280@20；
+//       而且状态里报的等级 ≠ 实际生效的等级（现场：全自动 1280×548@10fps，用户以为档位坏了）。
+// 现在收口成一个只读函数，三处统一用它。**只读现状，不改任何参数。**
+function currentAutoTier() {
+  try {
+    const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0;
+    const _t = Math.max(Number(AUTO_TIER) || 0, relayStartTier(_rtt));
+    return Math.max(0, Math.min(RELAY_AUTO_LADDER.length - 1, _t));
+  } catch { return Math.max(0, Number(AUTO_TIER) || 0); }
+}
 // 只验证不执行（排障/灰度用）：PA_POLICY_VERIFY=1 时策略只回显、不改任何参数
 const POLICY_VERIFY = process.env.PA_POLICY_VERIFY === '1';
-let PEER_LINK = { at: 0, kind: '', relay: '', selfDerp: '', selfDerpCity: '', peerRelay: '', peerDirect: null, peerHost: '', peerAddrCount: 0, peerCurAddr: '' };
+// 2026-11-26【起流宽限期·Tailscale 语义】用户指出并当场复现：Tailscale 是「先 DERP 保底，
+// 有了流量之后才升级到直连」。而**观众连上之前那条链路是空闲的**，空闲时 Tailscale 会把直连收回、
+// 只留 DERP —— 于是我们"起流时判一次链路"几乎必然判成中继（实测本机：手机 CurAddr 为空、
+// 握手 122 秒前，切过去就是 relay；一分钟前它还是 10.120.54.40 直连）。
+// 结论：**起流那一刻的判定不可信**。给每个观众会话一个宽限窗口：窗口内不压宽/帧（只压码率护队列），
+// 窗口结束时用强制刷新后的新鲜判定（观众接入 0/5/15 秒各刷一次）再决定。
+const LINK_GRACE_MS = 10000;
+let LINK_GRACE_UNTIL = 0;
+let PEER_LINK = { at: 0, kind: '', relay: '', selfDerp: '', selfDerpCity: '', peerRelay: '', peerDirect: null, peerHost: '', peerAddrCount: 0, peerCurAddr: '', why: '', peerHsAgeMs: null };
 let __peerLinkBusy = false;
-function peerLinkRefresh() {
+// 2026-11-26【force 参数真的实现了】：原来函数签名是 `peerLinkRefresh()`（**不收参数**），
+// 而三处调用写的是 `peerLinkRefresh(true)`（"连上就重查"）→ 参数被无视、全部撞上 30 秒守卫变成空操作。
+// 后果：手机接入后 Tailscale 在 1~10 秒内完成 DERP→直连升级，我们却最长要等 30 秒才看见，
+// 这段时间里全自动档一直被按在中继档上（客户看到的就是"刚连上很糊，过一会儿才好"）。
+// 现在：force=true 时绕过 30 秒守卫，但仍保留 1.5 秒最小间隔（防抖 + 防 spawn 风暴）。
+function peerLinkRefresh(force) {
   if (__peerLinkBusy) return;
-  if (Date.now() - (PEER_LINK.at || 0) < 30000) return;
+  const _minGap = force ? 1500 : 30000;
+  if (Date.now() - (PEER_LINK.at || 0) < _minGap) return;
   __peerLinkBusy = true;
   PEER_LINK.at = Date.now();
   // 2026-11-24【测试钩子】：h264-force-link.json 存在时强制链路判定（{"kind":"relay","relay":"测试中继"}），
@@ -352,16 +403,18 @@ function peerLinkRefresh() {
     .then(function () { return tailscaleSummary(); })
     .then(function (ts) {
       const peers = (ts && Array.isArray(ts.peers)) ? ts.peers : [];
-      const on = peers.filter(function (p) { return p && p.online; });
-      // 2026-11-24【防误伤】：只有**手机/平板**才是画面观众；电脑浏览器很可能就是本机（127.0.0.1，
-      // 根本没走 tailnet），拿"任意在线 peer"判链路会把本地观看误判成中继。所以只认移动端；
-      // 没有移动端在线就不判（= 不降档），宁可不优化也不要误降客户画质。
-      const mob = on.filter(function (p) { return /android|ios|iphone|ipad/i.test(String(p.os || '')); });
-      const direct = mob.find(function (p) { return p.direct === true; });
-      const pick = direct || mob[0] || null;
+      // 2026-11-26【判据换成纯函数 pickLinkPeer（app/policy.mjs，带 12 例单测）】：
+      //   只认"≤150 秒内真有握手/写入"的移动端（WireGuard 每 120 秒重握手，所以窗口必须 >120）；
+      //   其中任一已升级直连 → 直连；否则才是中继。**没有活跃移动端 = 没有证据 = 不判、不压档。**
+      // 旧逻辑的两个误伤点（本机现场都踩到了）：
+      //   ① 把"control 面 online"当"在走流量" —— 一台从未握手的息屏平板（小新平板11）也在 online 里；
+      //   ② 先找 direct 再退回 mob[0] —— 会被"闲置的直连设备"骗成直连，也会被"闲置的中继设备"骗成中继。
+      const lp = pickLinkPeer(peers);
+      const pick = lp.pick || null;
       const prev = PEER_LINK.kind;
-      PEER_LINK.kind = pick ? (pick.direct ? String(pick.kind || 'direct') : 'relay') : '';
-      PEER_LINK.relay = (pick && !pick.direct) ? String(pick.relayZh || pick.relay || '') : '';
+      PEER_LINK.kind = lp.kind || '';
+      PEER_LINK.why = String(lp.why || '');
+      PEER_LINK.relay = (PEER_LINK.kind === 'relay') ? String(pick.relayZh || pick.relay || '') : '';
       // 2026-11-24：记下"两端各自的家中继" —— 用户问"为什么电脑和手机走的不是同一个中继"，
       // 答案就在这两个字段：家不同 → 流量要 DERP→DERP 转发 → 往返是两段之和（现场 500~800ms）。
       PEER_LINK.selfDerp = String((ts && ts.selfDerp) || '');
@@ -371,10 +424,13 @@ function peerLinkRefresh() {
       PEER_LINK.peerHost = pick ? String(pick.host || '') : '';
       PEER_LINK.peerAddrCount = pick ? (Number(pick.addrCount) || 0) : 0;
       PEER_LINK.peerCurAddr = pick ? String(pick.curAddr || '') : '';
+      PEER_LINK.peerHsAgeMs = pick ? (Number(pick.hsAgeMs) || 0) : null;
       if (PEER_LINK.kind !== prev) {
         try {
           console.log('h264: [link] 手机↔电脑链路=' + (PEER_LINK.kind || '未知')
-            + (PEER_LINK.kind === 'relay' ? ('（走中继 ' + (PEER_LINK.relay || '?') + '，全自动档会主动降档）') : ''));
+            + (PEER_LINK.kind === 'relay' ? ('（走中继 ' + (PEER_LINK.relay || '?') + '，全自动档会主动降档）') : '')
+            + '　依据：' + PEER_LINK.why
+            + (pick ? ('；peer=' + String(pick.host || '').slice(0, 12) + ' 握手 ' + Math.round((Number(pick.hsAgeMs) || 0) / 1000) + 's 前') : ''));
         } catch { }
       }
     })
@@ -382,6 +438,7 @@ function peerLinkRefresh() {
       // 2026-11-24【逻辑收口】：tailscale status 失败（服务停了/被杀软拦）时**必须清空**链路判定，
       // 否则上一次的 'relay' 会一直留着 → 全自动档被永久压在 1080p（客户会以为"画质再也回不去了"）。
       PEER_LINK.kind = ''; PEER_LINK.relay = '';
+      PEER_LINK.why = 'tailscale 状态读不到（服务没在跑/被拦）→ 不判链路、不压档';
       PEER_LINK.at = Date.now() - 25000;   // 25 秒后允许再试（不要等满 30 秒）
     })
     .finally(function () { __peerLinkBusy = false; });
@@ -395,7 +452,7 @@ function relayAutoCap() {
   try {
     // 2026-11-24：起点由**实测 RTT** 决定（远中继直接 720p@20/2M），跑干净了再由阶梯往上抬。
     const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0;
-    const _tier = Math.max(AUTO_TIER, relayStartTier(_rtt));
+    const _tier = currentAutoTier();
     const d = policyDecide({
       mode: H264_MODE_AUTO ? 'auto' : 'manual',
       link: PEER_LINK.kind || 'unknown',
@@ -404,6 +461,17 @@ function relayAutoCap() {
       verifyOnly: POLICY_VERIFY,
     });
     if (!d || !d.enforce || !d.caps) return null;
+    // 2026-11-26【宽限窗口】：观众刚连上的 10 秒内，链路判定还停在"空闲期的 DERP"上（见 LINK_GRACE_MS），
+    // 这时**不压宽度/帧率**（把判定权留给窗口内 0/5/15 秒的强制刷新），只保留码率上限护住发送队列。
+    // w/fps 返回 0 = 调用方按"这一项不设限"处理（/h264-quality 的夹子本来就判 >0）。
+    try {
+      if (Date.now() < LINK_GRACE_UNTIL) {
+        return {
+          w: 0, fps: 0, kbps: Number(d.caps.kbps) || 0,
+          relay: PEER_LINK.relay || '', tier: d.tier, rtt: _rtt, grace: 1,
+        };
+      }
+    } catch { }
     return { w: d.caps.w, fps: d.caps.fps, kbps: Number(d.caps.kbps) || 0, relay: PEER_LINK.relay || '', tier: d.tier, rtt: _rtt };
   } catch { return null; }
 }
@@ -774,6 +842,10 @@ function devProfLoad() {
         // 2026-11-20：**这两个字段必须保住**。这里是白名单式重建，漏掉就会被静默丢弃 ——
         // 而服务每次更新/重启都会重新 load 一次，等于"带宽上限一到重启就失效"。
         bwCapW: Math.max(0, Number(v.bwCapW) || 0), bwCapAt: Number(v.bwCapAt) || 0,
+        // 2026-11-27【写配置的证据计数】：devProfNoteFail 想改 product.config.json 时，要求
+        // "跨两次独立故障"（downSessions≥2 且跨度≥5 分钟）。这两个字段必须一起持久化 ——
+        // 白名单重建漏掉就会每次重启归零，等于这个门槛永远过不去（配置再也修不回来）。
+        downSessions: Math.max(0, Number(v.downSessions) || 0), firstDownAt: Number(v.firstDownAt) || 0,
         at: Number(v.at) || 0, devAt: Number(v.devAt) || 0
       };
       n++;
@@ -787,7 +859,7 @@ function devProfEntry(cid) {
   if (!k) return null;
   let p = DEVPROF[k];
   if (!p) {
-    p = DEVPROF[k] = { step: 0, fails: 0, okSince: 0, lastStepAt: 0, lastStepDownAt: 0, cap: null, at: 0, devAt: 0 };
+    p = DEVPROF[k] = { step: 0, fails: 0, okSince: 0, lastStepAt: 0, lastStepDownAt: 0, cap: null, at: 0, devAt: 0, downSessions: 0, firstDownAt: 0 };
     // 防无界增长：超过 200 台就丢最久没来过的
     const keys = Object.keys(DEVPROF);
     if (keys.length > 200) {
@@ -1076,13 +1148,24 @@ function bwCapSessionEnd(st) {
     try {
       if (H264_MODE_AUTO && PEER_LINK.kind === 'relay') {
         const clean = sustained >= ceil * 0.6;
-        const before = AUTO_TIER;
-        AUTO_TIER = nextTier(AUTO_TIER, clean);
-        if (AUTO_TIER !== before) {
-          const s = RELAY_AUTO_LADDER[AUTO_TIER];
-          console.log('h264: [policy] 中继自动档' + (clean ? '抬档' : '退档') + '：第 ' + (before + 1) + ' → 第 ' + (AUTO_TIER + 1)
-            + ' 级（' + (clean ? '上一场跑满' : '上一场拥塞') + '，下次连接生效；' + (s ? (s.w + 'x?@' + s.fps) : '') + '）');
-          try { h264LogEvent('策略: 中继自动档 ' + (before + 1) + '→' + (AUTO_TIER + 1) + ' 级'); } catch { }
+        // 2026-11-26【别和"运行中抬档"叠成一场 +2】：本场已经由 h264TierTick 抬过一级的话，
+        // 会话结束这一下**不再抬**（否则一场干净会话能连升两级，重建两次、还容易升过头）。
+        // 降档不受影响（拥塞该退就退）。
+        const _climbedThisSession = !!(
+          h264.tierAdvancedAt && (Date.now() - Number(h264.tierAdvancedAt) < 30 * 60 * 1000)
+        );
+        if (clean && _climbedThisSession) {
+          try { console.log('h264: [policy] 上一场跑满，但本场已由「运行中抬档」升过一级 → 不再重复抬档（防一场 +2）'); } catch { }
+        } else {
+          const before = AUTO_TIER;
+          AUTO_TIER = nextTier(AUTO_TIER, clean);
+          if (AUTO_TIER !== before) {
+            try { saveH264QualityState(); } catch { }
+            const s = RELAY_AUTO_LADDER[AUTO_TIER];
+            console.log('h264: [policy] 中继自动档' + (clean ? '抬档' : '退档') + '：第 ' + (before + 1) + ' → 第 ' + (AUTO_TIER + 1)
+              + ' 级（' + (clean ? '上一场跑满' : '上一场拥塞') + '，下次连接生效；' + (s ? (s.w + 'x?@' + s.fps) : '') + '）');
+            try { h264LogEvent('策略: 中继自动档 ' + (before + 1) + '→' + (AUTO_TIER + 1) + ' 级'); } catch { }
+          }
         }
       }
     } catch { }
@@ -1121,6 +1204,11 @@ function devProfNoteFail(cid, lastFrameMs) {
   p.fails = 0; p.okSince = 0;
   p.step = Math.min(8, (Number(p.step) || 0) + 1);
   p.lastStepDownAt = Date.now();
+  // 2026-11-27【跨故障证据计数】：给"要不要动配置文件"用（见下面那段）。只在真的降档时 +1。
+  try {
+    p.downSessions = (Number(p.downSessions) || 0) + 1;
+    if (!Number(p.firstDownAt)) p.firstDownAt = Date.now();
+  } catch { }
   // 2026-11-18（S0 验证）：如果这次失败发生在"试探性提档"期间 → 把 cap 回滚到提档前的值。
   // 否则 cap 会永远停在设备跑不动的档位（只加 step 不改 cap，step 自愈后又会撞一次）。
   if (p.probeUp && p.capBefore) {
@@ -1136,19 +1224,34 @@ function devProfNoteFail(cid, lastFrameMs) {
   } catch { }
   // 2026-11-18（交接里的已知债）：**配置里的宽度也要跟着降** —— 否则配置文件仍写着解不动的档位，
   // 下次开机还会先撞一次（观感就是'一启动黑一下再恢复'）。只在'配置 > 新天花板'且有证据时才动。
+  // 2026-11-27【加证据门槛 + 备份】：原来只要"连续 2 次没帧"就改配置，而那 2 次可能来自同一次瞬时故障
+  // （编码器重建 / 熄屏 / HDR 预处理器起流慢 —— h264RescueTick 只要唯一观众 8 秒没帧就调这里）。
+  // 一次抖动就把客户配置永久改小，和 AGENTS §6「配置被服务端写回」是同一个坑。
+  // 现在要求：**至少 2 次独立降档，且跨度 ≥ 5 分钟**（跨会话证据）；改之前先备份，并把这件事写进事件环。
   try {
     const _lim2 = devProfCeiling(cid);
     const _cw = Number(cfgH264.width) || 0;
+    const _episodes = Number(p.downSessions) || 0;
+    const _span = Date.now() - (Number(p.firstDownAt) || 0);
     if (_lim2 && Number(_lim2.w) > 0 && _cw > Number(_lim2.w)) {
-      const _j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, ''));
-      _j.screen = _j.screen || {};
-      _j.screen.h264 = _j.screen.h264 || {};
-      _j.screen.h264.width = Number(_lim2.w);
-      writeFileSync(CFG_FILE, JSON.stringify(_j, null, 4), 'utf8');
-      cfgH264.width = Number(_lim2.w);
-      cfgH264Seen.width = Number(_lim2.w);
-      try { cfgMtime = statSync(CFG_FILE).mtimeMs; } catch { }
-      console.log('[devprof] 配置宽度 ' + _cw + ' 超过这台设备上限 ' + _lim2.w + ' → 已同步降到配置（下次开机不再先撞）');
+      if (_episodes < 2 || _span < 5 * 60 * 1000) {
+        console.log('[devprof] 配置宽度 ' + _cw + ' > 这台设备上限 ' + _lim2.w
+          + '，但证据不足（降档 ' + _episodes + ' 次 / 跨度 ' + Math.round(_span / 1000) + ' 秒）→ **不改配置**，只降设备记忆');
+      } else {
+        const _j = JSON.parse(readFileSync(CFG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+        const _bak = CFG_FILE + '.bak-devprof-' + new Date().toISOString().replace(/[:.]/g, '-');
+        try { writeFileSync(_bak, JSON.stringify(_j, null, 4), 'utf8'); } catch { }
+        _j.screen = _j.screen || {};
+        _j.screen.h264 = _j.screen.h264 || {};
+        _j.screen.h264.width = Number(_lim2.w);
+        writeFileSync(CFG_FILE, JSON.stringify(_j, null, 4), 'utf8');
+        cfgH264.width = Number(_lim2.w);
+        cfgH264Seen.width = Number(_lim2.w);
+        try { cfgMtime = statSync(CFG_FILE).mtimeMs; } catch { }
+        console.log('[devprof] 配置宽度 ' + _cw + ' 超过这台设备上限 ' + _lim2.w + '（跨 ' + _episodes
+          + ' 次独立降档、跨度 ' + Math.round(_span / 60000) + ' 分钟）→ 已同步降到配置（备份 ' + String(_bak).split(/[\\/]/).pop() + '）');
+        try { h264LogEvent('降档同步配置：width ' + _cw + ' → ' + _lim2.w + '（' + _episodes + ' 次降档/跨度 ' + Math.round(_span / 60000) + ' 分钟）'); } catch { }
+      }
     }
   } catch (e) { try { console.log('[devprof] 同步配置宽度失败: ' + String((e && e.message) || e)); } catch { } }
 }
@@ -1479,10 +1582,14 @@ let H264_DISABLED_UNTIL = 0;
 function humanizeEncoderError(raw) {
   const s = String(raw || '');
   if (!s) return '';
-  // 安装包不完整（精简 ffmpeg 缺某个编码器）—— 这类错误我们自己的探针也可能撞到
-  if (/Automatic encoder selection failed|wrapped_avframe|Unknown encoder/i.test(s)) return '安装包缺少编码组件，请重新安装';
+  // 安装包不完整（精简 ffmpeg 缺某个编码器）—— 这类错误我们自己的探针也可能撞到。
+  // 2026-11-27【第一个匹配不许是良性横幅】：原来这条里带 `wrapped_avframe`，而它是 ffmpeg 对
+  // lavfi/滤镜源的**常见横幅行**，几乎任何失败的 stderr 都可能带着它 → 第一匹配命中，把"桌面复制
+  // 被拒/驱动异常"等原因统统翻成"请重新安装"，客户照做就是白折腾（和 §9"检查器不许扫正文"同类）。
+  // 只认这三类**明确**的组件缺失信号。
+  if (/Automatic encoder selection failed|Unknown encoder|Cannot find encoder|Encoder [^ ]* not found/i.test(s)) return '安装包缺少编码组件，请重新安装';
   if (/Nothing was written into output file|received no packets/i.test(s)) return '采集或编码器没有产出画面';
-  if (/Error while opening encoder|Could not open encoder|Encoder .*not found/i.test(s)) return '视频编码器初始化失败（这台电脑的显卡编码器不可用）';
+  if (/Error while opening encoder|Could not open encoder/i.test(s)) return '视频编码器初始化失败（这台电脑的显卡编码器不可用）';
   if (/Cannot load nvcuda|OpenEncodeSessionEx|no capable devices|Failed to setup NVENC/i.test(s)) return 'NVIDIA 编码器不可用（驱动或会话问题）';
   if (/Device creation failed|Failed to initialise|Could not create device|d3d11|DXGI|ddagrab/i.test(s)) return '显卡采集设备创建失败（驱动或显示状态异常）';
   if (/access denied|denied|not permitted|Impossible to open the device/i.test(s)) return '桌面复制被拒绝（锁屏 / 远程桌面 / 被其他程序占用）';
@@ -1845,6 +1952,14 @@ let h264WsGapCount = 0;       // 触发 gap（进入"等关键帧"）的次数�
 // 2026-11-19：**gap 要按流分开计**。以前只有一个全局计数，第二路的设备一卡，
 // 主路的 ABR 会跟着降码率 —— 这正是"第二路影响主路"的耦合点。
 let h264WsGap1 = 0;           // 主路（stream=1）的 gap 次数
+// 2026-11-27【重连风暴熔断的常量】：日志/注释必须从这里派生。
+// 历史坑：2026-11-21 把"3 次/90 秒"调成"4 次/60 秒"、禁升 3 分钟之后，日志仍写
+// "90 秒内重连 4 次 / 10 分钟内不许再升" → 看日志的人会算错阈值，照注释改代码也会错。
+const LOOPBREAK_WINDOW_MS = 60000;    // 多久内数重连次数
+const LOOPBREAK_MAX = 4;              // 几次算"风暴"
+const LOOPBREAK_BAN_MS = 180000;      // 禁升多久（稳定 60 秒会提前解除）
+const LOOPBREAK_WIN_S = Math.round(LOOPBREAK_WINDOW_MS / 1000);
+const LOOPBREAK_BAN_S = Math.round(LOOPBREAK_BAN_MS / 1000);
 // 2026-11-21（用户实测「切网恢复后 0.5 秒正常、接着 2 秒走调」）：
 // 观众全部走光时 ABR 会被 reset；重连后从 70%（比如 21Mbps）重新起步 → 刚恢复的链路立刻被打崩，
 // 服务端成批丢音频块（实测一次 250 块 ≈ 2.5 秒）→ 客户端不停 reset/裁样 → 听感就是「走调」。
@@ -2647,6 +2762,77 @@ setInterval(() => {
 }, 5000).unref?.();
 setInterval(() => { try { h264Abr2Tick(); } catch { } }, 2000);
 
+// 2026-11-26【中继自动档 · 运行中抬档】（用户定：阶梯落盘 + 稳定 60 秒抬一档；
+// 接受"抬档要重建编码器、画面冻结 1~2 秒"这一次代价）
+// 为什么需要：阶梯原来只在**会话结束时**按"整场是否干净"抬一级，而手机用户一场常常只有几十秒
+// → 真中继的机器可能连坐十几场都停在最低级（客户看到的就是"永远这么糊"）。现在补上"运行中也能升"，
+// 并且保证升坏了能退回去。
+// 证据（缺一不抬）：①全自动档 ②链路判定=relay（直连本来就不限制，不用抬）③有观众 + 编码器在跑
+// ④最近 60 秒 wsGap / wsDrop / 丢音频块 **零增长** ⑤不在起流宽限内 ⑥不在冷却期
+// 抬档后 20 秒观察窗（前 3 秒不计，避开重建本身的抖动）：一出现坏信号 → **立刻回退一档并锁 10 分钟**
+// （防"升上去就卡"的振荡，也防把用户当试验田）。冷却到期自动解除；会话结束的整场判定照旧，两者不冲突。
+const TIER_COOL_MS = 10 * 60 * 1000;
+const TIER_CLEAN_MS = 60 * 1000;
+const TIER_PROBE_MS = 20 * 1000;
+let TIER_COOL_UNTIL = 0;
+let TIER_PROBE = null;                                   // { at, gap, drop, audio }
+let TIER_CLEAN = { at: 0, gap: 0, drop: 0, audio: 0 };
+function h264TierTick() {
+  try {
+    if (!H264_MODE_AUTO) { TIER_CLEAN.at = 0; return; }
+    if (!h264AnyViewer() || !h264.proc) { TIER_CLEAN.at = 0; TIER_PROBE = null; return; }
+    if (PEER_LINK.kind !== 'relay') { TIER_CLEAN.at = 0; return; }
+    if (Date.now() < LINK_GRACE_UNTIL) { TIER_CLEAN.at = 0; return; }
+    const now = Date.now();
+    const gap = Number(h264WsGap1) || 0, drop = Number(h264WsDropCount) || 0, audio = Number(audioDropChunks) || 0;
+    const worse = (p) => (gap > p.gap) || (drop > p.drop) || (audio > p.audio);
+    if (TIER_PROBE) {
+      if (now < TIER_PROBE.at) return;                   // 重建抖动期不计
+      if (now - TIER_PROBE.at < TIER_PROBE_MS) {
+        if (!worse(TIER_PROBE)) return;
+        const dg = gap - TIER_PROBE.gap, dd = drop - TIER_PROBE.drop, da = audio - TIER_PROBE.audio;
+        const before = AUTO_TIER;
+        AUTO_TIER = Math.max(0, AUTO_TIER - 1);
+        TIER_PROBE = null; TIER_CLEAN.at = 0; TIER_COOL_UNTIL = now + TIER_COOL_MS;
+        try { saveH264QualityState(); } catch { }
+        try {
+          console.log('h264: [policy] 抬档后卡顿（gap+' + dg + ' 丢帧+' + dd + ' 丢音频+' + da
+            + '）→ 退回第 ' + (AUTO_TIER + 1) + '/' + RELAY_AUTO_LADDER.length + ' 级，锁 10 分钟不再自动抬');
+        } catch { }
+        try { h264LogEvent('策略: 中继自动档 ' + (before + 1) + '→' + (AUTO_TIER + 1) + ' 级（抬档失败已回退，锁 10 分钟）'); } catch { }
+        return;
+      }
+      TIER_PROBE = null;                                 // 观察通过
+    }
+    if (now < TIER_COOL_UNTIL) { TIER_CLEAN.at = 0; return; }
+    if (!TIER_CLEAN.at) { TIER_CLEAN = { at: now, gap: gap, drop: drop, audio: audio }; return; }
+    if (worse(TIER_CLEAN)) { TIER_CLEAN = { at: now, gap: gap, drop: drop, audio: audio }; return; }
+    if (now - TIER_CLEAN.at < TIER_CLEAN_MS) return;
+    if (AUTO_TIER >= RELAY_AUTO_LADDER.length - 1) { TIER_CLEAN.at = 0; return; }
+    const before = AUTO_TIER;
+    AUTO_TIER = Math.min(RELAY_AUTO_LADDER.length - 1, AUTO_TIER + 1);
+    TIER_CLEAN.at = 0;
+    TIER_PROBE = { at: now + 3000, gap: gap, drop: drop, audio: audio };
+    try { h264.tierAdvancedAt = now; } catch { }     // 本场已运行中抬过档（会话结束不再重复抬）
+    try { saveH264QualityState(); } catch { }
+    const s = RELAY_AUTO_LADDER[AUTO_TIER];
+    try {
+      console.log('h264: [policy] 中继自动档抬档：第 ' + (before + 1) + ' → ' + (AUTO_TIER + 1) + '/' + RELAY_AUTO_LADDER.length
+        + ' 级（60 秒零卡顿）→ 目标 ' + s.w + '@' + s.fps + '/' + Math.round(s.kbps / 1000) + 'M（重建一次，画面停 1~2 秒）');
+    } catch { }
+    try { h264LogEvent('策略: 中继自动档 运行中抬档 ' + (before + 1) + '→' + (AUTO_TIER + 1) + ' 级'); } catch { }
+    try {
+      let _cid = String(h264.activeCid || '');
+      if (!_cid) { try { for (const _w of h264.clients) { if (_w && _w.__cid) { _cid = String(_w.__cid); break; } } } catch { } }
+      fetch('http://127.0.0.1:' + port + '/h264-quality?k=' + encodeURIComponent(KEY), {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ width: s.w, fps: s.fps, kbps: s.kbps, auto: true, internal: true, persist: false, client: _cid }),
+      }).catch(() => { });
+    } catch { }
+  } catch { }
+}
+try { setInterval(function () { try { h264TierTick(); } catch { } }, 5000).unref?.(); } catch { }
+
   // ---- 2026-11-17（配置热重载）：改 product.config.json 不用重启就生效 ----
   // 用户反馈「我能改配置但好像不生效」：原来配置只在进程启动时 readFileSync 一次。
   // 现在的规则（只跟随，不抢用户的手动选择）：
@@ -2767,6 +2953,15 @@ setInterval(() => {
     const stale = Date.now() - base;
     if (stale < 2000) { h264WdogStrikes = 0; return; }               // 帧是新的：清零计数
     if (stale < 5000) return;                                        // 2~5 秒：观察，不动手
+    // F16：侧车拉起窗口内不判（Windows CreateProcess 同步阻塞，主线程读不到帧是"我们卡了"，
+    // 不是"编码器死了"）。窗口 3 秒，只观察不动手，且日志限流 10 秒一次。
+    if (Date.now() < Number(sidecarSpawnUntil || 0)) {
+      if (!h264.__wdogSpawnNotedAt || Date.now() - h264.__wdogSpawnNotedAt > 10000) {
+        h264.__wdogSpawnNotedAt = Date.now();
+        try { console.log('[h264-wdog] 侧车正在拉起（主线程会卡几秒）→ 本轮不判编码器，避免误重启'); } catch { }
+      }
+      return;
+    }
     h264WdogLastAct = Date.now();
     h264WdogStrikes++;
     console.log('[h264-wdog] 编码器 ' + Math.round(stale) + 'ms 没有出帧（进程在、观众在）→ 强制重启（第 ' + h264WdogStrikes + ' 次）');
@@ -3254,9 +3449,30 @@ const MF_ENC_EXE = join(HERE, 'bin', 'mf-dual.exe');
 // 体积：0 个新文件（mf-dual.exe 多一个分支，约 +2KB）；数据量 1.5B/px，比本文件里已有的
 //   screen-capture.exe → BGRA rawvideo（4B/px）先例还小 2.7×。
 // 只在这条兜底路上生效；SDR 桌面 / 双路 / 预处理起不来 → 一律维持原来的 ddagrab（fail-open）。
-let h264PreOff = false;        // 一旦这套预处理出过问题，本进程内不再用（绝不反复抖）
+let h264PreOff = false;        // 兼容旧名：等价于 h264PreDownUntil（这里保留给别处读）
+// 2026-11-27【审计 F10：从"永久判死"改成有界冷却】
+// 旧实现：HDR 预处理器（mf-dual --pre）**退出一次**就 `h264PreOff = true`，本进程内再也不做色调映射、
+// 只能重启服务 —— 而 HDR 机器退回 ddagrab 8bit 就是**过曝/洗白**（AGENTS §9 记过"太阳炸成一片白"）。
+// 四问：谁设=pre 的 exit；怎么恢复=**没有路径**；多久=到进程结束；手动入口=无。直接违反 §0-5。
+// 现在：按"这次有没有真的干过活"给不同冷却，到期自动再试：
+//   · 起过作用（出过帧）→ 30 秒（等下一次编码器重启自然复用它）
+//   · 一帧没出（失败）  → 5 分钟（避免和 ffmpeg 反复折腾）
+// 逃生阀仍是 PA_HDR_PRE=0（彻底不用预处理）。
+const HDR_PRE_COOL_OK_MS = 30000;
+const HDR_PRE_COOL_FAIL_MS = 5 * 60 * 1000;
+let h264PreDownUntil = 0;
 function h264PreWanted() {
-  if (h264PreOff) return false;
+  // 2026-11-27：冷却期内不用（到期自动再试），不再"本进程永久放弃"
+  try {
+    const left = Number(h264PreDownUntil) - Date.now();
+    if (left > 0) {
+      if (!h264.__preCoolLoggedAt || Date.now() - h264.__preCoolLoggedAt > 60000) {
+        h264.__preCoolLoggedAt = Date.now();
+        try { console.log('h264: [pre] HDR 预处理器冷却中（剩 ' + Math.ceil(left / 1000) + ' 秒）→ 本轮退回 ddagrab 8bit'); } catch { }
+      }
+      return false;
+    }
+  } catch { }
   if (process.env.PA_HDR_PRE === '0') return false;          // 逃生阀：出问题可一键关掉
   try { if (!fileExists(MF_ENC_EXE)) return false; } catch { return false; }
   try {
@@ -3427,8 +3643,9 @@ function maybePromoteHevc(why) {
     H264_CODEC_CFG = 'hevc';
     H264_WANT_CODEC = 'hevc';
     // 2026-11-25【试运行】：真跑一段才算数。启用后第一场 HEVC 会话会被量 45 秒：
-    // 出帧 < 60 → 判定"这卡跑不稳"，立刻回 H.264 并封 12 小时（不再自动碰）。
-    h264.autoHevc = { promotedAt: Date.now(), tested: false, running: false, at: 0, f0: 0 };
+    // 出帧 < 60 → 判定"这卡跑不稳"，立刻回 H.264 并**冷却 2 小时**（2026-11-27：原 12 小时，见下面的重做）。
+    // 2026-11-27：状态对象补齐"累计测量"字段（accMs/accFrames/lastFrames/lastAt/restarts）。
+    h264.autoHevc = { promotedAt: Date.now(), tested: false, running: false, at: 0, f0: 0, accMs: 0, accFrames: 0, lastFrames: 0, lastAt: 0, restarts: 0 };
     try { console.log('h264: [codec] 配置没写 codec + 实测能编 HEVC + 桌面在 N 卡 → 试运行 HEVC（45 秒验收，出帧不足就自动回 H.264）' + (why ? ('　触发：' + why) : '')); } catch { }
     try { h264LogEvent('HEVC 试运行（配置未写 codec；45 秒内出帧不足将自动回 H.264）'); } catch { }
     return true;
@@ -3914,9 +4131,17 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
           } else if (!h264.nativeFailAt || Date.now() - h264.nativeFailAt > 60000) {
             h264.nativeFailAt = Date.now();
             h264.nativeDownUntil = Date.now() + 10 * 60 * 1000;
-            h264.lastError = '原生编码器初始化失败（显示输出可能不在 NVIDIA：混合显卡模式）-> 10 分钟内改用 ffmpeg';
+            // 2026-11-27【归因不许写死】：原来这里固定写"显示输出可能不在 NVIDIA：混合显卡模式"，
+            // 但同一个正则也命中 `FAIL: init stream`（可能是驱动/会话/资源）→ 界面会一直是错的结论，
+            // 真排障的人被带偏。改成按**实测适配器状态**拼，测不到就如实写"未识别"。
+            let _av = null;
+            try { _av = h264AdapterState(); } catch { }
+            const _deskName = (_av && _av.known && _av.desktop && _av.desktop.name) ? String(_av.desktop.name) : '未识别';
+            const _onNv = (_av && _av.known) ? (_av.nvidiaOwnsDesktop ? '是' : '否') : '未识别';
+            h264.lastError = '自研零拷贝 NVENC 连续 2 次初始化失败（桌面适配器：' + _deskName + '；在 NVIDIA 上：' + _onNv
+              + '）→ 10 分钟内改用 ffmpeg';
             h264.nativeDeviceFail = (h264.nativeDeviceFail | 0) + 1;
-            console.log('h264: [native] 初始化失败且属设备不匹配类 -> 10 分钟冷却，改用 ffmpeg（第 ' + h264.nativeDeviceFail + ' 次）');
+            console.log('h264: [native] 初始化失败且属设备不匹配类 -> 10 分钟冷却，改用 ffmpeg（第 ' + h264.nativeDeviceFail + ' 次；桌面适配器=' + _deskName + '，在 NVIDIA=' + _onNv + '）');
             setTimeout(() => { try { h264ForceRestart('native-device-mismatch'); } catch { } }, 200);
           }
         }
@@ -4211,11 +4436,22 @@ function h264PipeCaptureAllowed() {
 // 「后端=ffmpeg 但等级还是 good」硬压成 basic。那是**绕过审查**的补丁（审查职责被拆成两处）。
 // 正确做法已收敛回 deviceAudit：它现在用 h264NativeWanted()（实际可用性）判 nvenc，
 // 再由 deviceReauditSoon() 在编码器降级时触发重审 —— 单一职责，不再各写一套。
+// 2026-11-26【日志如实】：ffmpeg 这条兜底路的**实际编码器**（别再把整条路都叫"CPU 软编"）。
+// 现场教训：`[cap] CPU 软编` 是写死文案，客户机器上其实跑的是 hevc_nvenc 硬编 →
+// 对面的 AI 据此断言"没上 NVENC、编码器是 CPU 软编"，整条排障方向跑偏。
+function h264FfEncName() {
+  try {
+    if (H264_CODEC === 'hevc') return 'hevc_nvenc';        // 生产 ffmpeg 没有 hevc_mf，hevc 只能 nvenc
+    if (H264_ENCODER === 'nvenc') return 'h264_nvenc';
+    return 'h264_mf' + (H264_MF_HW ? '（硬件 MFT）' : '（软件 MFT = CPU 编码）');
+  } catch { return 'ffmpeg'; }
+}
 function h264Start() {
   // killPending：上一只 ffmpeg 还没退干净。**这时绝不能再 spawn**，
   // 否则会同时跑多只编码器、共用一个解析缓冲（2026-11-05 晚就是这样卡死 node 的）。
   // h264.cap：单窗口采集端正在启动（还没起 ffmpeg），也不能重复 spawn。
   if (!H264_ENABLED || h264.proc || h264.killPending || h264.cap) return;
+  H264_FB_CAP = null;   // 这次起流重新判定（走 native/mf 时自然保持 null）
   // 2026-11-19（用户要 A 方案：按客户端屏幕比例出流，做到"无黑边且不变形"）：
   // 把"目标比例"落到这一路的**输出尺寸**上，并算出源裁剪矩形交给编码器。
   // 关键设计（设备多样 + 防抖）：
@@ -4227,14 +4463,21 @@ function h264Start() {
   try {
     const _rc = relayAutoCap();
     if (_rc) {
-      const _nw = Math.min(H264_W, _rc.w);
-      if (_nw !== H264_W && _nw > 0) {
+      // 2026-11-26：w/fps 为 0 = 宽限窗口内"这两项不设限"（起流时 peer 还停在空闲期的 DERP，
+      // 判定不可信，见 LINK_GRACE_MS）。**只认正的 w/fps**，否则会把帧率写成 0。
+      const _nw = (Number(_rc.w) > 0) ? Math.min(H264_W, _rc.w) : 0;
+      if (_nw > 0 && _nw !== H264_W) {
         H264_W = evenDown(_nw);
         H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
       }
-      if (Number(H264_FPS) > _rc.fps) H264_FPS = _rc.fps;
+      if (Number(_rc.fps) > 0 && Number(H264_FPS) > _rc.fps) H264_FPS = _rc.fps;
       if (_rc.kbps > 0 && Number(H264_KBPS) > _rc.kbps) H264_KBPS = _rc.kbps;
-      if (!h264.__relayCapAt || Date.now() - h264.__relayCapAt > 60000) {
+      if (_rc.grace) {
+        if (!h264.__relayGraceAt || Date.now() - h264.__relayGraceAt > 60000) {
+          h264.__relayGraceAt = Date.now();
+          try { console.log('h264: [link] 起流宽限 ' + Math.round(LINK_GRACE_MS / 1000) + ' 秒（判定=中继 ' + (_rc.relay || '?') + '，但这是空闲期状态）→ 先不压宽/帧，只压码率 ' + (_rc.kbps || 0) + 'kbps'); } catch { }
+        }
+      } else if (!h264.__relayCapAt || Date.now() - h264.__relayCapAt > 60000) {
         h264.__relayCapAt = Date.now();
         console.log('h264: [link] 走中继（' + (_rc.relay || '未知') + '）→ 全自动档压到 '
           + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps');
@@ -4294,10 +4537,14 @@ function h264Start() {
   // 2026-11-25【HEVC 试运行·开始计时】：自动启用后，第一场 HEVC 会话从这里开始被量。
   try {
     if (h264.autoHevc && !h264.autoHevc.tested && !h264.autoHevc.running && H264_CODEC === 'hevc') {
-      h264.autoHevc.running = true;
-      h264.autoHevc.at = Date.now();
-      h264.autoHevc.f0 = Number(h264.frames) || 0;
-      console.log('h264: [codec] HEVC 试运行开始计时（45 秒内需出帧 ≥60，否则自动回 H.264）');
+      const _t = h264.autoHevc;
+      _t.running = true;
+      _t.at = Date.now();
+      _t.f0 = Number(h264.frames) || 0;
+      _t.accMs = 0; _t.accFrames = 0; _t.restarts = 0;
+      _t.lastFrames = Number(h264.frames) || 0;
+      _t.lastAt = Date.now();
+      console.log('h264: [codec] HEVC 试运行开始计时（要凑满 45 秒**有效**测量、出帧 ≥60；编码器重建会把窗口重开，不算失败）');
     }
   } catch { }
   // 2026-11-23：事件日志挪到**赋值之后** —— 原来记的是上一次的旧 codec，诊断页会误导
@@ -4462,17 +4709,31 @@ function h264Start() {
       h264MfDown('spawn 失败: ' + String((e && e.message) || e));
     }
   }
-  // 2026-11-26【软编能力上限·真机实测】：走到这里 = CPU 软件编码（native/mf 都没起来）。
-  // 实测 2560×1600 软编只有 ~15fps、CPU 0.36 核，还会害 ABR 把码率砍到地板（越卡越糊）。
+  // 2026-11-26【软编能力上限·真机实测】：走到这里 = 自研后端（native/mf）都没起来、用 ffmpeg 兜底。
+  // 实测 2560×1600 走 ffmpeg 的 CPU hwdownload+scale 只有 ~15fps、CPU 0.36 核，还会害 ABR 把码率砍到地板。
   // 按能力压到 1600 宽 / ≤30fps（与 DEVICE_CAPS 的 basic 档一致）—— 宁可糊一点，也不要卡成 PPT。
+  // ⚠ 2026-11-26：这条压制**必须让用户看见**（他被静默压了档），记录写进 H264_FB_CAP。
   try {
-    if (Number(H264_W) > 1600) {
+    const _encN = h264FfEncName();
+    const _askedW = Number(H264_W) || 0, _askedF = Number(H264_FPS) || 0;
+    let _capped = false;
+    if (_askedW > 1600) {
       const _ar = (Number(H264_H) > 0 && Number(H264_W) > 0) ? (Number(H264_H) / Number(H264_W)) : 0.625;
       H264_W = 1600;
       H264_H = Math.max(2, Math.round((1600 * _ar) / 2) * 2);
       if (Number(H264_FPS) > 30) H264_FPS = 30;
-      try { console.log('h264: [cap] CPU 软编 → 压到 ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '（实测 2560 软编 ~15fps）'); } catch { }
+      _capped = true;
+      try {
+        console.log('h264: [cap] 兜底编码（ffmpeg + ' + _encN + '）→ 压到 ' + H264_W + 'x' + H264_H + '@' + H264_FPS
+          + '（你要的是 ' + _askedW + 'x@' + _askedF + '；2560 宽在这条路上实测 ~15fps）');
+      } catch { }
     }
+    // 无论压没压都记一条"这轮走的是兜底编码"，供状态页/自检读；页面只在 capped=true 时提示用户。
+    H264_FB_CAP = {
+      at: Date.now(), enc: _encN, width: H264_W, height: H264_H, fps: H264_FPS,
+      askedW: _askedW, askedFps: _askedF, capped: _capped,
+      why: _capped ? '零拷贝/核显硬编后端没起来，走的是 ffmpeg（' + _encN + '）：2560 宽在 CPU 回读+缩放下只有 ~15fps' : '',
+    };
   } catch { }
   const args = [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
@@ -4550,9 +4811,13 @@ function h264Start() {
       preProc.on('exit', (code) => {
         if (h264.proc !== proc) return;                     // 已经在重启/已换：不管
         const frames = Number(h264.frames) || 0;
+        // 2026-11-27【审计 F10】：按"这次有没有真干过活"给不同冷却，**不再是本进程永久放弃**。
+        const _cool = frames > 0 ? HDR_PRE_COOL_OK_MS : HDR_PRE_COOL_FAIL_MS;
+        h264PreDownUntil = Date.now() + _cool;
+        h264PreOff = true;                                  // 兼容旧读取方（等价于"现在处于冷却"）
         console.log('h264: [pre] 预处理器退出 code=' + code + '，帧计数=' + frames
-          + (frames > 0 ? '（起过作用，退回 ddagrab 8bit）' : '（一帧没出，失败）') + ' ' + preErr);
-        h264PreOff = true;                                  // fail-open：本进程内不再试
+          + (frames > 0 ? '（起过作用 → 退回 ddagrab 8bit，' + Math.round(_cool / 1000) + ' 秒后再试）'
+            : '（一帧没出 → 退回 ddagrab 8bit，' + Math.round(_cool / 60000) + ' 分钟后再试）') + ' ' + preErr);
         try { proc.kill(); } catch { }                      // 让看门狗按原有节奏重启（这次不带 pre）
       });
       proc = spawn(FFMPEG_EXE, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -5216,6 +5481,10 @@ const RTC264_EXE = join(HERE, 'rtc-h264', 'rtc-h264.exe');
 const PS_EXE = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const RTC264_TURN_PORT = CFG264.turn === false ? 0 : (Number(CFG264.turnPort) || 3478);
 let rtc264Spawning = false;
+// 2026-11-27【审计 F16】：Windows 上 spawn() 最终走 libuv 的**同步** CreateProcess，拉起 15.7MB 的
+// rtc-h264.exe 时被 Defender 扫一遍，实测主线程卡 2024ms（S4 慢跑抓到：卡 2 秒 → 看门狗判"6 秒没帧"
+// → 重启编码器 → 丢 46 帧 → ABR 降档）。这里记一个"侧车拉起窗口"，窗口内看门狗只观察不动手。
+let sidecarSpawnUntil = 0;
 let rtc264FeedDrops = 0;
 let rtc264Frames = 0;
 let rtc264IdleSince = 0;
@@ -5567,18 +5836,28 @@ function qualityCapSelfHeal(why) {
     const exKbps = ex ? (Number(ex.kbps) || 0) : 0;
     // ③ 值没异常就不动（避免"为了修而改"）
     const bad = (v) => (v > 0 && (v < 15));
-    const badK = (v) => (v > 0 && (v < 6000));
+    // 2026-11-27【阈值与 UI 对齐】：原来是 `v < 6000` → 抬到 10000，而页面码率下拉**最低就是 8000**
+    // （page.mjs 的 hqKbps 选项）。也就是说：一个把码率调成 8M 以下（或老版本遗留 4000）的客户，
+    // 会被"自愈"悄悄抬到 10M —— 流量涨 1.25~5 倍，还只有 6 小时节流、没有任何告知。
+    // 现在：只修**明显坏掉**的值（< 2000，低于任何 UI/档位能产生的值），且抬到 8000（UI 下限）；
+    // 8M 这种"低但有意义"的选择一律不动。每次动手都进编码器事件环，售后能看到。
+    const badK = (v) => (v > 0 && (v < 2000));
     if (!bad(cfgFps) && !badK(cfgKbps) && !bad(exFps) && !badK(exKbps)) return;
     // 先备份，再改（改坏了能一眼回滚）
     const bak = join(HERE, 'product.config.heal-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json');
     try { writeFileSync(bak, JSON.stringify(j, null, 4), 'utf8'); } catch { }
-    const FLOOR_FPS = 30, FLOOR_KBPS = 10000;
+    const FLOOR_FPS = 30, FLOOR_KBPS = 8000;
     if (bad(cfgFps)) { console.log('h264: [heal] 配置 fps ' + cfgFps + ' → ' + FLOOR_FPS); h.fps = FLOOR_FPS; }
     if (badK(cfgKbps)) { console.log('h264: [heal] 配置 kbps ' + cfgKbps + ' → ' + FLOOR_KBPS); h.kbps = FLOOR_KBPS; }
     if (ex) {
       if (bad(exFps)) { console.log('h264: [heal] experiment.fps ' + exFps + ' → ' + FLOOR_FPS); ex.fps = FLOOR_FPS; }
       if (badK(exKbps)) { console.log('h264: [heal] experiment.kbps ' + exKbps + ' → ' + FLOOR_KBPS); ex.kbps = FLOOR_KBPS; }
     }
+    // 2026-11-27：写进编码器事件环 —— 这是"我们改过客户配置"的自证，售后必须能查到。
+    try {
+      h264LogEvent('画质自愈：配置 fps ' + cfgFps + '→' + (bad(cfgFps) ? FLOOR_FPS : cfgFps)
+        + ' kbps ' + cfgKbps + '→' + (badK(cfgKbps) ? FLOOR_KBPS : cfgKbps) + '（备份见 ' + String(bak).split(/[\\/]/).pop() + '）');
+    } catch { }
     j.screen = j.screen || {}; j.screen.h264 = h;
     try { writeFileSync(p, JSON.stringify(j, null, 4), 'utf8'); } catch (e) {
       console.log('h264: [heal] 写配置失败（已放弃，不影响画面）：' + ((e && e.message) || e));
@@ -5595,29 +5874,59 @@ try { setTimeout(() => { try { qualityCapSelfHeal('启动自检'); } catch { } }
 // 2026-11-25【HEVC 自动启用也按两次定时补跑（容量探测是异步的，起流时可能还没探完）
 try { setTimeout(() => { try { maybePromoteHevc('启动 45 秒'); } catch { } }, 45000); } catch { }
 try { setTimeout(() => { try { maybePromoteHevc('启动 150 秒'); } catch { } }, 150000); } catch { }
-// 2026-11-25【HEVC 试运行验收】：自动启用后量第一场会话 —— 45 秒内出帧 <60 就判"跑不稳"，
-// 立刻回 H.264 并封 12 小时（只写变量，不打断正在看的人；下一次起流自然生效）。
+// 2026-11-25【HEVC 试运行验收】；2026-11-27【重做：判据从"一次性差值"改成"累计有效测量"】
+// 旧判据的三个误杀（审计 F1）：
+//   ① 用 `frames - f0` 一次性算 —— 而 `h264.frames` 在**每次起流**被 h264ResetCounters() 清零，
+//      45 秒窗内任何编码器重建（切档 / loopbreaker / 中继档调整 / 单窗口切换）都让 got 变负 → 判"跑不稳"；
+//   ② 观众走了/手机息屏 → 帧不再增长 → 同样判负（其实是"没测成"）；
+//   ③ 判负后 `autoHevcOffUntil = +12h`，且**没有任何手动恢复入口**（违反 AGENTS §0-5 第④问）。
+// 现在：
+//   · 只累计"有观众 + 帧计数正常前进"的时间；计数倒退 = 编码器重建 → **窗口重开**，不判负；
+//   · 总共 10 分钟还凑不满 45 秒有效测量 → **放弃测量、保持 HEVC**（fail-open，不惩罚）；
+//   · 真测满 45 秒有效时间且出帧 <60 → 判"跑不稳"，冷却缩到 **2 小时**；
+//   · 页面点「重试 HEVC」（WS URL &codec=hevc）会清掉这个冷却并重新测量 —— 这就是手动入口。
 try {
   setInterval(() => {
     try {
       const t = h264.autoHevc;
       if (!t || t.tested || !t.running) return;
-      const elapsed = Date.now() - (t.at || 0);
-      if (elapsed < 45000) return;
-      const got = (Number(h264.frames) || 0) - (Number(t.f0) || 0);
-      t.running = false;
-      if (got >= 60) {
-        t.tested = true;
-        h264.hevcEverWorked = true;
-        console.log('h264: [codec] HEVC 试运行通过（45 秒出帧 ' + got + '）→ 正式启用');
-        try { h264LogEvent('HEVC 试运行通过（' + Math.round(elapsed / 1000) + ' 秒出帧 ' + got + '）'); } catch { }
-      } else {
-        t.tested = true;
-        H264_CODEC_CFG = 'h264';
-        H264_WANT_CODEC = 'h264';
-        h264.autoHevcOffUntil = Date.now() + 12 * 3600 * 1000;
-        console.log('h264: [codec] HEVC 试运行没跑稳（45 秒只出帧 ' + got + '）→ 回 H.264，12 小时内不再自动启用');
-        try { h264LogEvent('HEVC 试运行未通过（出帧 ' + got + '）→ 回 H.264，12 小时冷却'); } catch { }
+      const now = Date.now();
+      const frames = Number(h264.frames) || 0;
+      const lastFrames = Number(t.lastFrames) || 0;
+      const lastAt = Number(t.lastAt) || 0;
+      if (frames < lastFrames) {
+        // 编码器重建：计数归零 → 本窗口作废、重开（绝不据此判负）
+        t.accMs = 0; t.accFrames = 0;
+        t.restarts = (Number(t.restarts) | 0) + 1;
+        try { console.log('h264: [codec] HEVC 试运行：编码器重建（计数归零）→ 测量窗口重开（第 ' + t.restarts + ' 次）'); } catch { }
+      } else if (lastAt && h264AnyViewer()) {
+        const dt = Math.min(15000, Math.max(0, now - lastAt));
+        t.accMs = (Number(t.accMs) || 0) + dt;
+        t.accFrames = (Number(t.accFrames) || 0) + Math.max(0, frames - lastFrames);
+      }
+      t.lastFrames = frames; t.lastAt = now;
+      if ((Number(t.accMs) || 0) >= 45000) {
+        const got = Number(t.accFrames) || 0;
+        const secs = Math.round((Number(t.accMs) || 0) / 1000);
+        t.tested = true; t.running = false;
+        if (got >= 60) {
+          h264.hevcEverWorked = true;
+          console.log('h264: [codec] HEVC 试运行通过（有效 ' + secs + ' 秒出帧 ' + got + '）→ 正式启用');
+          try { h264LogEvent('HEVC 试运行通过（有效 ' + secs + ' 秒出帧 ' + got + '）'); } catch { }
+        } else {
+          H264_CODEC_CFG = 'h264';
+          H264_WANT_CODEC = 'h264';
+          h264.autoHevcOffUntil = Date.now() + 2 * 3600 * 1000;   // 2 小时（原 12 小时；可手动手动重试清除）
+          console.log('h264: [codec] HEVC 试运行没跑稳（有效 ' + secs + ' 秒只出帧 ' + got + '）→ 回 H.264，2 小时内不再自动启用（点「重试 HEVC」可立即再试）');
+          try { h264LogEvent('HEVC 试运行未通过（有效 ' + secs + ' 秒出帧 ' + got + '）→ 回 H.264，冷却 2 小时'); } catch { }
+        }
+        return;
+      }
+      // 总数超时仍没凑够有效测量 → 放弃测量，**保持 HEVC**（不把"没测成"当"跑不稳"）
+      if (now - (Number(t.promotedAt) || now) > 10 * 60 * 1000) {
+        t.tested = true; t.running = false;
+        console.log('h264: [codec] HEVC 试运行：10 分钟内没凑够 45 秒有效测量（观众不足/反复重建）→ 保持 HEVC，不做判定');
+        try { h264LogEvent('HEVC 试运行未测成（观众不足/反复重建）→ 保持 HEVC，不惩罚'); } catch { }
       }
     } catch { }
   }, 10000).unref?.();
@@ -5655,7 +5964,10 @@ function start264() {
     try { outFd = openSync(logPath, 'a'); } catch { outFd = -1; }
     try {
       paPhase('sidecar:spawn');
+      // F16：拉起窗口 = 现在起 3 秒（spawn 本身同步阻塞，之后 1~2 秒还要等它 listen）
+      sidecarSpawnUntil = Date.now() + 3000;
       side264 = spawn(RTC264_EXE, args, { stdio: ['ignore', outFd >= 0 ? outFd : 'ignore', outFd >= 0 ? outFd : 'ignore'], windowsHide: true });
+      sidecarSpawnUntil = Date.now() + 3000;
       console.log('rtc264: 侧车已拉起 pid=' + side264.pid + ' port=' + RTC264_PORT + ' turn=' + RTC264_TURN_PORT);
     } catch (e) {
       console.log('rtc264: 拉起失败 ' + e.message);
@@ -6580,7 +6892,39 @@ function claimPrimary(cid) {
   const watching = (LAST_WATCH.client === PRIMARY_OWNER.client) && (Date.now() - LAST_WATCH.at < 60000);
   // 首次认领、或确实在观看 → 刷新归属时间；只认领不观看的不刷新，让它自然过期
   if (isNew || watching) PRIMARY_OWNER.at = Date.now();
+  // 2026-11-27：换主人 = 自动/手动模式的"口径"也要跟着换（见 h264ModeSync）
+  if (isNew) { try { h264ModeSync(); } catch { } }
   return PRIMARY_OWNER.client;
+}
+// 2026-11-27【模式跟主路主人走 · 审计 F5】
+// 现状问题：`H264_MODE_AUTO` 是**全局单值**，任何设备的最后一次请求都能把它翻成 manual ——
+// 多设备场景（产品明确支持）里 A 设备切手动，B 设备的中继压缩 / ABR 自动上限 / 自动降帧就**静默失效**，
+// 而 B 的界面还写着"全自动"。这不是用户的选择，是"最后请求者说了算"。
+// 现在：模式按 client 记账（modeSel），**生效值取自当前主路主人的选择**；主人没表过态时用最近一次请求。
+// 主人的手动选择仍然有绝对权威（符合 AGENTS §1），只是不再去改别人的自动策略。
+let H264_MODE_SEL = {};        // cid -> 'auto' | 'manual'
+let H264_MODE_LAST = 'auto';   // 没有主人时用的兜底（最近一次请求）
+function h264ModeSync() {
+  try {
+    const owner = String(PRIMARY_OWNER.client || '').slice(0, 40);
+    let sel = owner ? H264_MODE_SEL[owner] : '';
+    if (!sel) sel = H264_MODE_LAST || 'auto';
+    H264_MODE_AUTO = (sel !== 'manual');
+    return H264_MODE_AUTO;
+  } catch { return H264_MODE_AUTO; }
+}
+function h264ModeNote(cid, isAuto) {
+  try {
+    const c = String(cid || '').slice(0, 40);
+    const sel = isAuto ? 'auto' : 'manual';
+    if (c) {
+      H264_MODE_SEL[c] = sel;
+      const ks = Object.keys(H264_MODE_SEL);
+      if (ks.length > 200) { for (const k of ks) { if (!H264_MODE_SEL[k] || k === c) continue; delete H264_MODE_SEL[k]; if (Object.keys(H264_MODE_SEL).length <= 200) break; } }
+    }
+    H264_MODE_LAST = sel;
+    return h264ModeSync();
+  } catch { return H264_MODE_AUTO; }
 }
 // 2026-11-13（C 方案实测问题修复）：
 // 主人租约原来只认"60 秒内有过 offer"，但页面**稳定观看时不会重复发 offer** →
@@ -6631,6 +6975,7 @@ function releasePrimaryIf(cid) {
     if (cid && PRIMARY_OWNER.client === cid) {
       PRIMARY_OWNER.client = '';
       PRIMARY_OWNER.at = 0;
+      try { h264ModeSync(); } catch { }   // 2026-11-27：主人撤了 → 模式回退到"最近一次请求"的口径
     }
   } catch { }
 }
@@ -6769,6 +7114,59 @@ try {
       const _oc = String(PRIMARY_OWNER.client || '');
       if (!_oc) { h264ReplanMain('owner-empty'); return; }
       // 2026-11-21（熔断解除）：某台设备 60 秒没再重连 = 当前档位它跑得住 → 解除禁升
+      // 2026-11-27【审计：三张按设备的表没有上限】：liveReq/reconn/loopBan 只会按 cid 增加
+      // （rcCount 早就有 200 条 + 10 分钟清理，这三张漏了）。长驻服务 + 大量一次性 cid
+      // （浏览器标签、诊断工具、临时 id）会把它们慢慢堆起来。这里统一做一次有界清理。
+      try {
+        const _cap = 200;
+        for (const [name, obj, extra] of [
+          ['liveReq', h264.liveReq, true],
+          ['reconn', h264.reconn, false],
+          ['loopBan', h264.loopBan, false],
+        ]) {
+          if (!obj) continue;
+          const _ks = Object.keys(obj);
+          if (_ks.length <= _cap) continue;
+          const _old = Date.now() - 30 * 60 * 1000;
+          let _removed = 0;
+          for (const _k of _ks) {
+            const v = obj[_k];
+            const at = extra ? (Number(v && v.at) || 0) : (Array.isArray(v) ? (Number(v[v.length - 1]) || 0) : (Number(v && v.until) || 0));
+            const stale = extra ? (at < _old) : (Array.isArray(v) ? (at < _old) : (Date.now() > Number(v && v.until || 0)));
+            if (stale) { delete obj[_k]; _removed++; }
+          }
+          const _left = Object.keys(obj);
+          if (_left.length > _cap) {
+            const _sorted = _left.sort(function (a, b) {
+              const ga = extra ? (Number(obj[a] && obj[a].at) || 0) : 0;
+              const gb = extra ? (Number(obj[b] && obj[b].at) || 0) : 0;
+              return ga - gb;
+            });
+            for (let i = 0; i < _sorted.length - _cap; i++) { delete obj[_sorted[i]]; _removed++; }
+          }
+          if (_removed > 0) { try { console.log('h264: [gc] ' + name + ' 清理 ' + _removed + ' 条（剩余 ' + Object.keys(obj).length + '）'); } catch { } }
+        }
+      } catch { }
+      // 2026-11-27【审计 F14：H.264 降级的自动回升（有界）】
+      // 现状：主路被"只收 H.264 的观众"切成 H.264 后（temporary），只要还有人在看，
+      // 运行中的编码器就**不会**自己回到 HEVC —— 恢复只发生在下次 h264Start（按当前真实需求重算）
+      // 或"没人看"时的 RTC 空闲自愈。两台设备的现场（HD 设备看、H.264 设备来一下就走）会一直吃 H.264。
+      // 这里补一条有界回升：**没有**任何观众要 H.264 + 配置本来是 hevc + HEVC 可用 + 有人还在看
+      // → 每 60 秒最多主动重建一次回 HEVC（只重建一次，不振荡；观众要 H.264 时永不动）。
+      try {
+        if (H264_CODEC === 'h264' && H264_CODEC_CFG === 'hevc' && HEVC_AVAIL && h264.__h264Temporary && h264AnyViewer()) {
+          let _hv = 0;
+          try { for (const _w of h264.clients) { if (_w && String(_w.__wantCodec || '') === 'h264') _hv++; } } catch { _hv = 99; }
+          if (_hv === 0 && (!h264.__h264RestoreAt || Date.now() - Number(h264.__h264RestoreAt) > 60000)) {
+            h264.__h264RestoreAt = Date.now();
+            h264.__h264Temporary = 0;
+            H264_WANT_CODEC = 'hevc';
+            try { console.log('h264: [codec] 已没有"只收 H.264"的观众 → 主动切回 HEVC（重建一次，画面停 1~2 秒）'); } catch { }
+            try { h264LogEvent('codec 回升：没有 H.264-only 观众 → 切回 HEVC'); } catch { }
+            try { h264ForceRestart('no-h264-viewers'); } catch { }
+          }
+        }
+      } catch { }
       try {
         if (h264.loopBan) {
           for (const _bc of Object.keys(h264.loopBan)) {
@@ -7157,7 +7555,17 @@ function attachH264Ws(server, key) {
     } catch { }
     h264.clients.add(ws);
     console.log('h264: viewer connected (' + h264.clients.size + ') stream=' + ws.__stream + ' dual=' + (h264.dualMode ? 1 : 0) + (ws.__cid ? (' client=' + ws.__cid.slice(0, 12)) : ''));
+        // 2026-11-26【宽限期跟着"会话"走】：只在**第一个观众进来**时开窗，编码器中途重建不重新开窗
+        // （否则中继链路上会永远处在"不压档"的宽限期里）。
+        try {
+          if (h264.clients.size === 1) {
+            LINK_GRACE_UNTIL = Date.now() + LINK_GRACE_MS;
+            h264.tierAdvancedAt = 0;   // 新会话：本场还没抬过档（会话结束的整场判定才能正常抬一次）
+            console.log('h264: [link] 新会话开始 → 链路判定宽限 ' + Math.round(LINK_GRACE_MS / 1000) + ' 秒（等 Tailscale 从 DERP 升直连）');
+          }
+        } catch { }
         // 2026-11-24【连上就重查链路】：Tailscale 打洞常在接入后的 1~10 秒内完成，只在 30 秒定时器里查会让人一直看到中继
+        // 2026-11-26：这三处以前全是空操作（force 参数没实现，见 peerLinkRefresh），现已生效。
         try { peerLinkRefresh(true); } catch { }
         try { setTimeout(function () { try { peerLinkRefresh(true); } catch { } }, 5000); } catch { }
         try { setTimeout(function () { try { peerLinkRefresh(true); } catch { } }, 15000); } catch { }
@@ -7180,6 +7588,30 @@ function attachH264Ws(server, key) {
     //   · 还有别人在看 / 配置固定 H.264 / 没有 HEVC 编码器 → 记下原因，随 init 的 why 告诉页面。
     let __wantHevc = false;
     try { __wantHevc = String(new URL(req && req.url ? req.url : '/', 'http://x').searchParams.get('codec') || '').toLowerCase() === 'hevc'; } catch { __wantHevc = false; }
+    // 2026-11-27【手动入口不许被冷却挡住·审计 F11】
+    // `codecSwitchFailAt`(10 分钟) 与 `autoHevcOffUntil`(2 小时) 都是给**自动重试**用的刹车；
+    // 用户显式点「重试 HEVC」时必须能立刻再试一次，否则按钮等于没反应（现场就是这个观感）。
+    // 区分方式：页面点按钮时带 `hevcRetry=1`（普通重连/自动重连不带）。
+    // 限流 3 秒：按钮连点、或页面把它当普通重连反复带，都不会把冷却彻底废掉。
+    let __manualHevc = false;
+    try { __manualHevc = String(new URL(req && req.url ? req.url : '/', 'http://x').searchParams.get('hevcRetry') || '') === '1'; } catch { __manualHevc = false; }
+    if (__manualHevc) {
+      try {
+        const _mNow = Date.now();
+        if (!h264.manualRetryAt || _mNow - Number(h264.manualRetryAt) > 3000) {
+          h264.manualRetryAt = _mNow;
+          if (Number(h264.codecSwitchFailAt) > 0) {
+            h264.codecSwitchFailAt = 0;
+            try { console.log('h264: [codec] 用户手动重试 HEVC → 清除「切 HEVC 失败」的 10 分钟冷却'); } catch { }
+          }
+          if (Number(h264.autoHevcOffUntil) > 0) {
+            h264.autoHevcOffUntil = 0;
+            try { console.log('h264: [codec] 用户手动重试 HEVC → 清除自动启用冷却'); } catch { }
+          }
+          try { h264LogEvent('用户手动重试 HEVC（清除 codec/自动启用冷却）'); } catch { }
+        }
+      } catch { }
+    }
     try { ws.__wantCodec = __wantHevc ? 'hevc' : 'h264'; } catch { }
     let __codecSwitch = false;
     // 2026-11-23【现场事故·反向兜底】：这台电脑 `硬解HEVC wc=0/hw=0`（没有硬件 HEVC 解码），
@@ -7246,6 +7678,16 @@ function attachH264Ws(server, key) {
         h264.codecSwitchWhy = '';
         h264.codecSwitchTried = true;
         H264_WANT_CODEC = 'hevc';
+        // 2026-11-27【手动入口】：用户显式点「重试 HEVC」= 人要再试一次 —— 必须能清掉
+        // "自动启用失败"的冷却（否则那个判死没有任何手动恢复路径，违反 AGENTS §0-5 第④问）。
+        try {
+          if (Number(h264.autoHevcOffUntil) > Date.now()) {
+            try { console.log('h264: [codec] 用户手动重试 HEVC → 清除自动启用冷却（原剩 ' + Math.round((h264.autoHevcOffUntil - Date.now()) / 60000) + ' 分钟）'); } catch { }
+            h264.autoHevcOffUntil = 0;
+          }
+          // 重新测量一次（把"上次没通过"的记忆也清掉，让这一轮重新判定）
+          h264.autoHevc = { promotedAt: Date.now(), tested: false, running: false, at: 0, f0: 0, accMs: 0, accFrames: 0, lastFrames: 0, lastAt: 0, restarts: 0 };
+        } catch { }
         __codecSwitch = true;
         try { console.log('h264: WS 观众要 HEVC（唯一观众）→ 切编码器（当前 ' + H264_CODEC + '），新 init 起来后统一广播'); } catch { }
         try { h264Ensure('hevc', true); } catch { }
@@ -7307,14 +7749,14 @@ function attachH264Ws(server, key) {
       // 现场教训：页面记住了一个它跑不动的档位（比如 2560），每次连上就解不动 → 掉 → 重连 → 再要 2560，
       // 单靠"服务端不许改档位"是治不住的，必须由服务端强制降一档并**临时禁升**。
       try {
-        if (ws.__stream !== 2 && ws.__cid) {
+          if (ws.__stream !== 2 && ws.__cid) {
           const _c = String(ws.__cid).slice(0, 40);
           const _now = Date.now();
           h264.reconn = h264.reconn || {};
-          const _arr = (h264.reconn[_c] || []).filter(function (x) { return _now - x < 60000; });
+          const _arr = (h264.reconn[_c] || []).filter(function (x) { return _now - x < LOOPBREAK_WINDOW_MS; });
           _arr.push(_now);
           h264.reconn[_c] = _arr;
-          if (_arr.length >= 4) {   // 2026-11-21：3 次/90s 太敏感（普通抖动就降档），改成 4 次/60s
+          if (_arr.length >= LOOPBREAK_MAX) {
             h264.reconn[_c] = [];                       // 判完清零，避免连续触发
             const LADDER = [2560, 2368, 2048, 1920, 1600, 1440, 1280];
             const _curW = Number(H264_W) || 0;
@@ -7322,7 +7764,7 @@ function attachH264Ws(server, key) {
             for (const _w of LADDER) { if (_w < _curW) { _next = _w; break; } }
             if (_next > 0) {
               h264.loopBan = h264.loopBan || {};
-              h264.loopBan[_c] = { w: _next, until: _now + 180000 };   // 3 分钟（并会随"稳定 60 秒"提前解除）
+              h264.loopBan[_c] = { w: _next, until: _now + LOOPBREAK_BAN_MS };   // 见 LOOPBREAK_BAN_MS
               try {
                 const _p3 = DEVPROF[_c];
                 if (_p3) {
@@ -7332,8 +7774,10 @@ function attachH264Ws(server, key) {
                   _p3.lastStepAt = _now;
                 }
               } catch { }
-              console.log('h264: [loopbreaker] ' + _c.slice(0, 12) + ' 90 秒内重连 ' + _arr.length
-                + ' 次 → 强制降到 ' + _next + ' 宽（10 分钟内不许再升）');
+              try {
+                console.log('h264: [loopbreaker] ' + _c.slice(0, 12) + ' ' + LOOPBREAK_WIN_S + ' 秒内重连 ' + _arr.length
+                  + ' 次（阈值 ' + LOOPBREAK_MAX + '）→ 强制降到 ' + _next + ' 宽（' + LOOPBREAK_BAN_S + ' 秒内不许再升，稳定 60 秒会提前解除）');
+              } catch { }
               try { h264ForceRestart('loopbreaker'); } catch { }
             }
           }
@@ -7350,6 +7794,8 @@ function attachH264Ws(server, key) {
       // 2026-11-17（两路）：走的人可能是第二路唯一的观众 → 让它暂停编码
       setTimeout(() => { try { h264SyncDualDemand(); } catch { } }, 50);
       if (h264.clients.size === 0) {
+        // 2026-11-26：会话结束 → 宽限期作废（下一个观众进来重新开窗）
+        try { LINK_GRACE_UNTIL = 0; } catch { }
         h264.stopTimer = setTimeout(() => { if (!h264AnyViewer()) h264Stop(); }, 15000);
       }
     });
@@ -9173,6 +9619,23 @@ async function tailscaleSummary() {
       })(),
       relay: String(p.Relay || '').toLowerCase(),
       relayZh: derpZh(p.Relay),                      // 2026-11-11（B1）：sin→新加坡，页面直接说人话
+      // 2026-11-26【活跃度·中继判定的前提】：Tailscale 是"先 DERP 保底，跑起来才升级直连"，
+      // 所以必须先回答"这个 peer 现在到底在不在走流量"，否则一台息屏的平板也能把整台电脑的自动档压死。
+      // 取 LastHandshake / LastWrite 里**较新的那个**：
+      //   · LastHandshake 是零值（0001-01-01 = 从未握手）时必须判 null，**绝不能当成"0 秒前"**
+      //     （`Number(null)===0` 的坑已经在 policy.mjs 的单测里现过一次）；
+      //   · WireGuard 健康会话每 120 秒重握手，所以阈值在下游按 150 秒算。
+      hsAgeMs: (function () {
+        try {
+          let best = 0;
+          for (const s of [p.LastHandshake, p.LastWrite]) {
+            const t = Date.parse(String(s || ''));
+            if (Number.isFinite(t) && t > best) best = t;
+          }
+          if (!best || best < Date.parse('2000-01-01T00:00:00Z')) return null;
+          return Date.now() - best;
+        } catch (e) { return null; }
+      })(),
       peerRelay: !!p.PeerRelay,                      // 1.104.2 有这字段：走 tailnet 内 peer 中转
       tunnel: !!p.ExitNode
     });
@@ -10323,13 +10786,31 @@ async function handler(req, res) {
         return us.exhausted ? '0:x' : String(us.remainingSec);
       } catch { return 'na'; }
     })();
+    // 2026-11-27【审计 F15】：/health 增 `audio={...}`。
+    // 为什么：守护的"音频僵死"判据要求 `audioChunks>0` 才动手 —— 而 2026-11-27 凌晨的事故形态
+    // 恰恰是 chunks **归零**（管道名不一致），于是判据静默跳过，最需要它的时候不工作。
+    // 新字段让守护能区分两件事：①用户没开声音（clients=0，不该动）②有客户端要听但一条块都没有
+    // （clients>0 且 chunks=0 / age<0，该重启）。纯新增 token，既有字段一个不改。
+    let __rtcs = null;
+    try { __rtcs = rtc.stats(); } catch { __rtcs = null; }
+    let __audioField = 'na';
+    try {
+      const _a = __rtcs || {};
+      __audioField = JSON.stringify({
+        pipe: String(AUDIO_PIPE_NAME || ''),
+        running: !!audioRunning,
+        clients: (audioClients && audioClients.size) || 0,
+        chunks: Number(_a.audioChunks) || 0,
+        age: (_a.audioAge === undefined || _a.audioAge === null) ? -1 : Number(_a.audioAge),
+      });
+    } catch { __audioField = 'na'; }
     res.writeHead(frame ? 200 : 503, { 'content-type': 'text/plain' });
     res.end((frame ? 'ok' : 'no-frame') + ' viewers=' + wanted() + ' jv=' + jpegWanted() + '(s' + JPEG_DBG.s + ',p' + JPEG_DBG.p + 's,c' + JPEG_DBG.c + ',nat' + JPEG_DBG.nat + ')' + ' s264=' + (rtc264Status.sessions || 0) + ' source=' + (pipeOk ? 'pipe' : 'file')
         + ' age=' + (frameStamp ? ((Date.now() - frameStamp) / 1000).toFixed(1) : -1)
         + ' dropped=' + droppedTotal + ' cap=' + CAP_LEVELS[capLevel] + ' in=' + currentInFps() + ' out=' + currentOutFps() + ' drop10=' + recentDrops(10, healthSid) + ' lag=' + lastLagFrames
         + ' mode=' + sourceState.mode + ' raw=' + (rawStamp ? ((Date.now() - rawStamp) / 1000).toFixed(1) : -1)
         + ' blk=' + st.blocked + ' blkage=' + st.ageMs + ' uq=' + uqField + fgField
-        + ' rtc=' + JSON.stringify(rtc.stats()) + ' input=' + JSON.stringify(inForOut)
+        + ' rtc=' + JSON.stringify(__rtcs || {}) + ' audio=' + __audioField + ' input=' + JSON.stringify(inForOut)
         + ' pv=' + PAGE_VER + ' pid=' + process.pid
       + ' serve=' + (SERVE_OK === null ? '?' : (SERVE_OK ? 'ok' : 'missing'))
       // 2026-11-22：Tailscale 巡检状态（ok / 具体问题码），诊断时一眼看到
@@ -12612,6 +13093,8 @@ async function handler(req, res) {
           kbps: (Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : H264_KBPS)
         },
         auto: H264_AUTO,
+        // 2026-11-26：兜底编码把宽压到 1600 的事实（页面在设置面板里说清楚"你选 2560 为什么给 1600"）
+        fallbackCap: H264_FB_CAP,
         autoMode: !!H264_MODE_AUTO,
         autoCeil: abrAutoCeiling(),
         prof: _prof,
@@ -12648,9 +13131,10 @@ async function handler(req, res) {
       // 必须放在 liveReq 记录之前，否则 replan 还会拿未压过的宽度把主路顶回去。
       try {
         if (m && m.auto === true) {
-          const _d = policyDecide({ mode: 'auto', link: PEER_LINK.kind || 'unknown', tier: AUTO_TIER,
+          const _d = policyDecide({ mode: 'auto', link: PEER_LINK.kind || 'unknown', tier: currentAutoTier(),
             devCap: (DEVICE && DEVICE.caps) || null, verifyOnly: POLICY_VERIFY });
-          if (_d && _d.enforce && _d.caps) {
+          // 2026-11-26：起流宽限窗口内不夹宽/帧 —— 那一刻的"中继"来自空闲期状态（Tailscale 语义）。
+          if (_d && _d.enforce && _d.caps && Date.now() >= LINK_GRACE_UNTIL) {
             const _w0 = Number(m.width) || 0, _f0 = Number(m.fps) || 0;
             if (_d.caps.w > 0 && _w0 > _d.caps.w) m.width = _d.caps.w;
             if (_d.caps.fps > 0 && _f0 > _d.caps.fps) m.fps = _d.caps.fps;
@@ -12693,21 +13177,35 @@ async function handler(req, res) {
           + ' ref=' + String(req.headers['referer'] || '-').slice(0, 60));
       } catch { }
       const _dpcid = String(m.client || '').slice(0, 40);
-      // 2026-11-21（重连风暴熔断 · 后半段）：熔断后 10 分钟内，这台设备的请求**不许超过**禁升值。
-      // 必须连手动请求一起夹 —— 现场就是这么循环的：页面记住 2560，每次连上都解不动。
+      // 2026-11-21（重连风暴熔断 · 后半段）：熔断后 LOOPBREAK_BAN_MS（默认 3 分钟）内，
+      // 这台设备的**自动**请求不许超过禁升值。
+      // 2026-11-27【注释纠偏】：原注释写"必须连手动请求一起夹"，但实现只夹 auto:true ——
+      // 而**实现才是对的**（AGENTS §1/用户定：手动档有绝对权威，只提示不强制）。现场循环的推手是
+      // 页面每 8 秒的自动请求，不是人点的那一下。这里把注释改回与实现一致，避免后人"照注释改代码"。
       try {
         const _ban = h264.loopBan && _dpcid ? h264.loopBan[String(_dpcid).slice(0, 40)] : null;
         if (_ban && _ban.w > 0 && Date.now() < _ban.until && m.auto === true && Number(m.width) > _ban.w) {
           if (!h264.__banLogAt || Date.now() - h264.__banLogAt > 30000) {
             h264.__banLogAt = Date.now();
             console.log('h264: [loopbreaker] 夹住 ' + String(_dpcid).slice(0, 12) + ' 的**自动**宽度请求 '
-              + Number(m.width) + ' → ' + _ban.w + '（重连风暴熔断中，10 分钟）');
+              + Number(m.width) + ' → ' + _ban.w + '（重连风暴熔断中，剩 '
+              + Math.ceil((_ban.until - Date.now()) / 1000) + ' 秒；手动请求不受此限）');
           }
           m.width = _ban.w;
         }
       } catch { }
       // 记录当前档位模式：auto:true=全自动（会受视觉无损上限约束），否则=手动（完全按用户选择）
-      try { if (m.auto === true) H264_MODE_AUTO = true; else if (m.auto === false) H264_MODE_AUTO = false; } catch { }
+      // 2026-11-27【按设备记账，别再"最后请求者说了算"】：见 h264ModeSync/h264ModeNote 的注释。
+      try {
+        if (m.auto === true || m.auto === false) {
+          const _before = H264_MODE_AUTO;
+          h264ModeNote(_dpcid, m.auto === true);
+          if (_before !== H264_MODE_AUTO) {
+            try { console.log('h264: [mode] 全自动=' + (H264_MODE_AUTO ? 1 : 0) + '（来自 client=' + String(_dpcid || '-').slice(0, 12)
+              + (String(PRIMARY_OWNER.client || '') === _dpcid ? ' =主路主人' : '；主人 ' + String(PRIMARY_OWNER.client || '无').slice(0, 12)) + '）'); } catch { }
+          }
+        }
+      } catch { }
       // 2026-11-21（事故修复）：记下每台设备的**实时请求**，replan 一律不得高于它。
       try {
         if (_dpcid && Number(m.width) > 0) {
@@ -13418,7 +13916,7 @@ async function handler(req, res) {
         }
       } catch { }
       try { if (m.auto !== true) saveH264QualityState(); } catch { }
-      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps || __nativeHot), capped: _capPrimary, hot: __nativeHot, fpsCapped: H264_FPS_CLAMP ? true : false, fpsCapFrom: H264_FPS_CLAMP ? H264_FPS_CLAMP.from : 0, fpsCapTo: H264_FPS_CLAMP ? H264_FPS_CLAMP.to : 0, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
+      qreply({ ok: true, changed: !__same, restart: !(__same || __onlyKbps || __nativeHot), capped: _capPrimary, fallbackCap: H264_FB_CAP, hot: __nativeHot, fpsCapped: H264_FPS_CLAMP ? true : false, fpsCapFrom: H264_FPS_CLAMP ? H264_FPS_CLAMP.from : 0, fpsCapTo: H264_FPS_CLAMP ? H264_FPS_CLAMP.to : 0, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS, qf: H264_QF, irMs: H264_IR_MS, ir: H264_IR_MS, mon: H264_MON,
         // 2026-11-16（P0-3）：把这台设备的最新上限一起回给页面（页面据此更新徽标/下次起步档）。
         prof: (function () { try { return devProfCeiling(_dpcid); } catch { return null; } })(),
         ui: { track: H264_UI_TRACK },
@@ -13804,6 +14302,10 @@ async function handler(req, res) {
       motion: (h264.motionAt && (Date.now() - h264.motionAt) < 5000) ? Number(h264.motionScore) || 0 : null,
       autoFpsCap: Number(h264.autoFpsCap) || 0,
       autoFpsBase: Number(h264.autoFpsBase) || 0,
+      // 2026-11-27【给台架/排障用】：生效上限与模式。abr-probe 的地板原来只看配置 kbps，
+      // 自动档静止降帧后（视觉无损上限≈像素率×0.12）会误判"贴底"→ 假 SKIP。这里补上两个字段。
+      autoCeil: abrAutoCeiling(),
+      autoMode: !!H264_MODE_AUTO,
       // 2026-11-24：wsHevc=0 时"为什么"—— 以前这一项完全没有，客户截图也看不出原因
       wsHevcWhy: (function () {
         try {
@@ -13837,19 +14339,60 @@ async function handler(req, res) {
           };
         } catch { return null; }
       })(),
+      // 2026-11-26【链路判定的可诊断化】：这段是"档位为什么被压"的证据链第一环 ——
+      // 原来只有 kind 一个词，客户问"凭什么说我在中继"时无法回答。
+      link: {
+        kind: PEER_LINK.kind || '', relay: PEER_LINK.relay || '',
+        why: PEER_LINK.why || '',
+        at: Number(PEER_LINK.at) || 0, ageMs: Math.max(0, Date.now() - (Number(PEER_LINK.at) || 0)),
+        peerHost: String(PEER_LINK.peerHost || '').slice(0, 24),
+        peerHsAgeMs: (PEER_LINK.peerHsAgeMs === null || PEER_LINK.peerHsAgeMs === undefined) ? null : Number(PEER_LINK.peerHsAgeMs),
+        peerDirect: PEER_LINK.peerDirect, peerCurAddr: PEER_LINK.peerCurAddr || '',
+        selfDerp: PEER_LINK.selfDerp || '', peerRelay: PEER_LINK.peerRelay || '',
+      },
+      // 2026-11-26【自动档阶梯的可诊断化】：第几级 / 干净窗口累计多久 / 冷却还剩多久 / 观察窗还剩多久。
+      // 客户问"自动档什么时候能自己变清楚"时，这一块就是答案。
+      autoTier: {
+        // 2026-11-27【口径统一】：这里原来报的是裸 AUTO_TIER+1（1 基），而 policy.tier 是
+        // currentAutoTier()（0 基），两个数放一起会让人以为"档位不一致"。现在：
+        //   tier   = **生效**档位（1 基，含 RTT 起点），与 policy.tier+1 恒等；
+        //   stored = 落盘的阶梯位置（1 基），用于看"记忆"本身在哪。
+        tier: currentAutoTier() + 1,
+        stored: (Number(AUTO_TIER) || 0) + 1,
+        ladder: RELAY_AUTO_LADDER.length,
+        cleanMs: TIER_CLEAN.at ? Math.max(0, Date.now() - TIER_CLEAN.at) : 0,
+        coolMsLeft: Math.max(0, TIER_COOL_UNTIL - Date.now()),
+        probeLeft: TIER_PROBE ? Math.max(0, (TIER_PROBE.at + TIER_PROBE_MS) - Date.now()) : 0,
+        rung: RELAY_AUTO_LADDER[Math.max(0, Math.min(RELAY_AUTO_LADDER.length - 1, currentAutoTier()))] || null,
+      },
       // 2026-11-24【策略回显】：当前模式/链路/阶梯/是否强制 + 为什么（一条可读的决策链）
       policy: (function () {
         try {
           const d = policyDecide({
             mode: H264_MODE_AUTO ? 'auto' : 'manual',
             link: PEER_LINK.kind || 'unknown',
-            tier: AUTO_TIER,
+            tier: currentAutoTier(),
             devCap: (DEVICE && DEVICE.caps) || null,
             verifyOnly: POLICY_VERIFY,
           });
           return {
             mode: d.mode, link: d.link, tier: d.tier, ladder: RELAY_AUTO_LADDER.length,
             enforced: !!d.enforce, caps: d.caps, note: d.hint || '', why: d.why || [],
+            // 2026-11-27【模式归属】：现在"全自动/手动"按主路主人记账（审计 F5），这里把
+            // "是谁定的"回显出来 —— 多设备现场排查第一件事就是看这个。
+            modeOwner: String(PRIMARY_OWNER.client || '').slice(0, 12) || '',
+            modeBy: (function () {
+              try {
+                const o = String(PRIMARY_OWNER.client || '').slice(0, 40);
+                return o ? (H264_MODE_SEL[o] || '主人未表态（用最近一次请求）') : '无主人（用最近一次请求）';
+              } catch { return '?'; }
+            })(),
+            // 2026-11-27【RTT 是否已知】：未知时现在按中性档起（policy.mjs relayStartTier），
+            // 但状态里必须能看出来"这是猜的"，否则排障会以为链路真测过。
+            rttMs: (function () { try { const a = Number(h264.clientRttAt) || 0; return (Date.now() - a < 60000) ? (Number(h264.clientRtt) || 0) : 0; } catch { return 0; } })(),
+            // 2026-11-26：宽限窗口内"判定=中继但不压"—— 状态里必须说清，否则看状态的人会以为策略没生效
+            grace: (Date.now() < LINK_GRACE_UNTIL),
+            graceMsLeft: Math.max(0, LINK_GRACE_UNTIL - Date.now()),
           };
         } catch { return null; }
       })(),
@@ -13857,11 +14400,56 @@ async function handler(req, res) {
         try {
           const c = relayAutoCap();
           if (!c) return null;
-          return { w: c.w, fps: c.fps, kbps: c.kbps, relay: c.relay || '', applied: 1 };
+          // 2026-11-26【让用户看得懂】：原来只回 w/fps/kbps，页面只能说"降到 1280/20fps"，
+          // 用户会以为档位坏了（现场：以为是 HDR 问题）。这里把**第几级/共几级**一起回，
+          // 页面据此说明"跑满一整场会自己抬档，急用可以切手动"。
+          return {
+            w: c.w, fps: c.fps, kbps: c.kbps, relay: c.relay || '',
+            tier: (Number(c.tier) || 0) + 1, ladder: RELAY_AUTO_LADDER.length,
+            applied: 1,
+          };
         } catch { return null; }
       })(),
       sampleEntry: h264.initInfo ? h264.initInfo.sampleEntry : '',
       codecString: h264.initInfo ? h264.initInfo.codec : '',
+      // 2026-11-27【审计 F14：主路 codec 为什么是 H.264，要能一眼看出来】
+      // 事实：只要有一个"只收 H.264"的观众**独占**，主路就会切成 H.264（60 秒冷却）；
+      // 而它离开后，只要还有人在看，运行中的编码器**不会自动回到 HEVC**（恢复只在下次
+      // h264Start 里按"当前真实需求"重算，或没人看时 RTC 空闲自愈）。这种"粘住"的状态
+      // 以前在状态里完全看不出来，售后只能猜。这里把决定因素全部回显（纯读，不改变行为）。
+      codecInfo: (function () {
+        try {
+          let hv = 0;
+          for (const _w of h264.clients) { if (_w && String(_w.__wantCodec || '') === 'h264') hv++; }
+          return {
+            codec: H264_CODEC, want: H264_WANT_CODEC, cfg: H264_CODEC_CFG,
+            temporary: !!h264.__h264Temporary,
+            h264Viewers: hv,
+            viewers: (h264.clients ? h264.clients.size : 0),
+            hevcAvail: !!HEVC_AVAIL,
+            wsH264CoolMsLeft: Math.max(0, (Number(h264.wsH264At) || 0) + 60000 - Date.now()),
+            note: (H264_CODEC === 'h264' && H264_CODEC_CFG === 'hevc')
+              ? '主路临时是 H.264（配置是 hevc）：下一个 H.264 观众离开后需等编码器重启/无人观看才回 HEVC'
+              : '',
+          };
+        } catch { return null; }
+      })(),
+      // 2026-11-27【审计 F11】：切 HEVC 失败的 10 分钟刹车现在能被"手动重试"清除，
+      // 状态里要能看见它，否则售后无法解释"为什么点了重试还不切"。
+      wsSwitch: {
+        failAt: Number(h264.codecSwitchFailAt) || 0,
+        failMsLeft: Math.max(0, (Number(h264.codecSwitchFailAt) || 0) + 600000 - Date.now()),
+        why: String(h264.codecSwitchWhy || ''),
+        manualAt: Number(h264.manualRetryAt) || 0,
+      },
+      // 2026-11-26：兜底编码被压档时的事实（null = 走的是自研零拷贝/核显硬编，没被压）
+      fallbackCap: H264_FB_CAP,
+      // 2026-11-27【审计 F10】：HDR 预处理器的冷却状态（原来本进程永久关闭、状态里完全看不见）
+      hdrPre: {
+        cooling: (Number(h264PreDownUntil) - Date.now()) > 0,
+        msLeft: Math.max(0, Number(h264PreDownUntil) - Date.now()),
+        wanted: (function () { try { return h264PreWanted(); } catch { return false; } })(),
+      },
       width: H264_W,
       height: H264_H,
       fps: H264_FPS,

@@ -137,7 +137,29 @@ try {
       if ($m2.Success) { $targetPipePrefix = $m2.Groups[1].Value }
     }
   }
-  if ($targetPipePrefix -and $targetPipePrefix -notin @('dsh')) { $targetScrubbed = $true }
+  # SELF_REF_CHECK (2026-11-27): cross-check the two independent naming sources.
+# The gate used to trust production start-screen.ps1 alone. One copy that bypassed the gate
+# (plain Copy-Item) can flip this machine's identity to the dsh-* prefix permanently, and then
+# the server connects dsh-audio while audio.exe listens on pa-audio -> silent audio loss.
+# Now: if start-screen says one prefix and screen-server.mjs default says another, refuse to deploy.
+if ($targetPipePrefix) {
+  try {
+    $cand2 = Join-Path $prod 'screen-server.mjs'
+    if (Test-Path -LiteralPath $cand2) {
+      $cst2 = [IO.File]::ReadAllText($cand2, [Text.Encoding]::UTF8)
+      $m3 = [regex]::Match($cst2, "\|\|\s*'([a-z]+)-audio'")
+      if ($m3.Success) {
+        $srvPrefix = $m3.Groups[1].Value
+        if ($srvPrefix -and $srvPrefix -ne $targetPipePrefix) {
+          Write-Host ('[x] pipe prefix mismatch: start-screen=' + $targetPipePrefix + '-audio, screen-server=' + $srvPrefix + '-audio')
+          Write-Host '    a file was copied to production bypassing deploy.ps1 - fix it, then redeploy.'
+          exit 1
+        }
+      }
+    }
+  } catch { }
+}
+if ($targetPipePrefix -and $targetPipePrefix -notin @('dsh')) { $targetScrubbed = $true }
 } catch { }
 $renamePairs = @()
 if ($targetScrubbed) {

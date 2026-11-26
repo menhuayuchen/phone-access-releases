@@ -62,3 +62,6 @@ app/bin/*-probe.exe
 app/bin/enc-probe*.exe
 app/bin/mf-probe.exe
 app/bin/mf-enc-test.exe
+
+# 2026-11-27: promo 素材（334 MB 图片/视频，只在本机，不进 git）
+docs/素材-promo-*/

@@ -86,8 +86,10 @@ console.log('──────────────────────�
 
 // ① 基础：服务存活
 let H = null;
+let HEALTH_RAW = '';
 try {
   const r = await http('/health');
+  HEALTH_RAW = String(r.text || '');
   if (r.status === 200) {
     H = parseHealth(r.text);
     ok('服务存活', `HTTP 200, ok=${H.ok}`);
@@ -103,7 +105,7 @@ try {
 
 if (!H) {
   // 服务都没有，后面全跳过 —— 但要说清楚，不能假装通过
-for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', '采集走管道', '编码器状态', '注入器连接', '音频在走', '音频管道连接', '关键组件齐全', '端到端 WS 首帧']) {
+for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', '采集走管道', '健康字段契约', '编码器状态', '注入器连接', '音频在走', '音频管道连接', '关键组件齐全', '端到端 WS 首帧']) {
     skp(n, '服务不可达，无法检查');
   }
 } else {
@@ -165,6 +167,25 @@ for (const n of ['页面版本一致', '页面模板完整', '抓屏在出帧', 
   if (_capParked && H.source !== 'pipe') skp('采集走管道', `${_parkWhy}，写文件是设计行为`);
   else if (H.source === 'pipe') ok('采集走管道', 'source=pipe');
   else bad('采集走管道', `source=${H.source}（掉回文件模式，抓屏/守护都会变慢或误判）`);
+
+  // ⑤b 健康字段契约：守护/自愈是靠**正则抓这些 token** 工作的，改名 = 自愈静默失效
+  // （AGENTS §7：/health 字段有 12 处消费方）。2026-11-27 审计发现 audioAge 一直没人校验：
+  // supervisor 的"音频管道僵死"判据同时要 viewers= / "audioChunks" / "audioAge"，缺任一个就**静默跳过**。
+  // 这里只做"字段还在不在"的零副作用检查。
+  try {
+    const need = [
+      ['viewers=', 'supervise 的观众数'],
+      ['age=', 'check-health / 页面 的帧龄'],
+      ['source=', '采集来源（pipe/file）'],
+      ['"audioChunks"', 'supervisor 音频僵死判据①'],
+      ['"audioAge"', 'supervisor 音频僵死判据②'],
+      ['input={', '注入器存活判据（supervise 读 input={"connected":…}）'],
+    ];
+    const miss = need.filter(([t]) => HEALTH_RAW.indexOf(t) < 0).map(([t, why]) => `${t}（${why}）`);
+    if (!HEALTH_RAW) skp('健康字段契约', '/health 没取到文本');
+    else if (miss.length) bad('健康字段契约', '缺字段导致自愈静默失效：' + miss.join(' / '));
+    else ok('健康字段契约', `${need.length} 个关键字段都在（守护/自愈的判据不会静默失效）`);
+  } catch (e) { skp('健康字段契约', '检查异常：' + e.message); }
 
   // ⑥ 编码器状态
   try {

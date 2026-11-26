@@ -1,4 +1,4 @@
-﻿// capture.cs — screen capture loop for the phone/tablet viewer.
+// capture.cs — screen capture loop for the phone/tablet viewer.
 //
 // 【2026-11-09 DXGI 改造】整屏模式改用 DXGI Desktop Duplication + GPU 缩放（D3D11 VideoProcessor）。
 // 实测：抓帧 0ms + GPU 缩放 0ms + JPEG 5~12ms，比原 GDI 路径（32ms）快 3~6 倍；用户实测"很顺"。
@@ -465,6 +465,11 @@ static string intervalFile;          // server-written fps cap, so the link can 
     // 2026-11-22 深夜：ACCESS_LOST 的处理计数 + GDI 冷却（别一掉就永久退 GDI）
     static int dxgiLostCount = 0;
     static DateTime dxgiCooldownUntil = DateTime.MinValue;
+    // 2026-11-26【合盖采屏】：主屏变化（合盖切到虚拟屏 / 开盖切回内屏）检测用。
+    // 为什么不能只靠 ACCESS_LOST：有的驱动在"输出被整体换掉"时不给 ACCESS_LOST，
+    // 会继续抓旧输出（黑屏或冻住的旧帧）—— 必须自己比对主屏名字 + bounds。
+    static string lastPrimaryName = null;
+    static Rectangle lastPrimaryBounds = Rectangle.Empty;
 
     static void DxgiRelease()
     {
@@ -843,7 +848,17 @@ static string intervalFile;          // server-written fps cap, so the link can 
                 }
                 catch { }
                 if (ReadControl()) break;                 // 模式/窗口/显示器变了 → 外层重启
-                if (ReadViewers() == 0) { Thread.Sleep(300); continue; }
+                // 2026-11-26【别饿死编码器】观众归零时要真正把桌面复制放掉，不能只 sleep：
+                // 这个 while 是长循环，外面 RunPipeline 入口的观众闸根本轮不到执行，
+                // dup 会一直挂着（实测 nvenc 因此 30 秒拿不到帧被 watchdog 杀掉）。
+                if (ReadViewers() == 0)
+                {
+                    Log("no viewers: 释放 DXGI 桌面复制（让原生编码器独占）");
+                    dxgiOk = false;
+                    dxgiTried = false;
+                    DxgiRelease();
+                    break;
+                }
                 if (!dxgiOk) break;                       // 运行中失效 → 退回 GDI
 
                 int rowPitch; IntPtr data;
@@ -998,6 +1013,23 @@ static string intervalFile;          // server-written fps cap, so the link can 
     // ---- one pipeline run at a fixed screen size -----------------------------
     static void RunPipeline(Rectangle screen, int outW, int outH)
     {
+        // 2026-11-26【DXGI 单消费者 —— 别把编码器饿死】
+        // 原生编码器（nvenc / mf-dual）要用同一个显示输出做桌面复制；capture 原来在
+        // viewers=0 时仍然进 DxgiInit，dup 一直挂着，实测会把编码器饿死
+        // （日志：[h264-wdog] 编码器 ... 没有出帧 → 强制重启；停掉 capture 后页面立刻出画面）。
+        // 现在没人看 JPEG 就释放并挂起，连 DXGI 都不初始化；观众来了再重建。
+        if (ctlWindow == 0 && ReadViewers() == 0)
+        {
+            if (dxgiOk || dxgiDup != null)
+            {
+                Log("no viewers: 释放 DXGI 桌面复制（让原生编码器独占）");
+                DxgiRelease();
+                dxgiOk = false;
+                dxgiTried = false;
+            }
+            Thread.Sleep(300);
+            return;
+        }
         // 2026-11-09：整屏模式优先走 DXGI（实测 11.5ms/帧 vs GDI 32ms）；其余一律走原路径
         if (ctlWindow == 0 && DateTime.Now >= dxgiCooldownUntil && DxgiInit())
         {
@@ -1354,6 +1386,30 @@ static string intervalFile;          // server-written fps cap, so the link can 
         while (true)
         {
             ReadControl();
+            // 2026-11-26【合盖采屏】每轮看一眼主屏有没有换人：
+            //   合盖 → lid-switch.ps1 把虚拟屏设为主屏 → 这里发现变化 → 复位 DXGI → 重新选输出；
+            //   开盖 → 主屏换回内屏 → 同样重建（否则会一直抓已经断开的虚拟屏）。
+            string curPrimary = lastPrimaryName;
+            Rectangle curPrimaryBounds = lastPrimaryBounds;
+            try
+            {
+                curPrimary = Screen.PrimaryScreen.DeviceName;
+                curPrimaryBounds = Screen.PrimaryScreen.Bounds;
+            }
+            catch { }
+            if (lastPrimaryName != null &&
+                (curPrimary != lastPrimaryName || curPrimaryBounds != lastPrimaryBounds))
+            {
+                Log("display changed: primary " + lastPrimaryName + " " + lastPrimaryBounds.Width + "x" + lastPrimaryBounds.Height
+                    + " -> " + curPrimary + " " + curPrimaryBounds.Width + "x" + curPrimaryBounds.Height
+                    + "；重置 DXGI（下一轮重新选输出）");
+                dxgiOk = false;
+                dxgiTried = false;
+                dxgiLostCount = 0;
+                DxgiRelease();
+            }
+            lastPrimaryName = curPrimary;
+            lastPrimaryBounds = curPrimaryBounds;
             Rectangle screen = GetSourceRect();
             int wantW = ctlWidth > 0 ? ctlWidth : targetWidth;
             int outW = Math.Max(2, Math.Min(wantW, screen.Width));

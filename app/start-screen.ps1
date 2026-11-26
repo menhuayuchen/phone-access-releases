@@ -362,6 +362,17 @@ if ($ts -and $screenPort -gt 0) {
   } catch { }
 }
 
+# 2026-11-27 S3 audit: when stdout is redirected (supervisor/autostart append it to
+# supervisor.log / autostart.log), mask ?k= in printed URLs. Foreground console keeps
+# the full URL so the operator can copy it. Full URLs are always written to
+# screen-url.txt / screen-url-ip.txt / screen-url-lan.txt / the QR page.
+$script:__maskKey = $true
+try { $script:__maskKey = [bool][Console]::IsOutputRedirected } catch { $script:__maskKey = $true }
+function Mask-KeyUrl([string]$u) {
+    if (-not $u) { return $u }
+    if (-not $script:__maskKey) { return $u }
+    return [regex]::Replace($u, '(?<=[?&])k=[^&\s]+', 'k=******')
+}
 $httpsUrl = Get-HttpsScreenUrl -tailscaleExe $ts -port $screenPort -key $key
 # 改动（用户要求）：两个地址都要保留并落盘，不能只留优先级高的那个。
 #   screen-url.txt      = 主入口（HTTPS 可用时就是域名形式，能装 App）
@@ -412,7 +423,7 @@ if ($lanOnly) {
     Set-Content -LiteralPath (Join-Path $here 'screen-url-lan.txt') -Value $lanUrl -Encoding UTF8
     Write-Host ''
     Write-Host '局域网直连（手机连同一个 Wi-Fi 用这个；第一次提示"不安全"点「高级 → 继续前往」）:'
-    Write-Host "  $lanUrl"
+    Write-Host ('  ' + (Mask-KeyUrl $lanUrl))
     Write-Host ('  （只有 8662 这一路是对局域网开的；8660 仍然只给 Tailscale）')
   } else {
     Write-Host '[!] 没检测到局域网 IP（先连上 Wi-Fi 或开热点），局域网直连这次不可用'
@@ -422,12 +433,12 @@ if ($lanOnly) {
 Write-Host ''
 if ($httpsUrl) {
     Write-Host 'Screen viewer (tailnet, HTTPS —— 可在手机上"添加到主屏幕"):'
-    Write-Host "  $httpsUrl"
+    Write-Host ('  ' + (Mask-KeyUrl $httpsUrl))
     Write-Host 'Screen viewer (tailnet, HTTP 备用 —— 域名解析不了时用这个):'
-    Write-Host "  $ipUrl"
+    Write-Host ('  ' + (Mask-KeyUrl $ipUrl))
 } else {
     Write-Host 'Screen viewer (tailnet):'
-    if ($tailUrl) { Write-Host "  $tailUrl" } else { Write-Host '  (Tailscale not connected)' }
+    if ($tailUrl) { Write-Host ('  ' + (Mask-KeyUrl $tailUrl)) } else { Write-Host '  (Tailscale not connected)' }
 }
 if ($qr -and -not $Quiet) { Start-Process -FilePath $qr }
 if (-not $Quiet) { Read-Host 'Press Enter to exit' }

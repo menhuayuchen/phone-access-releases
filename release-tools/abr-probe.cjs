@@ -52,7 +52,12 @@ async function runAbrProbe(opts = {}) {
   const st = async () => {
     try {
       const j = await (await fetch(BASE + '/h264-status?k=' + encodeURIComponent(key))).json();
-      return { abr: Number(j.abrKbps) || 0, cfg: Number(j.kbps) || 0, w: j.width, fps: j.fps, gaps: j.wsGaps, drops: j.wsDrops };
+      return {
+        abr: Number(j.abrKbps) || 0, cfg: Number(j.kbps) || 0, w: j.width, fps: j.fps, gaps: j.wsGaps, drops: j.wsDrops,
+        // 2026-11-27【地板要按"当前生效上限"算】：autoCeil = 自动档视觉无损上限（像素率×0.12）、
+        // autoMode = 是否全自动、autoFpsCap = 静止降帧后的帧率上限。
+        autoCeil: Number(j.autoCeil) || 0, autoMode: !!j.autoMode, autoFpsCap: Number(j.autoFpsCap) || 0,
+      };
     } catch { return null; }
   };
 
@@ -94,26 +99,41 @@ async function runAbrProbe(opts = {}) {
   // `apply()` 的 `Math.max(floor, ...)` 把它钳住 —— 降无可降，探针只会看到"升"，
   // 误判成"ABR 对卡顿没反应"。更麻烦的是：如果**别的设备**也连着且网络差，
   // 会持续产生 gap，ABR 永远爬不起来 → 这种环境根本测不准，应该报 skip 而不是 FAIL。
-  const floorOf = (cfg) => Math.max(2000, Math.round(Number(cfg) * 0.3));
+  // 2026-11-27【地板不许只看配置】"贴底"的判据原来用 status.kbps（**配置**上限）的 30%。
+  // 踩坑（2026-11-26 夜两次假 SKIP）：自动档在静止 30 秒后会把帧率降到 30fps，
+  // 此时 ABR 的视觉无损上限 = 2560×1600×30×0.12 ≈ 14746kbps，ABR 正当地停在 14746，
+  // 而探针拿 100000 的 30%（30000）当"地板"→ 判"贴底"、跳过。**这不是 ABR 坏了，是探针算错了。**
+  // 现在：生效上限 = min(配置, autoCeil)；地板按它算；并把"自动降帧后的上限"也报出来，便于看明白。
+  const effCeilOf = (s) => {
+    if (!s) return 0;
+    const cfg = Number(s.cfg) || 0;
+    if (!s.autoMode) return cfg;
+    const auto = Number(s.autoCeil) || 0;
+    return auto > 0 ? Math.min(cfg, auto) : cfg;
+  };
+  const floorOf = (s) => Math.max(2000, Math.round(effCeilOf(s) * 0.3));
   {
     const deadline = Date.now() + 60000;
     let now2 = first;
     while (Date.now() < deadline) {
-      if (Number(now2.abr) > floorOf(now2.cfg) * 1.3) break;
+      if (Number(now2.abr) > floorOf(now2) * 1.3) break;
       await new Promise((r) => setTimeout(r, 2000));
       const s2 = await st();
       if (!s2) break;
       now2 = s2;
     }
-    if (Number(now2.abr) <= floorOf(now2.cfg) * 1.3) {
+    if (Number(now2.abr) <= floorOf(now2) * 1.3) {
       return {
         ok: false, skip: true,
-        reason: 'ABR 一直贴在底部 ' + now2.abr + '（上限 ' + now2.cfg + ' 的 30%）——'
-          + '说明有持续卡顿（别的设备网络差？），这种环境测不出"降"，本次跳过',
+        reason: 'ABR 一直贴在底部 ' + now2.abr + '（生效上限 ' + effCeilOf(now2) + ' 的 30% = ' + floorOf(now2)
+          + '；配置 ' + now2.cfg + (now2.autoMode ? ('，自动档视觉无损上限 ' + (now2.autoCeil || '?')
+            + (now2.autoFpsCap ? ('，静止已降帧到 ' + now2.autoFpsCap + 'fps') : '')) : '')
+          + '）——说明有持续卡顿（别的设备网络差？），这种环境测不出"降"，本次跳过',
         lines,
       };
     }
-    say('  前置：ABR 已有下降空间（' + now2.abr + ' / 上限 ' + now2.cfg + '，底部 ' + floorOf(now2.cfg) + '）');
+    say('  前置：ABR 已有下降空间（' + now2.abr + ' / 生效上限 ' + effCeilOf(now2) + '，底部 ' + floorOf(now2)
+      + (now2.autoMode ? ('；自动档 ceil=' + (now2.autoCeil || '?') + (now2.autoFpsCap ? (' fps上限=' + now2.autoFpsCap) : '')) : '') + '）');
   }
 
   const samples = [];
