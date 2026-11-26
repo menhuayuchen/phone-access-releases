@@ -224,7 +224,34 @@ class NvEncSpike
     static SharpDX.Direct3D11.Buffer tmCB;
     static int tmW, tmH;                      // tmTex 的尺寸
     static int tmFrames, tmFails;             // 转换计数（日志/排障用）
-    const float TM_KNEE = 0.75f;              // 软肩起点（**归一化后**的线性，1.0 = SDR 白点）；> knee 压进 (knee,1)
+    // 2026-11-26【高光 A/B 开关】：软肩起点改成可配置，**默认仍是 0.75（行为不变）**。
+    // 写 %LOCALAPPDATA%\PhoneAccess\hdr-knee.txt（内容如 0.9 / 0.995）→ 下一次起流生效，不用改代码、不用重编。
+    //   0.75 = 现行（高光有层次，SDR 白约 244）；
+    //   0.90 = 白字更白（约 251）、高光层次少一半；
+    //   0.995 ≈ SDR 内容 1:1（白≈255），真 HDR 高光直接裁切。
+    // 上限夹 0.995：shader 里有 /(1.0-Knee)，等于 1.0 会除零 → NaN → 整屏花。
+    static float TM_KNEE = TmKneeRead();            // 软肩起点（**归一化后**的线性，1.0 = SDR 白点）；> knee 压进 (knee,1)
+    static float TmKneeRead()
+    {
+        try
+        {
+            string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhoneAccess", "hdr-knee.txt");
+            if (File.Exists(p))
+            {
+                string s = File.ReadAllText(p).Trim();
+                float v;
+                if (float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v))
+                {
+                    if (v < 0.50f) v = 0.50f;
+                    if (v > 0.995f) v = 0.995f;
+                    Console.Error.WriteLine("[hdr] 软肩 knee=" + v.ToString("F2") + "（hdr-knee.txt 覆盖；默认 0.75）");
+                    return v;
+                }
+            }
+        }
+        catch { }
+        return 0.75f;
+    }
     // 2026-11-21【关键·真机踩出来的】scRGB 里 1.0 = 80 nits，但 Windows 把 SDR 内容按「SDR 白点」放大后再合成：
     // 本机 HDR 开时 SDR 白点 = 240 nits ⇒ SDR 白在缓冲区里是 **3.0** 而不是 1.0。
     // 不先除以这个倍数，SDR 内容会被整体提亮 3 倍 → 整屏发灰发白（真机实测：不归一化时仍是 70% 死白、

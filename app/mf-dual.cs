@@ -617,7 +617,31 @@ internal static class MfDual
     static SharpDX.Direct3D11.Buffer tmCB;
     static int tmW, tmH;
     static int tmFrames, tmFails;
-    const float TM_KNEE = 0.75f;                          // 软肩起点（归一化后，1.0 = SDR 白点）
+    // 2026-11-26【高光 A/B 开关】：与 nvenc-dual.cs **同一份逻辑、同一个文件**（只改这一处，两条路径一致）。
+    // mf-dual 同时承担：①混合显卡/纯 A-I 的核显硬编 ②ffmpeg 兜底路的 HDR 预处理器（--pre）。
+    // 写 %LOCALAPPDATA%\PhoneAccess\hdr-knee.txt → 下一次起流生效；默认 0.75 行为不变。
+    static float TM_KNEE = TmKneeRead();                    // 软肩起点（归一化后，1.0 = SDR 白点）
+    static float TmKneeRead()
+    {
+        try
+        {
+            string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhoneAccess", "hdr-knee.txt");
+            if (File.Exists(p))
+            {
+                string s = File.ReadAllText(p).Trim();
+                float v;
+                if (float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v))
+                {
+                    if (v < 0.50f) v = 0.50f;
+                    if (v > 0.995f) v = 0.995f;
+                    Console.Error.WriteLine("[hdr] 软肩 knee=" + v.ToString("F2") + "（hdr-knee.txt 覆盖；默认 0.75）");
+                    return v;
+                }
+            }
+        }
+        catch { }
+        return 0.75f;
+    }
     static float tmScale = 1.0f;                          // = SDR 白点 / 80nits（HDR 关时 1.0）
     // =====================================================================
     //  2026-11-21 HDR（方案 A）：FP16 scRGB → 软肩压高光 → sRGB → BGRA8（全在 GPU 上）
