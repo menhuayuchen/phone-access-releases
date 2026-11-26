@@ -417,6 +417,9 @@ internal static class MfDual
 
     // ================================================================ 全局状态
     private static int outW, outH, targetFps, kbps;
+    // 2026-11-26【热改帧率】：服务端自动档按内容调帧率时会发 {"fps":N}。
+    // 只改节拍和 sample duration（不重建 MFT 输出类型）—— 实测这条路足够让客户端看到真实帧率变化。
+    private static volatile int fpsWant;   // 0 = 不热改
     private static string adapterName = "?";
     private static string mftName = "?";
 
@@ -2054,6 +2057,28 @@ float4 ps_main(VToP i) : SV_Target
                         Console.Error.WriteLine("[stdin] 收到 IDR 请求");
                         continue;
                     }
+                    // 2026-11-26：{"fps":N} → 热改节拍（自动档按内容调帧率用）
+                    try
+                    {
+                        int qi = line.IndexOf("\"fps\"", StringComparison.Ordinal);
+                        if (qi >= 0)
+                        {
+                            int co = line.IndexOf(':', qi);
+                            if (co > 0)
+                            {
+                                int end = co + 1;
+                                while (end < line.Length && (char.IsDigit(line[end]) || line[end] == ' ')) end++;
+                                int nv;
+                                if (int.TryParse(line.Substring(co + 1, end - co - 1).Trim(), out nv) && nv >= 15 && nv <= 240)
+                                {
+                                    fpsWant = nv;
+                                    Console.Error.WriteLine("[stdin] 帧率热改 → " + nv + "fps");
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
                     // 服务端还会发 {"kbps":..,"fps":..} / {"s2on":..}：mf-dual 暂不支持热改，
                     // 只记一行日志，不退出（不能因为一条控制消息把画面停了）
                     Console.Error.WriteLine("[stdin] 忽略控制: " + line);
@@ -2277,6 +2302,7 @@ float4 ps_main(VToP i) : SV_Target
             if (totalFrames <= 0) totalFrames = 1;
             double frameMs = 1000.0 / targetFps;
             long frameDur = 10000000L / targetFps;
+            double nextAt = 0;   // 2026-11-26：热改帧率用的累计节拍锚点
 
             long capCpuTicks = 0;
             double capWallMs = 0;
@@ -2292,10 +2318,20 @@ float4 ps_main(VToP i) : SV_Target
             for (int f = 0; f < totalFrames; f++)
             {
                 if (stdInClosed) { L(""); L("stdin 已关闭 → 结束常驻（第 " + fed + " 帧）"); break; }
-                double targetMs = (f + 1) * frameMs;
-                double remain = targetMs - sw.Elapsed.TotalMilliseconds;
+                // 2026-11-26【热改帧率·节拍】：原来锚在 (f+1)*frameMs 的固定时间轴，
+                // 中途改 fps 会一次算出巨大的 remain（或负数）→ 卡顿/暴走。改成"累计下一拍"。
+                if (fpsWant > 0 && fpsWant != targetFps)
+                {
+                    targetFps = fpsWant;
+                    frameMs = 1000.0 / targetFps;
+                    frameDur = 10000000L / targetFps;
+                    if (nextAt < sw.Elapsed.TotalMilliseconds) nextAt = sw.Elapsed.TotalMilliseconds;
+                    L("[stdin] 帧率已热改为 " + targetFps + "fps（未重建编码器）");
+                }
+                nextAt += frameMs;
+                double remain = nextAt - sw.Elapsed.TotalMilliseconds;
                 if (remain > 2.0) Thread.Sleep((int)(remain - 1.0));
-                while (sw.Elapsed.TotalMilliseconds < targetMs) Thread.SpinWait(40);
+                while (sw.Elapsed.TotalMilliseconds < nextAt) Thread.SpinWait(40);
 
                 // ---- 计时窗口：抓帧 + VP 缩放/转换 + 回读（不含 MF 编码） ----
                 long c0 = proc.TotalProcessorTime.Ticks;

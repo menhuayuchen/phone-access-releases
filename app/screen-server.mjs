@@ -2530,11 +2530,9 @@ function h264AutoFpsTick() {
     // 2026-11-26【真机踩到】：mf 探针是有的，但 **mf-dual 只认 {"key":1}，不支持运行中改帧率/码率**
     // —— 在 mf 上改 H264_FPS 只改了我们自己的状态显示，编码器还是按启动时的帧率跑（客户端 HUD 也不会变），
     // 等于"假降帧"。所以自动降帧暂时只对 nvenc 生效；等 mf-dual 支持热改帧率（重建 MFT 输出类型）再放开。
-    if (h264.proc && h264.proc.__mf) {
-      if (!h264.__autoFpsMfNote) { h264.__autoFpsMfNote = 1; try { console.log('h264: [auto-fps] mf 后端不支持热改帧率 → 自动降帧暂不启用（探针照常上报）'); } catch { } }
-      h264.autoFpsCap = 0;
-      return;
-    }
+    // 2026-11-26（同日）：mf-dual 现在支持热改帧率（stdin {"fps":N} → 改节拍 + sample duration），
+    // ⚠ 教训：第一版写成"等到确认（mfHotFpsOk）才启用"，而确认恰恰要靠发一次命令 —— **自己把自己锁死**
+    //    （60 秒都没降帧，日志只有"等一下"）。改成直接发；mf-dual 不支持时会回一行"忽略控制"，不影响编码。
     if (!h264.proc || !h264.proc.__native) return;
     if (!h264.motionAt || (Date.now() - h264.motionAt) > 3000) return;
     const score = Number(h264.motionScore) || 0;
@@ -3880,6 +3878,8 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
         const mm = /\[motion\]\s+([0-9]*\.?[0-9]+)/.exec(ln);
         if (mm) { h264.motionScore = Number(mm[1]) || 0; h264.motionAt = Date.now(); }
       } catch { }
+      // 2026-11-26：mf-dual 确认"帧率热改"生效 → 放行 mf 上的自动降帧
+      try { if (/帧率已热改为/.test(ln)) h264.mfHotFpsOk = true; } catch { }
       // 2026-11-20（真机事故：混合显卡模式 100% 黑屏）：
       // 现象：Legion Zone 切「智能/混合」后显示输出来到核显（AMD 610M 驱动 2560x1600、RTX 5070 无输出），
       //   零拷贝链路是"DXGI 复制显示输出的帧 -> 直接喂 NVENC"，帧在 iGPU 上 ->
