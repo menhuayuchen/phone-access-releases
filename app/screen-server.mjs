@@ -2082,7 +2082,7 @@ const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, 
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
 const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
-function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; st.maxSess = 0; }
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; st.maxSess = 0; st.cleanPeak = 0; }
 function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
 
 // ---- 2026-11-19（客户端"到达空档"上报 → 让自动档真正收敛到不卡的码率）----
@@ -2169,6 +2169,9 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
           const _s = Array.isArray(ABR.samples) ? ABR.samples.slice(-10).filter(function (x) { return Number(x) > 0; }) : [];
           let _keep = Number(ABR.kbps) || 0;
           if (_s.length >= 3) { _s.sort(function (a, b) { return a - b; }); _keep = _s[Math.floor(_s.length / 2)]; }
+          // 2026-11-26【C】：再和"本场干净跑过的最高码率"取大 —— 会话经常在"刚被降下来"时断开，
+          // 只取中位数会把重连后的起点钉在低谷（用户看到的就是"重连后又糊、再爬一遍"）。
+          try { _keep = Math.max(_keep, Number(ABR.cleanPeak) || 0); } catch { }
           if (_keep > 0) { abrKeepKbps = _keep; abrKeepAt = Date.now(); }
         } catch { }
         h264AbrReset();
@@ -2220,7 +2223,7 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 2026-11-21：丢帧/丢音频块的基线也要在这里起算（见下面 dDrops/dAudio 的注释）
         ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
-        ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = ''; ABR.maxSess = 0;   // 2026-11-20：带宽维度会话统计从这里开始
+        ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = ''; ABR.maxSess = 0; ABR.cleanPeak = 0;   // 2026-11-20：带宽维度会话统计从这里开始（11-26 加 cleanPeak）
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
         // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
         // 用户会先撞一次卡顿才看到降档。先给 70%，稳了 15 秒后就自己爬上去。
@@ -2324,6 +2327,15 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         noteFastOvershoot();
       } else {
         ABR.calm++;
+        // 2026-11-26【C 的上半段】：记住"干净跑过"的最高码率。
+        // 会话往往是在"刚被降下来"的那一刻断开的 —— 如果重连只继承收敛值（中位数），
+        // 用户会看到"重连后又糊、再爬一遍"。这里记录本场连续 15 秒干净时的最高码率，
+        // 会话结束时和收敛值取大，作为下次起步（见 h264AbrTick 开头）。
+        try {
+          const _cp = Number(ABR.cleanPeak) || 0;
+          const _kv = Number(ABR.kbps) || 0;
+          if (ABR.calm >= 3 && _kv > _cp) ABR.cleanPeak = _kv;
+        } catch { }
         // 2026-11-21：干净窗口 → 连续拥塞计数清零（分级降只惩罚"连续"）
         ABR.consec = 0;
         // 2026-11-20（软顶按"本轮拥塞持续多久"过期）：
@@ -2350,13 +2362,16 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 一旦这么升上去又掉回来 → noteFastOvershoot() 锁 3 分钟，退回慢通道，不会来回抖。
         if (ABR.fastCap > 0 && now - ABR.fastCapAt > 180000) ABR.fastCap = 0;   // 3 分钟忘掉软天花板
         if (ABR.calm >= 3 && ABR.kbps < ceiling * 0.5) {
-          // 快跳上限 = min(配置上限, 学到的软天花板)。没有软天花板时就是普通的 ×1.5。
+          // 2026-11-26【A · 用户实测"一下清晰一下模糊"】：原来是 ×1.5 每 15 秒连跳 6 次
+          // （日志实测 5.0→7.6→11.3→17.0→25.5→38.3→57.4M），用户肉眼看到 6 次"变清楚"。
+          // 改成**一次**跳到 0.8×上限，之后交给慢通道微调：只出现 1 次可见过渡。
+          // 跳过头仍由 noteFastOvershoot() 学到软天花板兜住；>=0.5 上限时不走这条。
           const learnCap = ABR.fastCap > 0 ? ABR.fastCap : ceiling;
-          const want = Math.round(ABR.kbps * 1.5);
+          const want = Math.max(Math.round(ABR.kbps * 1.5), Math.round(ceiling * 0.8));
           const fast = Math.min(ceiling, learnCap, want);
           if (fast > ABR.kbps) {
-            apply(fast, '连续 ' + (ABR.calm * 5) + ' 秒零空档且离上限还远 → 快恢复'
-              + (fast >= want ? ' ×1.5' : ' 到软天花板 ' + learnCap) + '（解除软顶）');
+            apply(fast, '连续 ' + (ABR.calm * 5) + ' 秒零空档且离上限还远 → 一次恢复到 ' + fast + 'kbps'
+              + (fast >= Math.round(ceiling * 0.8) ? '（0.8×上限，只过渡一次）' : '（软天花板 ' + learnCap + '）') + '（解除软顶）');
             ABR.soft = 0; ABR.softAt = 0;
             ABR.calm = 0;
             ABR.fastAt = now; ABR.fastTo = fast;
@@ -5182,7 +5197,15 @@ function upnpDiscover(timeoutMs) {
       try {
         sock.bind({ address: entry.ip, port: 0 }, () => {
           try { sock.setBroadcast(true); } catch { }
-          try { sock.send(Buffer.from(msg), 1900, '239.255.255.250', () => { }); } catch { close(); }
+          // 2026-11-26【补两个缺口】：①只 bind 不够，多播还要显式指定出口网卡；
+          // ②有些家用路由器只应答广播（255.255.255.255）不应答多播（239.255.255.250）。
+          // 两个都发一次，代价是 1 个包，能消掉一大类"明明支持却搜不到"。
+          try { sock.setMulticastInterface(entry.ip); } catch { }
+          try { sock.setMulticastTTL(2); } catch { }
+          try { sock.send(Buffer.from(msg), 1900, '239.255.255.250', () => { }); } catch { }
+          setTimeout(() => {
+            try { sock.send(Buffer.from(msg), 1900, '255.255.255.255', () => { }); } catch { }
+          }, 250);
         });
       } catch { close(); }
       setTimeout(close, timeoutMs);
