@@ -2326,7 +2326,16 @@ float4 ps_main(VToP i) : SV_Target
                     frameMs = 1000.0 / targetFps;
                     frameDur = 10000000L / targetFps;
                     if (nextAt < sw.Elapsed.TotalMilliseconds) nextAt = sw.Elapsed.TotalMilliseconds;
-                    L("[stdin] 帧率已热改为 " + targetFps + "fps（未重建编码器）");
+                    // 2026-11-26【热改帧率必须同步改 GOP】：GOP 按"帧数"设（fps×2s）。只改节拍不改 GOP →
+                    // 60fps 时的 120 帧在 30fps 下变成 4 秒 → smoke 的 GOP 检查报红（>3.5s），
+                    // 用户侧就是"花屏恢复慢 / 最小化变慢"（AGENTS §2 已记过 GOP=2s 的重要性）。
+                    try
+                    {
+                        int newGop = Math.Max(2, (int)Math.Round(targetFps * gopSeconds));
+                        if (newGop != gopFrames) { gopFrames = newGop; CodecApiSetGop("hot-fps"); }
+                    }
+                    catch { }
+                    L("[stdin] 帧率已热改为 " + targetFps + "fps（未重建编码器，GOP=" + gopFrames + " 帧）");
                 }
                 nextAt += frameMs;
                 double remain = nextAt - sw.Elapsed.TotalMilliseconds;
