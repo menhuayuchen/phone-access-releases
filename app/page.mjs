@@ -15007,18 +15007,43 @@ bindImg(img);
        var p4 = window.__paV4Probe, p6 = window.__paV6Probe;
        if (p6 === undefined) {
          try {
-           fetch('https://api.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
-             .then(function (t) { window.__paV4Probe = String(t || '').trim().slice(0, 48); }).catch(function () { window.__paV4Probe = ''; });
-           fetch('https://api64.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
-             .then(function (t) { window.__paV6Probe = String(t || '').trim().slice(0, 48); }).catch(function () { window.__paV6Probe = ''; });
+           // 2026-11-27【F17】v4 / v6 必须分开探测：
+           //  · 原来 v6 用的是 api64.ipify.org —— 它**不会告诉你返回的是 v4 还是 v6**，
+           //    于是"手机能出网（返回了一个 v4）"会被当成"手机有 IPv6"；
+           //  · 探测被拦（返回空）又被写成"没有 / 被拦"，再推出"手机侧没下发 IPv6"这种**假结论**。
+           //    真实反馈：同一屏里 Tailscale 明明已经用 IPv6 直连，下面却让客户去"开 IPv6"。
+           // 现在：api4 只收 v4 形态、api6 只收 v6 形态；拿不到就说"未探测到"，不下结论。
+           fetch('https://api4.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
+             .then(function (t) {
+               var s = String(t || '').trim();
+               window.__paV4Probe = (s.indexOf('.') > 0 && s.indexOf(':') < 0) ? s.slice(0, 48) : '';
+             }).catch(function () { window.__paV4Probe = ''; });
+           fetch('https://api6.ipify.org', { cache: 'no-store' }).then(function (r) { return r.text(); })
+             .then(function (t) {
+               var s = String(t || '').trim();
+               window.__paV6Probe = (s.indexOf(':') > 0) ? s.slice(0, 48) : '';
+             }).catch(function () { window.__paV6Probe = ''; });
          } catch (e0) { }
        }
-       P('   手机 IPv4 ' + (p4 === undefined ? '探测中…（再点一次自检看结果）' : (p4 ? p4 : '没有 / 被拦')));
-       P('   手机 IPv6 ' + (p6 === undefined ? '探测中…（再点一次自检看结果）' : (p6 ? p6 : '没有 / 被拦')));
+       // 硬证据：电脑端已经报"直连 + 地址是 IPv6" → 手机**确实**有 IPv6（比自己的探测可靠得多）
+       var _peer6 = false;
        try {
-         if (p6 && _pc6) P('   判定：两端都有 IPv6 → 具备直连前提；仍走中继就查 UDP 41641 / Tailscale 登录 / 防火墙');
+         _peer6 = !!(nd.peerDirect && /ipv6/i.test(String(nd.kind || ''))
+           && String(nd.peerCurAddr || '').indexOf(':') >= 0);
+       } catch (e3) { _peer6 = false; }
+       P('   手机 IPv4 ' + (p4 === undefined ? '探测中…（再点一次自检看结果）'
+         : (p4 ? p4 : '未探测到（可能真没下发，也可能 api4.ipify.org 被拦）')));
+       if (_peer6) {
+         P('   手机 IPv6 有（Tailscale 已用它直连：' + String(nd.peerCurAddr || '').slice(0, 44) + '）→ 以这条为准');
+       } else {
+         P('   手机 IPv6 ' + (p6 === undefined ? '探测中…（再点一次自检看结果）'
+           : (p6 ? p6 : '未探测到（可能真没下发，也可能 api6.ipify.org 被拦）')));
+       }
+       try {
+         if (_peer6) P('   判定：已经在 IPv6 上直连（延迟最低）→ 不需要再纠结 IPv4 / IPv6 探测结果');
+         else if (p6 && _pc6) P('   判定：两端都有 IPv6 → 具备直连前提；仍走中继就查 UDP 41641 / Tailscale 登录 / 防火墙');
          else if (p6 && !_pc6) P('   判定：手机有 IPv6、电脑没有 → 先在电脑或路由器打开 IPv6');
-         else if (!p6 && _pc6) P('   判定：电脑有 IPv6、手机没有 → 手机侧（蜂窝 APN / 热点 / 路由器）没下发 IPv6');
+         else if (!p6 && _pc6) P('   判定：这次没探测到手机 IPv6（可能没下发，也可能探测被拦）→ 先看上面第①节的直连状态，别急着改网络');
        } catch (e1) { }
      } catch (e2) { }
      P(''); P('结论：' + s); P(''); P('（点这里关闭）');
