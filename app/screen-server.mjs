@@ -488,7 +488,15 @@ console.log('h264: encoder=' + H264_ENCODER + (H264_ENABLED ? '' : '（h264 未�
 // 或页面用 ?codec=hevc 显式请求（服务端仍会再验一遍能力，能上才上）。
 // 之所以要单独探测 hevc_nvenc：生产自带的精简 ffmpeg（4.32MB）**完全没有 HEVC**，
 // 直接按配置起 hevc_nvenc 会秒退 → 清晰模式整条挂掉。探测不到就回落 H.264，只留一行日志。
-const H264_CODEC_CFG = (String(cfgH264.codec || '').toLowerCase() === 'hevc') ? 'hevc' : 'h264';
+// 2026-11-25【产品策略改】：原来"配置里必须显式写 codec=hevc 才用 HEVC"，
+// 于是配置没写这个键的机器（含那位 3070 Ti 客户）永远只能 H.264。
+// 现在分三种情况：
+//   ① 显式 "hevc" → 用 HEVC（用户/安装包的明确选择）
+//   ② 显式 "h264" → 尊重，不自动改
+//   ③ **没写** → 先按 h264 保守起步，等"实测真编出过 HEVC 帧"后自动启用（见 maybePromoteHevc）
+// 老卡保护：自动启用还要求 桌面在 N 卡 + 显卡名不像 Maxwell/Kepler 老卡（见函数内）。
+let H264_CODEC_CFG = (String(cfgH264.codec || '').toLowerCase() === 'hevc') ? 'hevc' : 'h264';
+const H264_CODEC_EXPLICIT = /^(hevc|h264)$/.test(String((cfgH264 && cfgH264.codec) || '').toLowerCase());
 let H264_CODEC = H264_CODEC_CFG;
 let H264_WANT_CODEC = H264_CODEC_CFG;   // 下一次 h264Start 使用的编码器 codec
 let HEVC_AVAIL = false;
@@ -3249,6 +3257,44 @@ function h264HevcEncodableNow() {
   } catch { return true; }   // 判断异常时不拦：宁可试一次，也别把 HEVC 直接关掉
 }
 // 2026-11-21：为什么在用这个后端（混合显卡/适配器归因）。排障、用户沟通只看这一条。
+// 2026-11-25【自动启用 HEVC·保守版】
+// 目的：配置里**没写** screen.h264.codec 的机器，不再永远卡在 H.264；但只在证据充分时启用。
+// 五道门槛（少一道就保持 H.264）：
+//   ① 配置没显式写 codec（写了就尊重用户/安装包的选择）；
+//   ② HEVC_ENC_OK === true —— **实测真编出过一帧**，不是"ffmpeg 列表里有 hevc_nvenc"；
+//   ③ 适配器已知且桌面在 NVIDIA（混合显卡/Optimus 下 ffmpeg 的 hevc_nvenc 打不开会话）；
+//   ④ 显卡名不像老卡（Maxwell 之前 / GTX 5·6·7 系）—— 老卡探针能过但真编会 init 失败；
+//   ⑤ 当前没有编码器在跑（绝不打断正在看的会话），下一轮起流才生效。
+// 即使误判，也有既有兜底：连续 3 次 HEVC 失败 → 冷却 30 分钟自动回 H.264，且不黑屏。
+function maybePromoteHevc(why) {
+  try {
+    if (H264_CODEC_EXPLICIT) return false;      // ①
+    if (H264_CODEC_CFG === 'hevc') return false;
+    // ①b 试运行失败过 → 12 小时内不再自动碰它（实测「一帧探针」不足以证明稳定）
+    if (Number(h264.autoHevcOffUntil || 0) > Date.now()) return false;
+    if (HEVC_ENC_OK !== true) return false;      // ② 必要但不充分
+    if (h264.proc) return false;                 // ⑤
+    const ad = h264AdapterState();
+    if (ad.known && !ad.nvidiaOwnsDesktop) return false;   // ③
+    // ④ 老卡黑名单（名字拿不准就按"可疑"处理 → 不启用，宁可 H.264）
+    try {
+      const dname = String((ad.desktop && ad.desktop.name) || '');
+      if (/GTX\s*(4|5|6|7)\d\d|Maxwell|Kepler|Fermi|Quadro\s*K/i.test(dname)) {
+        try { console.log('h264: [codec] 显卡看起来是老卡（' + dname + '）→ 不自动启用 HEVC'); } catch { }
+        return false;
+      }
+    } catch { }
+    H264_CODEC_CFG = 'hevc';
+    H264_WANT_CODEC = 'hevc';
+    // 2026-11-25【试运行】：真跑一段才算数。启用后第一场 HEVC 会话会被量 45 秒：
+    // 出帧 < 60 → 判定"这卡跑不稳"，立刻回 H.264 并封 12 小时（不再自动碰）。
+    h264.autoHevc = { promotedAt: Date.now(), tested: false, running: false, at: 0, f0: 0 };
+    try { console.log('h264: [codec] 配置没写 codec + 实测能编 HEVC + 桌面在 N 卡 → 试运行 HEVC（45 秒验收，出帧不足就自动回 H.264）' + (why ? ('　触发：' + why) : '')); } catch { }
+    try { h264LogEvent('HEVC 试运行（配置未写 codec；45 秒内出帧不足将自动回 H.264）'); } catch { }
+    return true;
+  } catch { return false; }
+}
+
 function h264BackendWhy(backend, mfWhy) {
   try {
     if (backend === 'nvenc') return '桌面输出在 NVIDIA 适配器上 → 零拷贝 NVENC';
@@ -3259,7 +3305,25 @@ function h264BackendWhy(backend, mfWhy) {
     const ad = h264AdapterState();
     if (!ad.known) return '适配器探测未跑（下次起编码器时探测）';
     if (ad.optimus) return (h264.nativeWhy || '桌面不在 NVIDIA') + '；mf 不可用：' + (mfWhy || '未知');
-    return '';
+    // 2026-11-25【补洞·纯读】：ffmpeg 分支原来一律返回空串，于是"能硬编却走了 ffmpeg"的机器
+    // 在体检里看到的是**空原因**，只能靠猜。这里把真实原因逐条写出来，不改任何编码行为。
+    try {
+      const _left = Math.max(0, Number(h264.nativeDownUntil || 0) - Date.now());
+      if (H264_ENCODER === 'nvenc') {
+        if (_left > 0) {
+          return 'ffmpeg 管线（内部 h264_nvenc 硬编）；没用自研零拷贝：NVENC 冷却中，还剩 '
+            + Math.round(_left / 1000) + ' 秒' + (H264_REASON ? ('（上次：' + H264_REASON + '）') : '');
+        }
+        const _why = h264.nativeWhy || '零拷贝未启用（下次起流会重试）';
+        return 'ffmpeg 管线（内部 h264_nvenc 硬编）；没用自研零拷贝：' + _why + (mfWhy ? ('；mf：' + mfWhy) : '');
+      }
+      if (H264_MF_HW) {
+        return 'ffmpeg 管线（Media Foundation 硬件编码）；没用自研零拷贝：'
+          + (h264.nativeWhy || '桌面不在 NVIDIA 或零拷贝不可用');
+      }
+      return 'ffmpeg 管线（CPU 软件编码）：这台机器没有可用的硬件编码'
+        + (mfWhy ? ('；mf：' + mfWhy) : '') + (H264_REASON ? ('；上次失败：' + H264_REASON) : '');
+    } catch (eW) { return ''; }
   } catch { return ''; }
 }
 function h264AdapterJson() {
@@ -4058,6 +4122,9 @@ function h264Start() {
       }
     }
   } catch { }
+  // 2026-11-25【自动启用 HEVC】：放在所有 codec 判定之前 —— 配置没写 codec 的机器在这里补上。
+  // 内部五道门槛；不满足就原样保持 H.264。
+  try { maybePromoteHevc('起流'); } catch { }
   // 2026-11-12 HEVC P1：每一次真正起编码器都按"当前请求的 codec"落地。
   if (H264_WANT_CODEC === 'hevc' && !HEVC_AVAIL) H264_WANT_CODEC = 'h264';
   // 2026-11-25【HEVC 的"这一轮能不能编"兜底】：见 h264HevcEncodableNow() 的注释。
@@ -4071,6 +4138,15 @@ function h264Start() {
     }
   } catch { }
   H264_CODEC = H264_WANT_CODEC;
+  // 2026-11-25【HEVC 试运行·开始计时】：自动启用后，第一场 HEVC 会话从这里开始被量。
+  try {
+    if (h264.autoHevc && !h264.autoHevc.tested && !h264.autoHevc.running && H264_CODEC === 'hevc') {
+      h264.autoHevc.running = true;
+      h264.autoHevc.at = Date.now();
+      h264.autoHevc.f0 = Number(h264.frames) || 0;
+      console.log('h264: [codec] HEVC 试运行开始计时（45 秒内需出帧 ≥60，否则自动回 H.264）');
+    }
+  } catch { }
   // 2026-11-23：事件日志挪到**赋值之后** —— 原来记的是上一次的旧 codec，诊断页会误导
   // （曾出现"事件环全是 hevc 启动、/h264-status 却报 h264"的假矛盾）。
   try { h264LogEvent('启动: codec=' + H264_CODEC + ' ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps'); } catch { }
@@ -5068,25 +5144,50 @@ const RTC264_PORT_TRIES = (() => {
 })();
 const RTC264_PUBLIC = { at: 0, ok: false, ip: '', port: 0, err: '', busy: false, tries: 0 };
 
+// 2026-11-26【多网卡 SSDP】：原来只从默认网卡发一次广播。机器上有 VMware/Hyper-V/Tailscale
+// 这类虚拟网卡时，广播可能从错的那张出去 → 明明路由器支持 UPnP，却报"没搜到网关"（假阴性）。
+// 现在每张非虚拟 IPv4 网卡各发一次，并记下是哪张网卡收到的响应（给诊断用）。
 function upnpDiscover(timeoutMs) {
   return new Promise((resolve) => {
-    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     const found = [];
-    let done = false;
-    const finish = () => { if (done) return; done = true; try { sock.close(); } catch { } resolve(found); };
-    sock.on('error', finish);
-    sock.on('message', (msg) => {
-      const text = msg.toString('utf8');
-      const loc = (text.match(/LOCATION:\s*(\S+)/i) || [])[1];
-      if (loc && !found.some((f) => f === loc)) found.push(loc);
-    });
+    let list = [];
+    try {
+      const n = os.networkInterfaces();
+      for (const k of Object.keys(n)) {
+        for (const a of (n[k] || [])) {
+          if (a.family === 'IPv4' && !a.internal) list.push({ iface: k, ip: a.address });
+        }
+      }
+    } catch { }
+    // 虚拟网卡优先级最低：有物理网卡就只发物理的，没有才退回全部
+    const VIRT = /vmware|virtualbox|hyper-?v|vethernet|tailscale|wsl|loopback|bluetooth|docker/i;
+    const phys = list.filter((x) => !VIRT.test(x.iface));
+    const use = (phys.length ? phys : list).slice(0, 6);
+    if (!use.length) return resolve(found);
     const msg = 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\n'
       + 'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n';
-    sock.bind(() => {
-      try { sock.setBroadcast(true); } catch { }
-      try { sock.send(Buffer.from(msg), 1900, '239.255.255.250', () => { }); } catch { finish(); }
-    });
-    setTimeout(finish, timeoutMs);
+    let pending = use.length;
+    const doneOne = () => { pending -= 1; if (pending <= 0) resolve(found); };
+    for (const entry of use) {
+      let sock;
+      try { sock = dgram.createSocket({ type: 'udp4', reuseAddr: true }); } catch { doneOne(); continue; }
+      let closed = false;
+      const close = () => { if (closed) return; closed = true; try { sock.close(); } catch { } doneOne(); };
+      sock.on('error', close);
+      sock.on('message', (m) => {
+        const text = m.toString('utf8');
+        const loc = (text.match(/LOCATION:\s*(\S+)/i) || [])[1];
+        if (loc && !found.some((f) => f.location === loc)) found.push({ location: loc, via: entry.iface, viaIp: entry.ip });
+      });
+      try {
+        sock.bind({ address: entry.ip, port: 0 }, () => {
+          try { sock.setBroadcast(true); } catch { }
+          try { sock.send(Buffer.from(msg), 1900, '239.255.255.250', () => { }); } catch { close(); }
+        });
+      } catch { close(); }
+      setTimeout(close, timeoutMs);
+    }
+    setTimeout(() => { if (pending > 0) resolve(found); }, timeoutMs + 800);
   });
 }
 
@@ -5117,11 +5218,13 @@ const upnpTag = (xml, name) => {
   return m ? m[1].trim() : '';
 };
 
-// 返回 { ok, ip, err }：成功=已建映射且回读校验通过
+// 返回 { ok, ip, err, via }：成功=已建映射且回读校验通过
 async function upnpMapPort(port, leaseSec) {
-  const locs = await upnpDiscover(2500);
-  if (!locs.length) return { ok: false, err: '没搜到网关（路由器没开 UPnP / 不支持 / 被拦）' };
-  for (const loc of locs.slice(0, 3)) {
+  const hits = await upnpDiscover(2500);
+  if (!hits.length) return { ok: false, err: '没搜到网关（路由器没开 UPnP / 不支持 / 广播被拦）' };
+  for (const hit of hits.slice(0, 4)) {
+    const loc = String((hit && hit.location) || hit || '');
+    if (!loc) continue;
     try {
       const d = await upnpHttp(loc, null, 3000);
       if (d.status >= 400) continue;
@@ -5180,7 +5283,7 @@ async function upnpMapPort(port, leaseSec) {
       if (v.status >= 400 || !upnpTag(v.body, 'NewInternalClient')) {
         return { ok: false, err: '映射回读为空（路由器没真正生效）' };
       }
-      return { ok: true, ip, err: '' };
+      return { ok: true, ip, err: '', via: String((hit && hit.via) || '') };
     } catch (e) {
       continue;
     }
@@ -5255,6 +5358,98 @@ if (RTC264_PUBLIC_ON) {
   setTimeout(() => { try { rtc264PublicTick(true); } catch { } }, 5000);
   try { setInterval(() => { try { rtc264PublicTick(false); } catch { } }, 60000).unref?.(); } catch { }
 }
+
+// ── 2026-11-25【画质上限自愈·保守版】────────────────────────────
+// 现场：客户 RTX 3070 Ti 的 caps 变成 {maxFps:12, maxKbps:6000, maxWidth:2560}，
+// 而且是**启动时就是 12fps**（事件环第一条 21:05:38 就是 12），说明不是运行中降的，
+// 是某个持久化来源把"能力上限"写成了运行值 —— 然后自己把自己锁死。
+// 这条自愈只做一件事：把**配置里**低到不合理的 fps/kbps 抬回下限，其余一律不动。
+// 五道闸门（少一道就不许执行）：
+//   ① 开关：screen.h264.selfHeal === false 时完全不做；
+//   ② 无观众：h264.clients.size===0 且侧车没有活会话（绝不在有人看时动）；
+//   ③ 值异常：fps < 15 或 kbps < 6000 才算"被污染"；
+//   ④ 频率：6 小时内最多一次（marker 文件，防循环）；
+//   ⑤ 只写配置、不重启、不碰运行时 —— 下一次自然起流才生效。
+function qualityCapSelfHeal(why) {
+  try {
+    if (cfgH264 && cfgH264.selfHeal === false) return;
+    const now = Date.now();
+    const markerPath = join(HERE, 'h264-selfheal.json');
+    try {
+      const m = JSON.parse(String(readFileSync(markerPath, 'utf8')).replace(/^\uFEFF/, ''));
+      if (m && Number(m.at) && now - Number(m.at) < 6 * 3600 * 1000) return;
+    } catch { }
+    // ② 有观众就绝不执行
+    let viewers = 0;
+    try { viewers += (h264.clients ? h264.clients.size : 0); } catch { }
+    try { viewers += (rtc264Status && rtc264Status.sessions) || 0; } catch { }
+    if (viewers > 0) { console.log('h264: [heal] 有 ' + viewers + ' 个观众 → 本次跳过画质上限自愈'); return; }
+    const p = join(HERE, 'product.config.json');
+    const j = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    const h = (j && j.screen && j.screen.h264) || {};
+    const ex = (h.experiment && typeof h.experiment === 'object') ? h.experiment : null;
+    const cfgFps = Number(h.fps) || 0;
+    const cfgKbps = Number(h.kbps) || 0;
+    const exFps = ex ? (Number(ex.fps) || 0) : 0;
+    const exKbps = ex ? (Number(ex.kbps) || 0) : 0;
+    // ③ 值没异常就不动（避免"为了修而改"）
+    const bad = (v) => (v > 0 && (v < 15));
+    const badK = (v) => (v > 0 && (v < 6000));
+    if (!bad(cfgFps) && !badK(cfgKbps) && !bad(exFps) && !badK(exKbps)) return;
+    // 先备份，再改（改坏了能一眼回滚）
+    const bak = join(HERE, 'product.config.heal-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json');
+    try { writeFileSync(bak, JSON.stringify(j, null, 4), 'utf8'); } catch { }
+    const FLOOR_FPS = 30, FLOOR_KBPS = 10000;
+    if (bad(cfgFps)) { console.log('h264: [heal] 配置 fps ' + cfgFps + ' → ' + FLOOR_FPS); h.fps = FLOOR_FPS; }
+    if (badK(cfgKbps)) { console.log('h264: [heal] 配置 kbps ' + cfgKbps + ' → ' + FLOOR_KBPS); h.kbps = FLOOR_KBPS; }
+    if (ex) {
+      if (bad(exFps)) { console.log('h264: [heal] experiment.fps ' + exFps + ' → ' + FLOOR_FPS); ex.fps = FLOOR_FPS; }
+      if (badK(exKbps)) { console.log('h264: [heal] experiment.kbps ' + exKbps + ' → ' + FLOOR_KBPS); ex.kbps = FLOOR_KBPS; }
+    }
+    j.screen = j.screen || {}; j.screen.h264 = h;
+    try { writeFileSync(p, JSON.stringify(j, null, 4), 'utf8'); } catch (e) {
+      console.log('h264: [heal] 写配置失败（已放弃，不影响画面）：' + ((e && e.message) || e));
+      return;
+    }
+    try { writeFileSync(markerPath, JSON.stringify({ at: now, why: String(why || ''), bak: bak }), 'utf8'); } catch { }
+    console.log('h264: [heal] 已把画质上限抬回下限（下次起流生效，不重启、不打断任何人）' + (why ? ('　原因：' + why) : ''));
+  } catch (e) {
+    try { console.log('h264: [heal] 跳过（异常已忽略）：' + ((e && e.message) || e)); } catch { }
+  }
+}
+// 启动 90 秒后跑一次（避开启动争抢），之后每 30 分钟看一眼（内部还有 6 小时闸门）
+try { setTimeout(() => { try { qualityCapSelfHeal('启动自检'); } catch { } }, 90000); } catch { }
+// 2026-11-25【HEVC 自动启用也按两次定时补跑（容量探测是异步的，起流时可能还没探完）
+try { setTimeout(() => { try { maybePromoteHevc('启动 45 秒'); } catch { } }, 45000); } catch { }
+try { setTimeout(() => { try { maybePromoteHevc('启动 150 秒'); } catch { } }, 150000); } catch { }
+// 2026-11-25【HEVC 试运行验收】：自动启用后量第一场会话 —— 45 秒内出帧 <60 就判"跑不稳"，
+// 立刻回 H.264 并封 12 小时（只写变量，不打断正在看的人；下一次起流自然生效）。
+try {
+  setInterval(() => {
+    try {
+      const t = h264.autoHevc;
+      if (!t || t.tested || !t.running) return;
+      const elapsed = Date.now() - (t.at || 0);
+      if (elapsed < 45000) return;
+      const got = (Number(h264.frames) || 0) - (Number(t.f0) || 0);
+      t.running = false;
+      if (got >= 60) {
+        t.tested = true;
+        h264.hevcEverWorked = true;
+        console.log('h264: [codec] HEVC 试运行通过（45 秒出帧 ' + got + '）→ 正式启用');
+        try { h264LogEvent('HEVC 试运行通过（' + Math.round(elapsed / 1000) + ' 秒出帧 ' + got + '）'); } catch { }
+      } else {
+        t.tested = true;
+        H264_CODEC_CFG = 'h264';
+        H264_WANT_CODEC = 'h264';
+        h264.autoHevcOffUntil = Date.now() + 12 * 3600 * 1000;
+        console.log('h264: [codec] HEVC 试运行没跑稳（45 秒只出帧 ' + got + '）→ 回 H.264，12 小时内不再自动启用');
+        try { h264LogEvent('HEVC 试运行未通过（出帧 ' + got + '）→ 回 H.264，12 小时冷却'); } catch { }
+      }
+    } catch { }
+  }, 10000).unref?.();
+} catch { }
+try { setInterval(() => { try { qualityCapSelfHeal('定时自检'); } catch { } }, 30 * 60 * 1000).unref?.(); } catch { }
 
 function start264() {
   if (!CFG264.enabled || side264 || rtc264Spawning) return;
@@ -8641,8 +8836,21 @@ function runNetcheckOnce() {
 async function tailscaleNetcheck(force) {
   const now = Date.now();
   const cached = _netcheckCache.data;
-  // 把 IPv6 大包自检结果一起回给页面（后台缓存，零延迟）
-  const withMtu6 = (o) => Object.assign({}, o, { mtu6: _mtu6Cache.data || null });
+  // 把 IPv6 大包自检 + UPnP 公网直连候选一起回给页面（都是后台缓存，零延迟）
+  const withMtu6 = (o) => Object.assign({}, o, {
+    mtu6: _mtu6Cache.data || null,
+    // 2026-11-26：体检要能回答"这台有没有第三条免费路（UPnP 公网候选）"，
+    // 否则"两台都不可用"时页面只能建议改 APN，而对方手机压根没有 IPv6。
+    publicDirect: (function () {
+      try {
+        return {
+          on: !!RTC264_PUBLIC_ON, ok: !!RTC264_PUBLIC.ok,
+          ip: RTC264_PUBLIC.ok ? RTC264_PUBLIC.ip : '', port: RTC264_PUBLIC.port || 0,
+          err: RTC264_PUBLIC.err || ''
+        };
+      } catch (e) { return null; }
+    })()
+  });
   const age = cached ? (now - _netcheckCache.at) : -1;
   const fresh = !!(cached && age >= 0 && age < NETCHECK_TTL_MS);
   if (fresh && !force) return withMtu6(Object.assign({}, cached, { cached: true, ageMs: age }));
@@ -9985,6 +10193,77 @@ async function handler(req, res) {
   }
   // Tailscale 网络体检（2026-11-11，B1）：只读跑 `tailscale netcheck`，把"为什么卡"变成可读数。
   // 一次 10~20 秒，所以结果内部缓存 60 秒；失败不缓存、也不写永久状态，页面据 ok/error 显示「重试」。
+  // 2026-11-26【一次定性的 UPnP 自检】：把"这台到底能不能走 UPnP 公网直连"一次问清。
+  // 返回值里有 verdict（机器可读）+ human（人话）+ 交叉核对 Tailscale 自己拿到的映射。
+  if (url.pathname === '/upnp-check') {
+    (async () => {
+      const out = {
+        ok: false, verdict: 'error', human: '', at: Date.now(),
+        port: RTC264_ICE_PORT, externalIP: '', err: '', via: '',
+        ifaces: [], tailscaleMapping: '', tailscaleNote: ''
+      };
+      try {
+        try {
+          const n = os.networkInterfaces();
+          for (const k of Object.keys(n)) {
+            for (const a of (n[k] || [])) if (a.family === 'IPv4' && !a.internal) out.ifaces.push(k + '=' + a.address);
+          }
+        } catch { }
+        // 交叉核对：Tailscale 自己的 PortMapping（它拿到了 = 路由器支持 UPnP）
+        try {
+          const nc = _netcheckCache.data;
+          if (nc) out.tailscaleMapping = String(nc.portMapping || '');
+          else out.tailscaleNote = 'Tailscale 体检还没跑过（先点一次「网络体检」更能对照）';
+        } catch { }
+        const r = await upnpMapPort(RTC264_ICE_PORT, 600);
+        out.ok = !!r.ok;
+        out.externalIP = r.ok ? String(r.ip || '') : '';
+        out.err = String(r.err || '');
+        out.via = String(r.via || '');
+        if (r.ok) {
+          out.verdict = 'ok';
+          out.human = '能：路由器上已建好 UDP ' + RTC264_ICE_PORT + ' → 本机的映射（回读校验通过），公网地址 ' + out.externalIP
+            + '。手机连一次就能试出直连（看 sidecar.log 的「走公网候选」）。';
+        } else if (/CGNAT|公网 IP/.test(out.err)) {
+          out.verdict = 'cgnat';
+          out.human = '不能：网关没有公网 IPv4（运营商大内网 / CGNAT），端口映射到不了公网。这条免费路对他不成立。';
+        } else if (/没搜到网关/.test(out.err)) {
+          if (out.tailscaleMapping) {
+            out.verdict = 'our-probe-failed';
+            out.human = '可疑：Tailscale 已经拿到映射（' + out.tailscaleMapping + '）说明路由器支持 UPnP，但我们的广播没搜到 —— '
+              + '多半是本机 SSDP 被防火墙拦或网卡不对，不是路由器问题。把它发回来我继续查。';
+          } else {
+            out.verdict = 'no-igd';
+            out.human = '不能：没搜到网关（路由器没开 UPnP / 不支持 / 广播被拦）。两台都拿不到映射时，这条路不成立。';
+          }
+        } else if (/映射失败|回读/.test(out.err)) {
+          out.verdict = 'refused';
+          out.human = '不能：路由器接受了发现但拒绝建立映射（运营商固件锁死 / 端口被占用 / 只允许管理员）。';
+        } else {
+          out.verdict = 'error';
+          out.human = '不确定：' + (out.err || '未知原因') + '。把这段发回来。';
+        }
+        // 顺手刷新缓存，让侧车下次起流就能用上（不重启、不打断任何人）
+        try {
+          RTC264_PUBLIC.at = Date.now();
+          RTC264_PUBLIC.ok = !!r.ok;
+          RTC264_PUBLIC.ip = r.ok ? out.externalIP : '';
+          RTC264_PUBLIC.port = r.ok ? RTC264_ICE_PORT : 0;
+          RTC264_PUBLIC.err = out.err;
+        } catch { }
+      } catch (e) {
+        out.verdict = 'error';
+        out.err = String((e && e.message) || e);
+        out.human = '不确定：' + out.err;
+      }
+      try {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(out));
+      } catch { }
+    })();
+    return;
+  }
+
   if (url.pathname === '/ts-netcheck') {
     const force = url.searchParams.get('force') === '1';
     // 2026-11-23【用户反馈"每次检测都一样，这东西有用吗"】：
@@ -12476,6 +12755,19 @@ async function handler(req, res) {
                       step = Math.max(fpsWant, fit);
                     }
                   }
+                  // 2026-11-26【自动收敛 · 面板刷新率】：网页端现在随改档请求上报 maxFps（页面用 rAF 实测的刷新率）。
+                  // 自动升档不得越过面板刷新率 —— 2K 档在 90Hz 手机上从 60 升到 120 没意义（显示不出来，
+                  // 白吃 ~25% 码率和电）。**只在自动升档这段代码里**生效，手动档根本走不到这里。
+                  try {
+                    const _mf = Number(m.maxFps) || 0;
+                    if (_mf >= 30 && step > _mf) {
+                      let fitM = fpsWant;
+                      for (const s of STEPS_F) { if (s <= _mf) fitM = s; }
+                      const beforeM = step;
+                      step = fitM > fpsWant ? fitM : fpsWant;
+                      try { console.log('[auto-up] 面板只有 ' + _mf + 'Hz → ' + beforeM + 'fps 不升（改成 ' + step + 'fps）：显示不出来的帧只会白吃码率'); } catch { }
+                    }
+                  } catch { }
                   if (step > fpsWant) {
                     try { console.log('[auto-up] ' + String(m.client || _dpcid).slice(0, 24) + ' 稳定（上屏 ' + present.toFixed(1) + 'fps/丢 ' + drop + '/空档 ' + gap + 'ms）→ 帧率 ' + fpsWant + ' 升到 ' + step); } catch { }
                     fpsWant = step;
@@ -13461,6 +13753,9 @@ async function handler(req, res) {
       // 之前 `kbps` 字段只显示"配置/请求上限"，只有翻日志才知道 ABR 降到哪 ——
       // 排查"画质为什么忽高忽低"时看不到，这里单独暴露。
       abrKbps: (function () { try { return Number(ABR.kbps) || 0; } catch { return 0; } })(),
+      // 2026-11-25：HEVC 到底会不会被用，取决于这个配置键（只有显式 "hevc" 才启用）。
+      // 客户现场「能编 HEVC 却一直 H.264」就是它引起的；单独暴露出来，避免再猜。
+      codecCfg: String(H264_CODEC_CFG || ''),
       // 2026-11-25【C：直连候选】UPnP 这条路到底通没通，一眼能看到（只读，不影响任何逻辑）
       publicDirect: (function () {
         try {
@@ -13548,11 +13843,32 @@ async function handler(req, res) {
           : (HEVC_WHY || '');
         const _hevcVia = (H264_ENCODER === 'mf') ? '（MF HEVC：AMD/Intel 硬编，走 mf-dual）' : '（NVENC hevc_nvenc）';
         add('HEVC 编码能力', _hevcOk,
-          _hevcOk ? ('可用（实测能编出 HEVC 帧）' + _hevcVia)
+          _hevcOk
+            ? ('可用（实测能编出 HEVC 帧）' + _hevcVia
+                // 2026-11-25【第 4 个显示 bug】：这台机器能编 HEVC，却一直只出 H.264 ——
+                // 原因是**配置**里 screen.h264.codec 不是 hevc（H264_CODEC_CFG 只有显式 "hevc" 才启用）。
+                // 原来这行照样显示"可用"，让人以为"能编就该在用"，把排查带偏。
+                + (H264_CODEC_CFG !== 'hevc' ? '　⚠ 但配置 screen.h264.codec 不是 "hevc" → 当前不会使用它' : ''))
             : ('不可用：' + (_hevcWhy || '没有 HEVC 硬编')),
-          !_hevcOk ? '老显卡/老驱动常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）' : '');
+          !_hevcOk ? '老显卡/老驱动常见：会自动走 H.264（清晰度略低、带宽多 20~30%，但完全能用）'
+            : (H264_CODEC_CFG !== 'hevc' ? '把 product.config.json 的 screen.h264.codec 改成 "hevc" 再重启服务即可启用' : ''));
         add('最近失败原因', !H264_REASON, H264_REASON || '（无）', '');
-        add('设备能力等级', DEVICE.level < 2, (DEVICE.name || '') + ' caps=' + JSON.stringify(DEVICE.caps || {}), DEVICE.level >= 2 ? ((DEVICE.notes || [])[0] || '被审查判为不可用') : '');
+        // 2026-11-25【显示 bug 修】：原来把 caps 原样 JSON 丢给用户（"caps={...}"），
+        // 既看不懂、也分不清"这是上限还是当前值"。改成白话 + 明显偏低的告警。
+        // 现场：客户 RTX 3070 Ti 的 caps 是 {maxFps:12, maxKbps:6000, maxWidth:2560} ——
+        // 12/6000 恰好等于当时的运行值，说明上限被"当前值/自报能力/失败记忆"污染了（正常 good 应是 240/100M）。
+        try {
+          const _c = DEVICE.caps || {};
+          const _cFps = Number(_c.maxFps) || 0, _cKbps = Number(_c.maxKbps) || 0, _cW = Number(_c.maxWidth) || 0;
+          const _cZh = (_cW ? (_cW + ' 宽 / ') : '') + (_cFps ? (_cFps + ' fps / ') : '')
+            + (_cKbps ? (Math.round(_cKbps / 1000) + ' Mbps') : '') + '（上限，不是当前值）';
+          const _lowCap = (_cFps > 0 && _cFps < 30) || (_cKbps > 0 && _cKbps < 10000);
+          add('设备能力等级', DEVICE.level < 2,
+            (DEVICE.name || '') + ' · ' + _cZh + (_lowCap ? '　⚠ 这个上限偏低：硬编机器正常应 ≥30fps / ≥10Mbps，多半是被自报能力或失败记忆压下来了' : ''),
+            DEVICE.level >= 2 ? ((DEVICE.notes || [])[0] || '被审查判为不可用') : '');
+        } catch (eCap) {
+          add('设备能力等级', DEVICE.level < 2, (DEVICE.name || '') + ' caps=' + JSON.stringify(DEVICE.caps || {}), '');
+        }
         // 2026-11-24【外网入口】：手机打不开、但服务本身健康时，几乎都是这条映射丢了（重装 Tailscale / 更新后）。
         add('外网入口（HTTPS）', SERVE_OK !== false,
           SERVE_OK === false
@@ -13597,7 +13913,16 @@ async function handler(req, res) {
         else if (DEVICE.level >= 2) { verdict = 'audit-fallback'; human = '设备审查把清晰模式停用了：' + ((DEVICE.notes || [])[0] || '') + '（若上面的探针都通过，说明这是之前的审查结论，重启电脑或等一分钟会自动重新判定）'; }
         else if (backend === 'nvenc') { verdict = 'nvenc-ok'; human = '正常：NVIDIA 零拷贝编码可用（最好的路径）。'; }
         else if (backend === 'mf') { verdict = 'mf-ok'; human = '正常：混合显卡用核显硬件编码（HEVC over WebSocket）。'; }
-        else { verdict = 'ffmpeg-ok'; human = '正常：走 ffmpeg 兜底编码（H.264' + (H264_MF_HW ? '，Media Foundation 硬件编码' : '，软件编码，画质上限较低') + '）。'; }
+        else {
+          // 2026-11-25【显示 bug 修】：原来 ffmpeg 后端一律写"软件编码"，但 ffmpeg 里用的可能是
+          // h264_nvenc / hevc_nvenc（真硬件）。客户 RTX 3070 Ti 就被写成"软件编码"，
+          // 而同一页第④段又写"编码=通过（h264_nvenc，硬件）"—— 自相矛盾。
+          verdict = 'ffmpeg-ok';
+          const _encZh = (H264_ENCODER === 'nvenc')
+            ? 'h264_nvenc，显卡硬件编码'
+            : (H264_MF_HW ? 'Media Foundation 硬件编码' : 'CPU 软件编码，画质上限较低');
+          human = '正常：走 ffmpeg 编码管线（' + _encZh + '）。';
+        }
 
         const payload = {
           ok: true, at: Date.now(), verdict, human, machine,
@@ -13608,6 +13933,21 @@ async function handler(req, res) {
           retryInMs: Math.max(0, H264_DISABLED_UNTIL - Date.now()),
           running: !!h264.proc, codec: H264_CODEC, width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
           device: { level: DEVICE.level, name: DEVICE.name, caps: DEVICE.caps, notes: DEVICE.notes, probes: DEVICE.probes },
+          // 2026-11-25【能力上限溯源】：caps 里出现 12fps/6000kbps 这种异常值时，
+          // 光看 caps 分不清是"配置给的"还是"运行时被压回来的"。这里把每个来源都摊开（纯读）。
+          capSource: (function () {
+            try {
+              const _ef = Number(expCfg && expCfg.fps) || 0;
+              const _ek = Number(expCfg && expCfg.kbps) || 0;
+              return {
+                fromConfigFps: _ef || null, fromConfigKbps: _ek || null,
+                cfgFps: Number(cfgH264 && cfgH264.fps) || 0, cfgKbps: Number(cfgH264 && cfgH264.kbps) || 0,
+                cfgWidth: Number(cfgH264 && cfgH264.width) || 0,
+                fpsCap, kbpsCap, capW: CAPTURE_W,
+                caps: DEVICE.caps, level: DEVICE.level, name: DEVICE.name
+              };
+            } catch (eCs) { return null; }
+          })(),
           probes: { capture: cap, encode: enc },
           client: {
             nativeEncoder: h264NativeWanted(), wsHevc: h264WsHevcCapable() ? 1 : 0,
