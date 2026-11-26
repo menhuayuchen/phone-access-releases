@@ -56,3 +56,9 @@ stress-out/
 # 2026-11-18：临时备份/截图不进版本库
 *.bak-*
 .tmp-*
+
+# 2026-11-26: probe/debug build artifacts (sources in app/*.cs; rebuild with release-tools\build-*.ps1)
+app/bin/*-probe.exe
+app/bin/enc-probe*.exe
+app/bin/mf-probe.exe
+app/bin/mf-enc-test.exe
