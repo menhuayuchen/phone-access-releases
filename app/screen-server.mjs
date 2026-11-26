@@ -2233,6 +2233,8 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       };
       if (!ABR.at) {
         ABR.at = now; ABR.gaps0 = h264WsGap1; ABR.target = ceiling;
+        // 2026-11-26【实测吞吐】基线：本窗口实际发出多少字节（约束"一次跳"用，见快恢复那段）
+        ABR.bytes0 = Number(h264.bytes) || 0; ABR.winAt = now; ABR.throughKbps = 0;
         // 2026-11-21：丢帧/丢音频块的基线也要在这里起算（见下面 dDrops/dAudio 的注释）
         ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
@@ -2250,6 +2252,17 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       if (now - ABR.at < 5000) return;
       const dGap = h264WsGap1 - ABR.gaps0;
       ABR.at = now; ABR.gaps0 = h264WsGap1;
+      // 2026-11-26【实测吞吐】本窗口实际发出多少 kbps（指数平滑）。用途：
+      // "一次跳 0.8×上限"在受限链路上会冲过头（台架：限 10M 先冲到 68M → 丢 1438 帧），
+      // 所以快恢复的目标要受它约束 —— 好链路吞吐≈上限，照样一次到顶。
+      try {
+        const _b = Number(h264.bytes) || 0;
+        const _db = Math.max(0, _b - (Number(ABR.bytes0) || 0));
+        const _sec = Math.max(0.5, (now - (Number(ABR.winAt) || now)) / 1000);
+        ABR.bytes0 = _b; ABR.winAt = now;
+        const _kb = Math.round(_db * 8 / _sec / 1000);
+        if (_kb > 0) ABR.throughKbps = Math.round((Number(ABR.throughKbps) || 0) * 0.4 + _kb * 0.6);
+      } catch { }
       // 2026-11-21（用户实测「网差了画面卡很久、自适应像没生效」）：**丢帧 / 丢音频块才是硬证据**。
       // 原来只数"进入等关键帧的次数"：一次持续拥塞只 +1 → ABR 看不到正在发生的事，继续往上爬。
       // 手机端现场：abrKbps 顶满 30000，服务端 wsDrops=1394、audioDropChunks=912，
@@ -2263,6 +2276,9 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       const hardBad = dDrops >= 30 || dAudio >= 20;
       const softBad = dDrops > 0 || dAudio > 0;
       const effGap = Math.max(dGap, cli.level, hardBad ? 2 : (softBad ? 1 : 0));
+      // 2026-11-26：这条链路**最近发生过拥塞** → 快恢复走小步（见快恢复那段）。
+      // 好链路从来不进这里，所以照样"一次到 0.8×上限"。
+      try { if (effGap > 0) ABR.limitedAt = now; } catch { }
       const whyCli = (cli.level > 0 ? ('（客户端：5 秒内最大空档 ' + cli.gap + 'ms，≥120ms 的秒数 ' + cli.badSec + '）') : '')
         + ((dDrops || dAudio) ? ('（本窗口丢帧 ' + dDrops + ' / 丢音频块 ' + dAudio + '）') : '');
       // 用户改了码率上限 → 以新上限为准重新起算（不跟用户的选择打架）
@@ -2380,7 +2396,14 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
           // 改成**一次**跳到 0.8×上限，之后交给慢通道微调：只出现 1 次可见过渡。
           // 跳过头仍由 noteFastOvershoot() 学到软天花板兜住；>=0.5 上限时不走这条。
           const learnCap = ABR.fastCap > 0 ? ABR.fastCap : ceiling;
-          const want = Math.max(Math.round(ABR.kbps * 1.5), Math.round(ceiling * 0.8));
+          // 2026-11-26【台架第二轮修正】：上一版用"实际吞吐"当上限 → 实际吞吐被当前目标限制 → 自我锁死
+          // （台架：基线从 64M 掉到 25.4M、放开后恢复 68 秒才到 25%）。正解：按"链路最近是否打过拥塞"分流 ——
+          //   · 90 秒内没拥塞（好链路）→ 照旧一次到 0.8×上限（用户要的"只过渡一次"）；
+          //   · 90 秒内拥塞过（受限链路）→ 只涨 1.3×（受限时过冲 = 成批丢帧：台架 1438/1385 帧）。
+          const _limited = Number(ABR.limitedAt) > 0 && (now - Number(ABR.limitedAt)) < 90000;
+          const want = _limited
+            ? Math.min(Math.round(ceiling * 0.8), Math.max(Math.round(ABR.kbps * 1.3), Math.round((Number(ABR.throughKbps) || 0) * 1.3)))
+            : Math.round(ceiling * 0.8);
           const fast = Math.min(ceiling, learnCap, want);
           if (fast > ABR.kbps) {
             apply(fast, '连续 ' + (ABR.calm * 5) + ' 秒零空档且离上限还远 → 一次恢复到 ' + fast + 'kbps'
