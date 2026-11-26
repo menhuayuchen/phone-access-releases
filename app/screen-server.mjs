@@ -2520,8 +2520,14 @@ setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
 function h264AutoFpsTick() {
   try {
     if (!H264_MODE_AUTO) { h264.autoFpsCap = 0; return; }
-    // 2026-11-26：mf 后端现在也有运动探针（mf-dual 在回读 NV12 时顺手抽样算帧差），所以两者都允许。
-    // ffmpeg 兜底路没有探针（只在 SDR 兜底时用），那边不参与自动降帧。
+    // 2026-11-26【真机踩到】：mf 探针是有的，但 **mf-dual 只认 {"key":1}，不支持运行中改帧率/码率**
+    // —— 在 mf 上改 H264_FPS 只改了我们自己的状态显示，编码器还是按启动时的帧率跑（客户端 HUD 也不会变），
+    // 等于"假降帧"。所以自动降帧暂时只对 nvenc 生效；等 mf-dual 支持热改帧率（重建 MFT 输出类型）再放开。
+    if (h264.proc && h264.proc.__mf) {
+      if (!h264.__autoFpsMfNote) { h264.__autoFpsMfNote = 1; try { console.log('h264: [auto-fps] mf 后端不支持热改帧率 → 自动降帧暂不启用（探针照常上报）'); } catch { } }
+      h264.autoFpsCap = 0;
+      return;
+    }
     if (!h264.proc || !h264.proc.__native) return;
     if (!h264.motionAt || (Date.now() - h264.motionAt) > 3000) return;
     const score = Number(h264.motionScore) || 0;
