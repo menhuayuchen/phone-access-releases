@@ -1394,12 +1394,19 @@ async function deviceAudit() {
       // 现在只有**真硬件**才抬：nvenc 机器（h264_nvenc 本身是硬编），或 H264_MF_HW
       // （启动时用 `-hw_encoding 1` 探通过 = 有 AMD VCN / Intel QuickSync 的硬件 MFT）。
       try {
-        const _hwProven = !busy && enc.ok && (H264_ENCODER === 'nvenc' || H264_MF_HW);
+        // 2026-11-26【混合显卡误判修复·真机事故】：ffmpeg 的 `h264_mf -hw_encoding 1` 探针在 AMD 机器上
+        // 会失败，但 **mf-dual 自己的 MFT 探测是成功的**（实测 MFT[0]=AMDh265Encoder）。
+        // 原来只认 H264_MF_HW → 混合显卡机器被判成"没有可用的硬件编码"→ 退到 CPU 软编 + 无 HDR tonemap，
+        // 用户看到的是"1600×30 又慢 + 画面过曝"。
+        // 现在补一条：**桌面在核显 + 我们的 mf-dual 在 → 就是硬件编码**（谁驱动桌面谁编码，AGENTS §9 已定论）。
+        let _mfDualHw = false;
+        try { _mfDualHw = mfExeOk() && h264AdapterState().optimus === true; } catch { }
+        const _hwProven = !busy && enc.ok && (H264_ENCODER === 'nvenc' || H264_MF_HW || _mfDualHw);
         if (level === 1 && _hwProven) {
           level = 0;
           const _ni = notes.findIndex(function (n) { return /没有可用的硬件编码/.test(String(n)); });
           if (_ni >= 0) notes.splice(_ni, 1);
-          notes.push('实测硬件编码可用（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : 'h264_mf -hw_encoding 1') + ' 能编出帧）→ 等级按 good 处理');
+          notes.push('实测硬件编码可用（' + (H264_ENCODER === 'nvenc' ? 'h264_nvenc' : (_mfDualHw ? '混合显卡 → mf-dual 核显硬编' : 'h264_mf -hw_encoding 1')) + ' 能编出帧）→ 等级按 good 处理');
         }
       } catch { }
       // 2026-11-24：顺手探一次 HEVC 真编能力（约 1 秒，异步不阻塞审查结论）
@@ -3102,6 +3109,13 @@ const NVENC_PROBE_OVERRIDE = join(HERE, 'h264-probe-override.json');
 let nvencProbeCache = { at: 0, info: null, err: '' };
 let nvencProbeSig = '';
 let nvencProbePending = false;
+// 2026-11-26：上一次已知的「HDR 桌面」状态（落盘几十字节）。探针缓存为空（刚起服务）时给 h264PreWanted 兜底，
+// 避免第一次起流走 ddagrab 无 tonemap → HDR 画面过曝。
+let h264LastHdr = null;
+try {
+  const _hf = join(HERE, 'hdr-probe.json');
+  if (fileExists(_hf)) { const _j = JSON.parse(readFileSync(_hf, 'utf8')); if (typeof _j.hdr === 'boolean') h264LastHdr = _j.hdr; }
+} catch { }
 function h264NvencProbeReset() { nvencProbeCache = { at: 0, info: null, err: '' }; nvencProbeSig = ''; }
 // 2026-11-21【不许阻塞事件循环】：探测**异步**跑。
 // 第一版用了 execFileSync —— 起编码器那一刻日志里出现 `[lag] 事件循环卡了 2043ms`（音频管道/视频 feed
@@ -3144,6 +3158,8 @@ function h264NvencProbe(allowRun) {
         const info = JSON.parse(lines[lines.length - 1] || '{}');
         if (!info || info.probe !== 1) throw new Error('probe 输出不是预期 JSON');
         nvencProbeCache = { at: at, info: info, err: '' };
+        // 2026-11-26：把 HDR 状态落盘，供下次起服务第一次起流时参考（见 h264PreWanted）
+        try { h264LastHdr = (info.desktopHdr === true); writeFileSync(join(HERE, 'hdr-probe.json'), JSON.stringify({ hdr: h264LastHdr, at: at })); } catch { }
         const sig = info.nvidia + '/' + info.nvidiaOwnsDesktop + '/' + (info.desktop ? info.desktop.vendor : '');
         if (sig !== nvencProbeSig) {      // 只在"结论变化"时打日志，免得每 30 秒刷一行
           nvencProbeSig = sig;
@@ -3240,10 +3256,15 @@ function h264PreWanted() {
   try { if (!fileExists(MF_ENC_EXE)) return false; } catch { return false; }
   try {
     // allowRun=true：它**只返回缓存**并异步刷新（fire-and-forget，绝不阻塞事件循环 —— §9 铁律）。
-    // 第一次起流可能还没缓存到 → 这一路先用 8bit，下次起流就带 pre 了。
+    // ⚠ 2026-11-26【真机事故】：第一次起流时缓存还是空的 → 这条返回 false → ffmpeg 走 ddagrab
+    // 且**没有 tonemap** → HDR 桌面直接过曝（用户截图"太阳炸成一片白"就是这么来的）。
+    // 现在：探针未知时回落到"上一次已知的 HDR 状态"（落盘 hdr-probe.json，几十字节），
+    // 宁可多走一次 --pre（多花 2KB 包体），也不让任何一次起流出现"没映射的 HDR 画面"。
     const info = h264NvencProbe(true);
-    if (!info) return false;
-    if (info.desktopHdr !== true) return false;  // 只有 HDR 桌面才需要；SDR 保持 ddagrab 零拷贝
+    let _hdr;
+    if (info) { _hdr = (info.desktopHdr === true); h264LastHdr = _hdr; }
+    else _hdr = (h264LastHdr === true);
+    if (!_hdr) return false;   // 只有 HDR 桌面才需要；SDR 保持 ddagrab 零拷贝
   } catch { return false; }
   return true;
 }
