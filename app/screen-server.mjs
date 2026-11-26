@@ -2082,7 +2082,7 @@ const ABR = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0, 
 // 2026-11-19（第二路独立自适应）：第二路有自己的 gap 信号和码率状态，**不再和主路共用一套**。
 // 以前 gap 是全局计数、apply 只写主流 → 第二路设备一卡，主路跟着降码率（用户明确要求：不要影响主路）。
 const ABR2 = { at: 0, gaps0: 0, calm: 0, kbps: 0, target: 0, soft: 0, softAt: 0 };
-function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; st.maxSess = 0; st.cleanPeak = 0; }
+function h264AbrResetOne(st) { st.at = 0; st.calm = 0; st.kbps = 0; st.target = 0; st.gaps0 = 0; st.drops0 = 0; st.audioDrops0 = 0; st.soft = 0; st.softAt = 0; st.fastAt = 0; st.fastTo = 0; st.fastCap = 0; st.fastCapAt = 0; st.startedAt = 0; st.peak = 0; st.sessCid = ''; st.samples = []; st.maxSess = 0; st.cleanPeak = 0; st.limitedAt = 0; }
 function h264AbrReset() { h264AbrResetOne(ABR); h264AbrResetOne(ABR2); }
 
 // ---- 2026-11-19（客户端"到达空档"上报 → 让自动档真正收敛到不卡的码率）----
@@ -2235,6 +2235,11 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         ABR.at = now; ABR.gaps0 = h264WsGap1; ABR.target = ceiling;
         // 2026-11-26【实测吞吐】基线：本窗口实际发出多少字节（约束"一次跳"用，见快恢复那段）
         ABR.bytes0 = Number(h264.bytes) || 0; ABR.winAt = now; ABR.throughKbps = 0;
+        // 2026-11-26【跨会话残留 · 台架实测坑】：limitedAt 是"这条链路最近拥塞过"的标记，
+        // 它**不应该跨会话保留** —— 台架上上一轮限速结束留下的时间戳，让下一轮"不限"基线
+        // 第一个快恢复被当成受限链路（只涨 1.3×）→ 基线只到 25~26M（无残留时 64M）。
+        // 重连"别又撞墙"由 abrKeepKbps 继承负责，与这个标记无关。
+        ABR.limitedAt = 0;
         // 2026-11-21：丢帧/丢音频块的基线也要在这里起算（见下面 dDrops/dAudio 的注释）
         ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
