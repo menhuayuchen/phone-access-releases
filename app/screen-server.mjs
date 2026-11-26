@@ -2481,6 +2481,45 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
     } catch { }
   }
 setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
+// 2026-11-26【自动档按内容调帧率 · 1 秒一次】：
+//   探针（nvenc 的 [motion] 帧差）分开得很好：静止 0.0009~0.0013、动态 0.066~0.279。
+//   · 静止 ≥30 秒 且 分<0.005 → 降到 30fps（静态锐度不变，省 2/3 的帧与电）；
+//   · 一旦有变化（分>0.03）→ **1 秒内**恢复客户端请求的帧率（不给"拖动第一秒就卡"的机会）。
+//   只作用于「自动档 + 自研 nvenc 后端」；手动档、mf、ffmpeg 一律不动。
+function h264AutoFpsTick() {
+  try {
+    if (!H264_MODE_AUTO) { h264.autoFpsCap = 0; return; }
+    if (!h264.proc || !h264.proc.__native || h264.proc.__mf) return;
+    if (!h264.motionAt || (Date.now() - h264.motionAt) > 3000) return;
+    const score = Number(h264.motionScore) || 0;
+    if (score > 0.03) {
+      h264.stillSince = 0;
+      if (h264.autoFpsCap) { h264.autoFpsCap = 0; h264AutoFpsApply('画面在动 → 恢复帧率'); }
+      return;
+    }
+    if (score < 0.005) {
+      if (!h264.stillSince) h264.stillSince = Date.now();
+      if (!h264.autoFpsCap && (Date.now() - h264.stillSince) > 30000 && H264_FPS > 30) {
+        h264.autoFpsCap = 30;
+        h264AutoFpsApply('静止 30 秒 → 降到 30fps（省电/省带宽，静态锐度不变）');
+      }
+    } else {
+      h264.stillSince = 0;
+    }
+  } catch { }
+}
+function h264AutoFpsApply(why) {
+  try {
+    const want = h264.autoFpsCap > 0 ? Math.min(Number(h264.autoFpsBase) || H264_FPS, 30) : (Number(h264.autoFpsBase) || H264_FPS);
+    if (!(want > 0)) return;
+    if (want === H264_FPS) return;
+    if (h264.autoFpsCap > 0) h264.autoFpsBase = H264_FPS;      // 记住降之前是多少，恢复时回到它
+    H264_FPS = Math.round(want);
+    try { h264.proc.stdin.write(JSON.stringify({ kbps: Number((typeof ABR !== 'undefined' && ABR.kbps) || H264_KBPS), fps: H264_FPS }) + '\n'); } catch { }
+    try { console.log('h264: [auto-fps] ' + why + ' → 帧率 ' + H264_FPS + 'fps（自动档，手动档不受影响）'); } catch { }
+  } catch { }
+}
+try { setInterval(function () { try { h264AutoFpsTick(); } catch { } }, 1000).unref?.(); } catch { }
 
 // 2026-11-22【弱后端自动降档 · 混合显卡真机实测】核显（mf）和 ffmpeg 兜底路的瓶颈**不是 CPU**，
 // 而是"等 GPU/回读"：AMD 610M + HDR 实测 2304×1440 只能 25~54fps（map 10~25ms/帧），1280×800 能到 59。
@@ -3775,6 +3814,12 @@ function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
     for (const ln of lines) {
       if (!ln.trim()) continue;
       console.log('h264: [' + __tag + '] ' + ln.trim().slice(0, 200));
+      // 2026-11-26【运动探针】：nvenc-dual 每 15 帧打一行 `[motion] 0.0123`（96×58 帧差/255）。
+      // 实测分离度：静止桌面 0.0009~0.0013，动态场景 0.066~0.279。自动档用它决定"该不该降帧/升帧"。
+      try {
+        const mm = /\[motion\]\s+([0-9]*\.?[0-9]+)/.exec(ln);
+        if (mm) { h264.motionScore = Number(mm[1]) || 0; h264.motionAt = Date.now(); }
+      } catch { }
       // 2026-11-20（真机事故：混合显卡模式 100% 黑屏）：
       // 现象：Legion Zone 切「智能/混合」后显示输出来到核显（AMD 610M 驱动 2560x1600、RTX 5070 无输出），
       //   零拷贝链路是"DXGI 复制显示输出的帧 -> 直接喂 NVENC"，帧在 iGPU 上 ->
@@ -12820,6 +12865,10 @@ async function handler(req, res) {
               }
             } catch { }
             m.fps = Math.min(fpsWant, cfgF0);
+            // 2026-11-26【自动档按内容调帧率】：客户端每 8 秒会把帧率写回自己的请求 —— 这里把它记成"基准"，
+            // 静止时由 h264AutoFpsTick 夹到 30，有变化再回到这个基准（不跟客户端打架）。
+            try { if (H264_MODE_AUTO && Number(m.fps) > 0) h264.autoFpsBase = Number(m.fps); } catch { }
+            try { if (H264_MODE_AUTO && h264.autoFpsCap > 0) m.fps = Math.min(m.fps, h264.autoFpsCap); } catch { }
           }
         } catch { }
         // 2026-11-19（重连死循环的最后一道闸）：自动请求不得超过配置宽度。
@@ -13663,6 +13712,10 @@ async function handler(req, res) {
       // 2026-11-24【真实 HEVC 编码能力】：null=还没探到；1=真能编；0=编不出来（老显卡）
       hevcEncOk: (HEVC_ENC_OK === null) ? null : (HEVC_ENC_OK ? 1 : 0),
       hevcEncWhy: HEVC_ENC_WHY || '',
+      // 2026-11-26：运动探针 + 自动档降帧状态（排查/验收用：静止应 <0.005，动态 0.06~0.28）
+      motion: (h264.motionAt && (Date.now() - h264.motionAt) < 5000) ? Number(h264.motionScore) || 0 : null,
+      autoFpsCap: Number(h264.autoFpsCap) || 0,
+      autoFpsBase: Number(h264.autoFpsBase) || 0,
       // 2026-11-24：wsHevc=0 时"为什么"—— 以前这一项完全没有，客户截图也看不出原因
       wsHevcWhy: (function () {
         try {

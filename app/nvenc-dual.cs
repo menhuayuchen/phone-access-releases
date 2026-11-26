@@ -312,6 +312,18 @@ class NvEncSpike
         public long nextDueAt = 0;
         public bool paused = false;   // 没人看这一路时暂停编码（会话保留，恢复即用）
         public bool logVerbose;
+        // 2026-11-26【运动探针】：每 15 帧把当前帧缩到 96×58 读回一次（≈22KB），
+        // 算"与上一帧的平均差"报给服务端；自动档据此在静止时降帧、动起来升帧。
+        // 为什么不用"每帧字节数"当信号：实测静态壁纸 133KB/帧、动态场景 111KB/帧（CQ 的 VBR 为了保质量，
+        // 静态也会把码率用满），帧大小根本区分不出动没动。
+        public SharpDX.Direct3D11.VideoProcessor mVp;
+        public SharpDX.Direct3D11.VideoProcessorEnumerator mVenum;
+        public SharpDX.Direct3D11.VideoProcessorOutputView mOv;
+        public SharpDX.Direct3D11.Texture2D mTex, mStage;
+        public byte[] mPrev, mCur;
+        public int mTick;
+        public long mLastPrintAt;
+        public bool mOff;
 
         public bool Scale(SharpDX.Direct3D11.Texture2D tex)
         {
@@ -340,6 +352,8 @@ class NvEncSpike
                         PastFrames = 0, FutureFrames = 0, PInputSurface = inView
                     };
                     vctx.VideoProcessorBlt(vproc, outView, 0, 1, new[] { stream });
+                    // 2026-11-26：运动探针（每 15 帧一次；读回 96×58，CPU 可忽略；失败自动停用，不影响编码）
+                    try { if (!mOff && (++mTick % 15) == 0) MotionTick(inView); } catch { mOff = true; Console.Error.WriteLine("[motion] 探针异常，已停用（不影响编码）"); }
                     return true;
                 }
                 finally { outView.Dispose(); }
@@ -350,6 +364,7 @@ class NvEncSpike
         public bool Init()
         {
             if (!CreateVp()) return false;
+            if (idx == 1) CreateMotionProbe();     // 2026-11-26：运动探针只建在主路（第二路不用）
             if (!OpenSession()) return false;
             if (!InitEncoder()) return false;
             hEncEvent = CreateEvent(IntPtr.Zero, false, false, null);
@@ -431,6 +446,96 @@ class NvEncSpike
                 return true;
             }
             catch (Exception ex) { Console.WriteLine("[s" + idx + "] videoproc init failed: " + ex.Message); return false; }
+        }
+
+        // 2026-11-26【运动探针】建一个小 VP（96×58 BGRA8 渲染目标 + staging），每 15 帧读回一次算帧差。
+        // 全程 try/catch：建不起来就置 mOff，**绝不影响编码主链路**。
+        bool CreateMotionProbe()
+        {
+            try
+            {
+                var cd = new SharpDX.Direct3D11.VideoProcessorContentDescription
+                {
+                    InputFrameFormat = SharpDX.Direct3D11.VideoFrameFormat.Progressive,
+                    InputWidth = srcW,
+                    InputHeight = srcH,
+                    OutputWidth = 96,
+                    OutputHeight = 58,
+                    Usage = SharpDX.Direct3D11.VideoUsage.PlaybackNormal
+                };
+                vdev.CreateVideoProcessorEnumerator(ref cd, out mVenum);
+                vdev.CreateVideoProcessor(mVenum, 0, out mVp);
+                mTex = MakeProbeTex(SharpDX.Direct3D11.ResourceUsage.Default, SharpDX.Direct3D11.BindFlags.RenderTarget, SharpDX.Direct3D11.CpuAccessFlags.None);
+                mStage = MakeProbeTex(SharpDX.Direct3D11.ResourceUsage.Staging, SharpDX.Direct3D11.BindFlags.None, SharpDX.Direct3D11.CpuAccessFlags.Read);
+                var od = new SharpDX.Direct3D11.VideoProcessorOutputViewDescription
+                {
+                    Dimension = SharpDX.Direct3D11.VpovDimension.Texture2D,
+                    Texture2D = new SharpDX.Direct3D11.Texture2DVpov { MipSlice = 0 }
+                };
+                vdev.CreateVideoProcessorOutputView(mTex, mVenum, od, out mOv);
+                mPrev = new byte[96 * 58 * 4];
+                mCur = new byte[96 * 58 * 4];
+                Console.Error.WriteLine("[motion] 探针就绪（96×58，每 15 帧一次）");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                mOff = true;
+                Console.Error.WriteLine("[motion] 探针建不起来（不影响编码）: " + ex.Message);
+                return false;
+            }
+        }
+
+        SharpDX.Direct3D11.Texture2D MakeProbeTex(SharpDX.Direct3D11.ResourceUsage usage, SharpDX.Direct3D11.BindFlags bind, SharpDX.Direct3D11.CpuAccessFlags cpu)
+        {
+            return new SharpDX.Direct3D11.Texture2D(dev, new SharpDX.Direct3D11.Texture2DDescription
+            {
+                Width = 96,
+                Height = 58,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = SharpDX.DXGI.Format.B8G8R8A8_UNorm,
+                SampleDescription = new SharpDX.DXGI.SampleDescription(1, 0),
+                Usage = usage,
+                BindFlags = bind,
+                CpuAccessFlags = cpu,
+                OptionFlags = SharpDX.Direct3D11.ResourceOptionFlags.None
+            });
+        }
+
+        void MotionTick(SharpDX.Direct3D11.VideoProcessorInputView inView)
+        {
+            var sm = new SharpDX.Direct3D11.VideoProcessorStream
+            {
+                Enable = true, OutputIndex = 0, InputFrameOrField = 0,
+                PastFrames = 0, FutureFrames = 0, PInputSurface = inView
+            };
+            vctx.VideoProcessorBlt(mVp, mOv, 0, 1, new[] { sm });
+            var c = dev.ImmediateContext;
+            c.CopyResource(mTex, mStage);
+            var box = c.MapSubresource(mStage, 0, SharpDX.Direct3D11.MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+            try
+            {
+                int w4 = 96 * 4;
+                int pitch = box.RowPitch;      // ⚠ staging 行距可能被补齐，必须按行拷
+                for (int y = 0; y < 58; y++)
+                    System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(box.DataPointer, y * pitch), mCur, y * w4, w4);
+            }
+            finally { c.UnmapSubresource(mStage, 0); }
+            double sum = 0; long cnt = 0;
+            for (int i = 0; i < mCur.Length; i += 4)
+            {
+                sum += Math.Abs(mCur[i] - mPrev[i]) + Math.Abs(mCur[i + 1] - mPrev[i + 1]) + Math.Abs(mCur[i + 2] - mPrev[i + 2]);
+                cnt += 3;
+            }
+            Array.Copy(mCur, mPrev, mCur.Length);
+            double score = cnt > 0 ? (sum / cnt) / 255.0 : 0;
+            long nowMs = Environment.TickCount;
+            if (nowMs - mLastPrintAt >= 500)
+            {
+                mLastPrintAt = nowMs;
+                Console.Error.WriteLine("[motion] " + score.ToString("F4"));
+            }
         }
 
         bool OpenSession()
