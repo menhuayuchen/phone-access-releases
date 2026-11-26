@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>轻屏 · 免费路径测试表</title>
+<style>
+  :root{--bg:#16181d;--card:#1f2229;--line:#333845;--tx:#e8eaee;--dim:#868c96;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24;--acc:#4b8bf5}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.65 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;padding:16px 13px 40px}
+  .wrap{max-width:820px;margin:0 auto}
+  h1{font-size:17px;margin:0 0 3px;font-weight:600}
+  .sub{color:var(--dim);font-size:12.5px;margin-bottom:14px}
+  .tabs{display:flex;gap:8px;margin-bottom:14px}
+  .tab{padding:6px 14px;border:1px solid var(--line);border-radius:999px;font-size:12.5px;cursor:pointer;color:var(--dim);background:#1b1e24}
+  .tab.on{background:var(--acc);border-color:var(--acc);color:#fff}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 10px;border-top:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-weight:500;font-size:12px;border-top:0}
+  th.w{width:34%}
+  tr:first-child td{border-top:0}
+  .v-ok{color:var(--ok)}.v-bad{color:var(--bad)}.v-warn{color:var(--warn)}.v-dim{color:var(--dim)}
+  .box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:13px 15px;margin-bottom:14px}
+  .verdict{border-left:4px solid var(--acc);background:#1a2740;border-color:#2b4a7a}
+  .verdict .big{font-size:16px;font-weight:600;line-height:1.5}
+  .verdict .why{font-size:12.5px;margin-top:6px;color:#c3d6f5}
+  .verdict .one{font-size:13px;margin-top:9px;padding-top:9px;border-top:1px solid #2b4a7a}
+  button{background:#2a2d36;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:7px 13px;font-size:12.5px;cursor:pointer}
+  button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+  button:hover{border-color:#4a5162}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+  label{display:block;padding:5px 0;cursor:pointer;font-size:13px}
+  label input{margin-right:7px}
+  .q{font-size:12.5px;color:var(--dim);margin:10px 0 2px}
+  textarea{width:100%;min-height:64px;background:#14161b;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:9px 11px;font:12px/1.6 ui-monospace,Consolas,monospace;resize:vertical}
+  .foot{color:#5d636e;font-size:11.5px;margin-top:24px;line-height:1.7}
+  .spin{display:inline-block;width:11px;height:11px;border:2px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:r .8s linear infinite;vertical-align:-1px}
+  @keyframes r{to{transform:rotate(360deg)}}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#2a2d36;border:1px solid var(--line);padding:8px 16px;border-radius:8px;font-size:12.5px;opacity:0;transition:.25s;pointer-events:none}
+  .toast.on{opacity:1}
+  .legend{color:var(--dim);font-size:11.5px;margin-top:8px;line-height:1.7}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>免费路径测试表</h1>
+  <div class="sub">跑一遍，得出「你能不能走免费直连、缺哪一步」。只读检测，数据不出这台电脑。</div>
+
+  <div class="tabs">
+    <div class="tab on" data-tab="test">① 测试</div>
+    <div class="tab" data-tab="sum">② 汇总（贴上报码）</div>
+  </div>
+
+  <!-- ══════════ 测试 ══════════ -->
+  <div id="pane-test">
+    <div class="box">
+      <div class="row" style="margin-top:0">
+        <button class="pri" id="btnRun">开始自动检测</button>
+        <button id="btnWhy">为什么我走中继</button>
+        <span class="sub" id="runState" style="margin:0">约 10~20 秒（网络探测）</span>
+      </div>
+    </div>
+    <div class="box verdict" id="whyOut" style="display:none;border-left-color:#fbbf24">
+      <div class="big" id="whyBig"></div>
+      <div class="why" id="whyList"></div>
+      <div class="one" id="whyOne"></div>
+      <div class="row"><button data-copy="whyCopy">复制这段报告</button></div>
+      <textarea id="whyCopy" readonly style="margin-top:10px;display:none"></textarea>
+    </div>
+
+    <table>
+      <tr><th class="w">自动检测项</th><th>结果</th></tr>
+      <tr><td>本机公网 IPv6</td><td id="r-pcv6" class="v-dim">待检测</td></tr>
+      <tr><td>UDP 能否出网</td><td id="r-udp" class="v-dim">待检测</td></tr>
+      <tr><td>NAT 类型</td><td id="r-nat" class="v-dim">待检测</td></tr>
+      <tr><td>路由器端口映射</td><td id="r-pm" class="v-dim">待检测</td></tr>
+      <tr><td>最近中继节点</td><td id="r-region" class="v-dim">待检测</td></tr>
+      <tr><td>UPnP 公网直连候选</td><td id="r-pub" class="v-dim">待检测</td></tr>
+      <tr><td>此刻手机↔电脑</td><td id="r-link" class="v-dim">待检测（要有手机在线）</td></tr>
+    </table>
+
+    <div class="q">手工第 1 问：手机现在怎么上网？</div>
+    <div class="box">
+      <label><input type="radio" name="phoneNet" value="cell"> 用 4G / 5G 流量（在外面）</label>
+      <label><input type="radio" name="phoneNet" value="wifi"> 和电脑连着同一个 Wi-Fi（在家/同办公室）</label>
+    </div>
+
+    <div class="q">手工第 2 问：手机上打开 <b>api6.ipify.org</b>，有没有显示一串带冒号的地址？</div>
+    <div class="box">
+      <label><input type="radio" name="phoneV6" value="yes"> 显示了（说明手机有 IPv6）</label>
+      <label><input type="radio" name="phoneV6" value="no"> 打不开 / 显示报错（说明手机没走 IPv6）</label>
+      <label><input type="radio" name="phoneV6" value="skip"> 不会测 / 先跳过</label>
+    </div>
+
+    <div class="q">手工第 3 问：手机连过来时，画面角上的小字显示什么？</div>
+    <div class="box">
+      <label><input type="radio" name="hud" value="direct"> 显示「直连」</label>
+      <label><input type="radio" name="hud" value="relay"> 显示「中继」</label>
+      <label><input type="radio" name="hud" value="none"> 没留意 / 还没连过</label>
+    </div>
+
+    <div class="box verdict" id="verdictBox">
+      <div class="big" id="vBig">填完上面三问 + 自动检测，这里给结论</div>
+      <div class="why" id="vWhy">判定规则：先看实际链路，再看他能不能拿到免费的两条路（IPv6 / 端口映射）。</div>
+      <div class="one" id="vOne" style="display:none"></div>
+      <div class="row" id="vRow" style="display:none">
+        <button id="btnCopyTalk">复制要发的原话</button>
+        <button id="btnCode">生成上报码</button>
+      </div>
+    </div>
+
+    <div id="codeWrap" style="display:none">
+      <div class="q">上报码（复制发给客服 / 粘贴到「汇总」页）</div>
+      <textarea id="codeBox" readonly></textarea>
+      <div class="row"><button data-copy="codeBox">复制上报码</button></div>
+    </div>
+
+    <div id="talkWrap" style="display:none">
+      <div class="q">要发的原话（复制后照念 / 转发）</div>
+      <textarea id="talkBox" readonly style="min-height:86px"></textarea>
+    </div>
+  </div>
+
+  <!-- ══════════ 汇总 ══════════ -->
+  <div id="pane-sum" style="display:none">
+    <div class="q">把每个用户的上报码一行一条粘进来，点「统计」：</div>
+    <textarea id="samples" style="min-height:150px" placeholder="LS1|B|v6=1|udp=1|sym=1|pm=none|tel=cell|pv6=no|hud=relay|r=hkg/73"></textarea>
+    <div class="row"><button class="pri" id="btnSum">统计</button><button id="btnDemo">填 30 条示例</button></div>
+    <div id="sumOut" style="margin-top:14px"></div>
+  </div>
+
+  <div class="foot">
+    类别：<b>A</b> 已直连 · <b>B</b> 改手机 APN 就能直连 · <b>C</b> 有映射但侧车没接（待开发）· <b>D</b> 要运营商开 IPv6 · <b>E</b> 只能走中继<br>
+    本页由 relay-lab 提供，127.0.0.1 本地监听；密钥不出现在页面上。
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var auto = { pcV6: '', pm: '', udp: null, sym: null, region: '', ms: 0, link: '', peerHost: '' };
+
+  function toast(t) { var e = $('toast'); e.textContent = t; e.classList.add('on'); setTimeout(function () { e.classList.remove('on'); }, 1500); }
+  function copy(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function () { toast('已复制'); }, function () { toast('复制失败，手动选中'); });
+    else toast('请手动选中复制');
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-copy]');
+    if (b) copy($(b.getAttribute('data-copy')).value || $(b.getAttribute('data-copy')).textContent);
+  });
+
+  // ── tabs ──
+  document.querySelectorAll('.tab').forEach(function (t) {
+    t.onclick = function () {
+      document.querySelectorAll('.tab').forEach(function (x) { x.classList.remove('on'); });
+      t.classList.add('on');
+      var k = t.getAttribute('data-tab');
+      $('pane-test').style.display = k === 'test' ? '' : 'none';
+      $('pane-sum').style.display = k === 'sum' ? '' : 'none';
+    };
+  });
+
+  // ── 自动检测 ──
+  function j(url) { return fetch(url, { cache: 'no-store' }).then(function (r) { return r.json(); }).catch(function () { return {}; }); }
+
+  function paint() {
+    var v6 = $('r-pcv6');
+    if (auto.pcV6) { v6.className = 'v-ok'; v6.textContent = '有（' + auto.pcV6 + '）'; }
+    else { v6.className = 'v-bad'; v6.textContent = '没有 —— 路由器/运营商没给公网 IPv6'; }
+
+    var u = $('r-udp');
+    if (auto.udp === true) { u.className = 'v-ok'; u.textContent = '能出去（具备打洞前提）'; }
+    else if (auto.udp === false) { u.className = 'v-bad'; u.textContent = '出不去 —— 这个网络封了 UDP'; }
+    else { u.className = 'v-dim'; u.textContent = '未知'; }
+
+    var n = $('r-nat');
+    if (auto.sym === true) { n.className = 'v-warn'; n.textContent = '对称 NAT —— 换目的地就换端口，打洞成功率低'; }
+    else if (auto.sym === false) { n.className = 'v-ok'; n.textContent = '普通 NAT —— 能打洞'; }
+    else { n.className = 'v-dim'; n.textContent = '未知'; }
+
+    var p = $('r-pm');
+    if (auto.pm) { p.className = 'v-ok'; p.textContent = '已拿到（' + auto.pm + '）—— 但只有 Tailscale 在用，画面用不上'; }
+    else { p.className = 'v-bad'; p.textContent = '没有（无 UPnP / NAT-PMP）'; }
+
+    var pub = $('r-pub');
+    var pd = auto.pub || {};
+    if (pd.ok) { pub.className = 'v-ok'; pub.textContent = '已就绪 ' + pd.ip + ':' + pd.port + '/udp（手机可直连这条）'; }
+    else if (pd.on) { pub.className = 'v-bad'; pub.textContent = '不可用：' + (pd.err || '还没探测') + '（已静默回落中继）'; }
+    else { pub.className = 'v-dim'; pub.textContent = '被配置关闭（rtc264.publicDirect=false）'; }
+
+    var r = $('r-region');
+    if (auto.region) { r.className = 'v-warn'; r.textContent = auto.region + '（' + auto.ms + ' ms）'; }
+    else { r.className = 'v-dim'; r.textContent = '未知'; }
+
+    var l = $('r-link');
+    if (auto.link === 'relay') { l.className = 'v-bad'; l.textContent = '走中继（' + (auto.region || '未知节点') + '）'; }
+    else if (auto.link) { l.className = 'v-ok'; l.textContent = '直连（' + auto.link + '）'; }
+    else { l.className = 'v-dim'; l.textContent = '未判定（要有一台手机/平板在线）'; }
+  }
+
+  $('btnRun').onclick = function () {
+    var b = $('btnRun'); b.disabled = true;
+    $('runState').innerHTML = '<span class="spin"></span> 正在探测（约 20 秒）…';
+    Promise.all([j('/api/status'), j('/api/netcheck')]).then(function (res) {
+      var s = res[0] || {}, n = res[1] || {};
+      auto.pcV6 = String(s.ipv6 || n.ipv6 || '').trim();
+      auto.pm = String(n.portMapping || '').trim();
+      auto.pub = s.publicDirect || {};
+      auto.udp = (n.udp === true) ? true : (n.udp === false ? false : null);
+      auto.sym = (n.symmetric === true) ? true : (n.symmetric === false ? false : null);
+      if (n.nearest) { auto.region = n.nearest.zh || n.nearest.city || n.nearest.code || ''; auto.ms = n.nearest.ms || 0; }
+      var peers = (n.peers || []).filter(function (p) { return p && p.host; });
+      var pl = (s.peerLink && s.peerLink.kind) || '';
+      if (pl) auto.link = pl;
+      else if (peers.length) {
+        var d = peers.filter(function (p) { return p.direct; })[0];
+        auto.link = d ? (d.kind || 'direct') : 'relay';
+      }
+      // 兼容：netcheck 没带 peers 时，用 link 字段
+      if (!auto.link && n.link && n.link.kind) auto.link = n.link.kind;
+      paint(); judge();
+      b.disabled = false;
+      $('runState').textContent = '检测完成 ' + new Date().toLocaleTimeString();
+    });
+  };
+
+  document.querySelectorAll('input[type=radio]').forEach(function (el) { el.onchange = judge; });
+
+  function picked(name) { var e = document.querySelector('input[name=' + name + ']:checked'); return e ? e.value : ''; }
+
+  var CLASS = { A: '已直连', B: '改手机 APN 就能直连', C: '有映射但侧车没接（待开发）', D: '要运营商开 IPv6', E: '只能走中继' };
+  var TALKS = {
+    ipv6: '师傅你好，我这台电脑需要能被手机在外网直接连上，麻烦帮我开一下 IPv6（光猫和路由器都要开，最好给我公网 IPv6 地址）。如果 IPv6 开不了，麻烦帮我把路由器的 UPnP 打开。不用改别的，谢谢。',
+    apn: '设置 → 移动网络 → 接入点名称(APN) → 点当前那个 → APN 协议 和 APN 漫游协议 都选「IPv4/IPv6」→ 保存 → 开关一次飞行模式。',
+    router: '我的路由器型号是 ______。我想开启 IPv6 让外面的设备能连回家里的电脑，麻烦告诉我：1) 后台哪一页开 IPv6；2) 开完还要不要动 IPv6 防火墙；3) 怎么看有没有拿到公网 IPv6 地址。',
+    wifi: '这和路由器没关系：手机连同一个 Wi-Fi 时，打开产品设置 →「离线/局域网」开关，用局域网地址连就行。'
+  };
+
+  var lastClass = '';
+
+  function judge() {
+    var net = picked('phoneNet'), pv6 = picked('phoneV6'), hud = picked('hud');
+    if (!net && !hud) return;                                    // 还没开始填
+    var big = '', why = '', one = '', talk = '';
+    // 自动检测到的链路优先于用户口述（HUD 可能看的是另一台设备/另一个时刻）
+    var autoDirect = /^(ipv6|ipv4|direct)$/i.test(String(auto.link || ''));
+    var autoRelay = auto.link === 'relay';
+
+    if (autoDirect) {
+      lastClass = 'A';
+      big = '✅ 电脑这边已经检测到一台设备是直连（' + auto.link + '）';
+      why = '服务端看到的链路是直连，不走中继。';
+      if (hud === 'relay') {
+        big = '⚠️ 检测到一台直连，但你说画面显示「中继」';
+        why = '可能是两台设备（一台直连一台中继），或者看的不是同一次连接。把上报码发给我们核对。';
+      }
+      one = '如果你自己这台还显示中继，把上报码发给我们 —— 这台机器证明直连是可行的。';
+    } else if (hud === 'direct') {
+      lastClass = 'A';
+      big = '✅ 你现在已经是直连了 —— 免费路径已经拿到';
+      why = 'HUD 显示直连，说明画面没经过中继。上面的 NAT/映射不用再管。';
+      one = '什么都不用做。可以把这条上报码发给我们，帮别人判断。';
+    } else if (net === 'wifi') {
+      lastClass = 'A';
+      big = '✅ 同 Wi-Fi 场景本来就不用走公网';
+      why = '手机和电脑在同一个 Wi-Fi 时，走「设置 → 离线/局域网」直连，延迟最低。';
+      one = '打开「离线/局域网」开关；这条不是路由器问题。';
+      talk = TALKS.wifi;
+    } else if (auto.pcV6 && pv6 === 'yes') {
+      lastClass = 'A';
+      big = '⚠️ 两端都有 IPv6，但还在走中继 —— 这是能修的';
+      why = '两端都具备 IPv6，理论上必然能直连。还在中继，通常是 UDP 41641 被挡、Tailscale 没登录/没连上，或防火墙。';
+      one = '这属于要查的 bug，不是缺免费路径：把上报码发给我们。';
+    } else if (auto.pcV6 && pv6 === 'no') {
+      lastClass = 'B';
+      big = '🎯 差一步：手机那侧没走 IPv6';
+      why = '电脑已经有公网 IPv6，手机没有。把手机 APN 协议改成 IPv4/IPv6，多数情况立刻变直连。';
+      one = '只做这一件事：改手机 APN（1 分钟）。';
+      talk = TALKS.apn;
+    } else if (auto.pcV6 && (!pv6 || pv6 === 'skip')) {
+      lastClass = 'B';
+      big = '❓ 电脑这边条件齐了，要先确认手机有没有 IPv6';
+      why = '电脑有公网 IPv6。手机若有 IPv6 就能直连；没有就得先改 APN。';
+      one = '手机上打开 api6.ipify.org 看一眼，再回来把第 2 问填上。';
+      talk = TALKS.apn;
+    } else if (!auto.pcV6 && auto.pm) {
+      lastClass = 'C';
+      big = '🔧 路由器给了端口映射，但我们的画面还没接这条路';
+      why = '映射是给 Tailscale 用的；我们的 WebRTC 侧车没有 STUN、ICE 端口也不固定，所以用不上。这需要改代码，不是客户能配的。';
+      one = '记为「待开发」：侧车固定端口 + 自动映射 + STUN。同时先打客服要 IPv6（更省事）。';
+      talk = TALKS.ipv6;
+    } else if (auto.udp === false) {
+      lastClass = 'E';
+      big = '❌ 这个网络封了 UDP，任何直连都做不了';
+      why = 'UDP 出不去，只能走中继（或换网络）。';
+      one = '换手机热点 / USB 共享网络 / 别的 Wi-Fi，再测一次。';
+    } else {
+      lastClass = 'D';
+      big = '📞 两条免费路都没有 —— 打一个电话能解决';
+      why = '电脑没有公网 IPv6，路由器也没给端口映射。最常见原因是光猫/路由器的 IPv6 和 UPnP 都是关的，或运营商没下发公网 IPv6。';
+      one = '把下面的原话念给装宽带的师傅 / 运营商客服，开 IPv6 + UPnP，回来重测。';
+      talk = TALKS.ipv6;
+    }
+
+    $('vBig').textContent = big;
+    $('vWhy').textContent = why;
+    $('vOne').textContent = '下一步：' + one;
+    $('vOne').style.display = '';
+    $('vRow').style.display = 'flex';
+    var tw = $('talkWrap');
+    if (talk) { $('talkBox').value = talk; tw.style.display = ''; } else { tw.style.display = 'none'; }
+  }
+
+  // ── 上报码 ──
+  function code() {
+    var f = [];
+    f.push('LS1');
+    f.push(lastClass || '?');
+    f.push('v6=' + (auto.pcV6 ? 1 : 0));
+    f.push('udp=' + (auto.udp === true ? 1 : auto.udp === false ? 0 : '?'));
+    f.push('sym=' + (auto.sym === true ? 1 : auto.sym === false ? 0 : '?'));
+    f.push('pm=' + (auto.pm ? auto.pm : 'none'));
+    f.push('tel=' + (picked('phoneNet') || '?'));
+    f.push('pv6=' + (picked('phoneV6') || '?'));
+    f.push('hud=' + (picked('hud') || '?'));
+    f.push('link=' + (auto.link || '?'));
+    f.push('r=' + ((auto.region || '?') + '/' + (auto.ms || 0)));
+    return f.join('|');
+  }
+  $('btnCode').onclick = function () {
+    $('codeBox').value = code();
+    $('codeWrap').style.display = '';
+    copy($('codeBox').value);
+  };
+  $('btnCopyTalk').onclick = function () {
+    var t = $('talkBox').value;
+    if (!t) { toast('这一步不需要话术'); return; }
+    copy(t);
+  };
+
+  // ── 一键诊断：为什么我走中继（取代"跑三条命令"）────────────
+  $('btnWhy').onclick = function () {
+    var b = $('btnWhy'); b.disabled = true; b.textContent = '正在诊断…';
+    Promise.all([j('/api/status'), j('/api/netcheck')]).then(function (res) {
+      var s = res[0] || {}, n = res[1] || {};
+      var peers = (n.peers || []).filter(function (p) { return p && p.host; });
+      var direct = peers.filter(function (p) { return p.direct; })[0];
+      var relayed = peers.filter(function (p) { return !p.direct; });
+      var selfNear = (n.nearest && (n.nearest.zh || n.nearest.city)) || '';
+      var selfMs = (n.nearest && n.nearest.ms) || 0;
+      var pd = s.publicDirect || {};
+      var items = [], one = '', big = '';
+
+      var dCount = peers.filter(function (p) { return p.direct; }).length;
+      var rCount = peers.length - dCount;
+
+      if (peers.length && dCount && rCount) {
+        // 最常见也最容易被误判的情况：同一条网络里，一台直连一台中继
+        big = '⚠️ ' + dCount + ' 台直连、' + rCount + ' 台在走中继';
+        items.push('链路是<b>按设备</b>算的，不是全局开关：'
+          + peers.map(function (p) {
+            return (p.host || '?') + (p.direct ? ('（直连 ' + (p.kind || '') + '）') : ('（中继 ' + (p.relayZh || p.relay || '?') + '）'));
+          }).join('、') + '。');
+        items.push('同一台电脑、不同手机走出不同结果，说明差别在<b>手机那一侧的出口</b>（运营商 / Wi-Fi / 是否走 IPv6），不在电脑。');
+        one = '让「走中继那台」换个网络（4G↔Wi-Fi）再连一次：换了就变直连 → 是那个网络的问题。';
+        var pr0 = (relayed[0] && (relayed[0].relayZh || relayed[0].relay)) || '';
+        if (pr0 && selfNear && pr0 !== selfNear) {
+          items.push('另外注意：走中继那台的中继是「' + pr0 + '」，电脑最近的是「' + selfNear + '（' + selfMs + 'ms）」——'
+            + '两端不同会多一跳，延迟是两段之和。');
+        }
+      } else if (direct) {
+        big = '✅ 其实已经是直连了';
+        items.push('服务端看到 ' + direct.host + ' 是直连（' + (direct.kind || 'direct') + '），没有经过中继。');
+        one = '如果你自己这台还显示中继，可能是另一台设备，或者看的不是同一次连接。';
+      } else if (!peers.length) {
+        big = '❓ 现在没有手机/平板在线，判断不了链路';
+        items.push('让手机连上来再点一次，才能看到"直连还是中继"。');
+        one = '先用手机连一次，然后再点这个按钮。';
+      } else {
+        big = '走中继的原因（按可能性排序）';
+        // 1) UDP 不通
+        if (n.udp === false) {
+          items.push('<b>① 这台电脑的 UDP 出不去</b> —— 打洞和直连都要求 UDP，这一条不通，后面全都免谈。');
+        }
+        // 2) 两端中继不同 → 双跳
+        var pr = relayed[0] ? (relayed[0].relayZh || relayed[0].relay || '') : '';
+        if (pr && selfNear && pr !== selfNear) {
+          items.push('<b>② 两端用的不是同一个中继</b>：手机侧是「' + pr + '」，这台电脑最近的是「' + selfNear + '（'
+            + selfMs + 'ms）」。两端不同 = 流量要在两个中继之间转一次，往返是两段之和 —— 这是延迟翻倍最常见的原因。');
+        } else if (pr) {
+          items.push('两端中继一致（' + pr + '），双跳不是主因。');
+        }
+        // 3) 三条直连路都不具备
+        var hasV6 = !!String(s.ipv6 || n.ipv6 || '').trim();
+        var hasPm = !!String(n.portMapping || '').trim();
+        if (!hasV6 && !hasPm && !pd.ok) {
+          items.push('<b>③ 三条直连路一条都没有</b>：没有公网 IPv6、路由器没给端口映射、UPnP 直连候选也不可用。'
+            + (pd.err ? ('（UPnP 探测结果：' + pd.err + '）') : ''));
+        } else if (pd.ok) {
+          items.push('<b>③ 公网直连候选已经就绪</b>（' + pd.ip + ':' + pd.port + '/udp），但仍然走中继 —— '
+            + '说明是<b>手机那侧收不到</b>（运营商拦入站最常见）。让手机换个网络再连一次就能验证。');
+        } else if (hasV6) {
+          items.push('这台电脑有公网 IPv6' + (hasPm ? '、也有端口映射' : '') + '，但手机侧没走通 —— 先查手机 APN 是否 IPv4/IPv6。');
+        } else if (hasPm) {
+          items.push('路由器给了端口映射，但这台机器还没有可用的公网直连候选（' + (pd.err || 'UPnP 未就绪') + '）。');
+        }
+        one = (n.udp === false)
+          ? '先解决 UDP：换网络（手机热点 / USB 共享）再试。'
+          : ((pr && selfNear && pr !== selfNear)
+            ? '把两端的中继对齐（或直接要一条 IPv6 / 等直连候选就绪），双跳一去掉延迟就会掉一半。'
+            : '把下面这段报告发给我们，里面已经把关键数据带上了。');
+      }
+
+      $('whyBig').textContent = big;
+      $('whyList').innerHTML = items.map(function (x) { return '<div style="margin-top:6px">' + x + '</div>'; }).join('');
+      $('whyOne').textContent = '下一步：' + one;
+      $('whyOut').style.display = '';
+
+      var report = 'LS-WHY|' + new Date().toISOString()
+        + '|udp=' + n.udp + '|sym=' + n.symmetric + '|v6=' + (String(s.ipv6 || n.ipv6 || '') ? 1 : 0)
+        + '|pm=' + (n.portMapping || 'none')
+        + '|selfDerp=' + (selfNear || '?') + '/' + selfMs + 'ms'
+        + '|peers=' + peers.map(function (p) { return (p.host || '?') + ':' + (p.direct ? 'direct' : 'relay-' + (p.relayZh || p.relay || '?')); }).join(';')
+        + '|public=' + (pd.ok ? (pd.ip + ':' + pd.port) : ('no:' + (pd.err || '?')));
+      var ta = $('whyCopy'); ta.value = report;
+
+      b.disabled = false; b.textContent = '为什么我走中继';
+    });
+  };
+
+  // ── 汇总 ──
+  function parseLine(s) {
+    var p = String(s).trim().split('|');
+    if (p.length < 3 || p[0] !== 'LS1') return null;
+    var o = { cls: p[1] || '?' };
+    for (var i = 2; i < p.length; i++) {
+      var kv = p[i].split('=');
+      if (kv.length === 2) o[kv[0]] = kv[1];
+    }
+    return o;
+  }
+
+  $('btnSum').onclick = function () {
+    var lines = $('samples').value.split(/\r?\n/).filter(function (x) { return x.trim(); });
+    var rows = lines.map(parseLine).filter(Boolean);
+    if (!rows.length) { $('sumOut').innerHTML = '<div class="box">没解析到有效的上报码（应以 LS1| 开头）。</div>'; return; }
+
+    var byCls = {}, byRegion = {}, byPm = {}, n = rows.length;
+    rows.forEach(function (r) {
+      byCls[r.cls] = (byCls[r.cls] || 0) + 1;
+      var reg = String(r.r || '?').split('/')[0];
+      byRegion[reg] = (byRegion[reg] || 0) + 1;
+      byPm[r.pm || '?'] = (byPm[r.pm || '?'] || 0) + 1;
+    });
+    function tbl(title, obj, map) {
+      var keys = Object.keys(obj).sort(function (a, b) { return obj[b] - obj[a]; });
+      var h = '<div class="box"><b>' + title + '</b><table><tr><th>项</th><th>数量</th><th>占比</th></tr>';
+      keys.forEach(function (k) {
+        var pct = (obj[k] / n * 100).toFixed(1);
+        h += '<tr><td>' + (map && map[k] ? map[k] : k) + '</td><td>' + obj[k] + '</td><td>' + pct + '%</td></tr>';
+      });
+      return h + '</table></div>';
+    }
+    var out = '<div class="box"><b>样本总数：' + n + '</b>' +
+      '<div class="legend">这一张表就是「到底有没有办法走免费路径」的答案：A+B 的比例 = 免费可达比例；C 的比例 = 值得为侧车 STUN/映射投入多少的依据。</div></div>';
+    out += tbl('按类别', byCls, CLASS);
+    out += tbl('按路由器映射', byPm, { none: '没有映射', '?': '未知' });
+    out += tbl('按最近中继', byRegion);
+    $('sumOut').innerHTML = out;
+  };
+
+  $('btnDemo').onclick = function () {
+    // 示例数据：故意做成"真实分布"的样子，用来看汇总长什么样（不代表真实客户）
+    var demo = [];
+    var regions = ['hkg/73', 'sin/80', 'tok/91', 'hkg/68', 'sin/85', 'tok/95'];
+    for (var i = 0; i < 30; i++) {
+      var cls, v6, pm, pv6, tel, hud;
+      if (i < 7) { cls = 'A'; v6 = 1; pm = 'none'; pv6 = 'yes'; tel = 'cell'; hud = 'direct'; }
+      else if (i < 17) { cls = 'B'; v6 = 1; pm = 'none'; pv6 = 'no'; tel = 'cell'; hud = 'relay'; }
+      else if (i < 22) { cls = 'C'; v6 = 0; pm = 'UPnP'; pv6 = 'no'; tel = 'cell'; hud = 'relay'; }
+      else if (i < 28) { cls = 'D'; v6 = 0; pm = 'none'; pv6 = 'no'; tel = 'cell'; hud = 'relay'; }
+      else { cls = 'E'; v6 = 0; pm = 'none'; pv6 = '?'; tel = 'cell'; hud = 'relay'; }
+      demo.push('LS1|' + cls + '|v6=' + v6 + '|udp=1|sym=1|pm=' + pm + '|tel=' + tel + '|pv6=' + pv6 + '|hud=' + hud + '|r=' + regions[i % regions.length]);
+    }
+    $('samples').value = demo.join('\n');
+    toast('已填入 30 条示例（虚构，仅看格式）');
+  };
+})();
+</script>
+</body>
+</html>
