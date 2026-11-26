@@ -1144,6 +1144,27 @@ float4 ps_main(VToP i) : SV_Target
             vdev.CreateVideoProcessorEnumerator(ref cd, out venum);
             step = 4;
             vdev.CreateVideoProcessor(venum, 0, out vproc);
+            // 2026-11-26【色彩范围修复 · 与 nvenc-dual 同一结论】：
+            // 不显式声明时 VP 输出 **full-range** YUV，而解码端按 **limited(16~235)** 解释 →
+            // 实测灰阶 64→56、128→130、192→205、224→242、240→255(裁白)（正好是 (Y-16)*255/219）。
+            // 本条同时覆盖两条路径：①mf 核显硬编的 NV12 输入 ②ffmpeg 兜底路的 --pre 预处理器。
+            try
+            {
+                SharpDX.Direct3D11.VideoContext1 _vc1 = null;
+                try { _vc1 = dev.ImmediateContext.QueryInterface<SharpDX.Direct3D11.VideoContext1>(); } catch { _vc1 = null; }
+                if (_vc1 == null) L("VP 色彩范围：没有 VideoContext1（需 Win10+）→ 保持默认");
+                else
+                {
+                    try
+                    {
+                        _vc1.VideoProcessorSetStreamColorSpace1(vproc, 0, SharpDX.DXGI.ColorSpaceType.RgbFullG22NoneP709);
+                        _vc1.VideoProcessorSetOutputColorSpace1(vproc, SharpDX.DXGI.ColorSpaceType.YcbcrStudioG22LeftP709);
+                        L("VP 色彩范围 = limited（YUV Studio 709）· 输入 RGB full sRGB");
+                    }
+                    finally { _vc1.Dispose(); }
+                }
+            }
+            catch (Exception exCs) { L("VP 色彩范围设置失败（继续默认）: " + exCs.Message); }
 
             // VP 输出：GPU 上的 NV12 渲染目标（Default 纹理内容会保留，
             // 桌面没变化时直接复用它回读，不必再为"重复帧"做一次 GPU 拷贝）

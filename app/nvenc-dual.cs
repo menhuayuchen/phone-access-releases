@@ -372,6 +372,32 @@ class NvEncSpike
                 };
                 vdev.CreateVideoProcessorEnumerator(ref cd, out venum);   // 每流一个（输出尺寸不同）
                 vdev.CreateVideoProcessor(venum, 0, out vproc);
+                // 2026-11-26【色彩范围修复 · 实测】：
+                // 不显式设置时，D3D11 VideoProcessor 把 RGB 转成 **full-range** YUV（Y=原值），
+                // 而 H.264/HEVC 解码端默认按 **limited（16~235）** 解释 → 双向对不上：
+                //   实测灰阶（手机截屏量我们的流）：64→56、128→130、192→205、224→242、240→255(裁白)。
+                //   正好等于 (Y-16)*255/219 —— 即"被当成 limited 又扩成 full"。
+                // 后果：白字/高光 ≥235 全部裁白（太阳盘过曝 4.4% vs Windows 截图 2.2%）、
+                //       中间调整体提亮 ~8%、暗部被压（64→56）——这才是"白字发黄/发糊"的根。
+                // 正解：显式声明 输入=RGB full sRGB(709)、输出=YUV Studio(limited) 709，
+                //       与流里没有 VUI 时的默认解释对齐（也无需手搓 NVENC VUI 偏移）。
+                try
+                {
+                    SharpDX.Direct3D11.VideoContext1 vc1 = null;
+                    try { vc1 = dev.ImmediateContext.QueryInterface<SharpDX.Direct3D11.VideoContext1>(); } catch { vc1 = null; }
+                    if (vc1 == null) Console.WriteLine("[s" + idx + "] 没有 VideoContext1（需 Win10+）→ VP 色彩范围保持默认");
+                    else
+                    {
+                        try
+                        {
+                            vc1.VideoProcessorSetStreamColorSpace1(vproc, 0, SharpDX.DXGI.ColorSpaceType.RgbFullG22NoneP709);
+                            vc1.VideoProcessorSetOutputColorSpace1(vproc, SharpDX.DXGI.ColorSpaceType.YcbcrStudioG22LeftP709);
+                            Console.WriteLine("[s" + idx + "] VP 色彩范围 = limited（YUV Studio 709）· 输入 RGB full sRGB");
+                        }
+                        finally { vc1.Dispose(); }
+                    }
+                }
+                catch (Exception exCs) { Console.WriteLine("[s" + idx + "] VP 色彩范围设置失败（继续默认）: " + exCs.Message); }
                 // 2026-11-19：保比例居中裁剪（源矩形），由服务端按客户端屏幕比例算好传进来。
                 // 注意：**必须在 VideoProcessorBlt 之前**设置；SetStreamSourceRect 的 rect 是"右下开区间"。
                 if (cropW > 0 && cropH > 0)
