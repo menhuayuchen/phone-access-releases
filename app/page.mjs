@@ -92,14 +92,16 @@ select { background:#24262b; color:#c9ccd1; border:1px solid #33363d; border-rad
 body.mini #paTop, body.mini #paDock, body.mini #paHandle, body.mini #paSheet,
 body.mini #srcSheet, body.mini #zoomPop, body.mini #kbbar, body.mini #hint,
 body.mini #blk, body.mini #note, body.mini #viewReset, body.mini #loadOv,
-body.mini .paRing, body.mini .cursorDot,
+body.mini .paRing,
 /* 2026-11-19（用户现场：小窗里"加减重置"那排还在）：#zoomCtl 是**动态创建**的浮条，
    原来没列进这份手写清单 → 小窗模式照样显示、还把画面挡住。这里补上，连实验浮层一起隐藏。 */
-body.mini #zoomCtl, body.mini #expCursor, body.mini #expOcrBadge, body.mini #expTextLayer,
+body.mini #zoomCtl, body.mini #expOcrBadge, body.mini #expTextLayer,
 body.mini #paBtns { display:none !important; }
-/* 兜底（这才是根治）：小窗模式只留画面 #stage 与触摸层 #overlay，其它**顶层 UI 一律隐藏**。
-   以后再加浮条/徽标也不用记得改这份清单 —— 漏隐藏这种事不应该靠"记得"。 */
-body.mini > div:not(#stage):not(#overlay) { display:none !important; }
+/* 2026-11-26【小窗模式的光标】：原清单把 #expCursor 和 .cursorDot(#dot) 也藏了 ——
+   但**光标不是 UI，是指针反馈**：小窗里藏掉真光标/黄点，再叠上"物理指针时保留本机光标"，
+   就变成"用鼠标完全看不到指针"。所以小窗只隐藏浮条/面板，三种光标照常工作。 */
+/* 兜底（这才是根治）：小窗模式只留画面 #stage、触摸层 #overlay 与三种光标层，其它顶层 UI 一律隐藏。 */
+body.mini > div:not(#stage):not(#overlay):not(#expCursor):not(#dot):not(#mcur) { display:none !important; }
 body.mini { background:#000; }
 body.mini #stage { position:fixed; inset:0; flex:none; }
 #overlay { position:absolute; inset:0; z-index:5; touch-action:none; }
@@ -727,7 +729,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-25.01';
+  const PA_PAGE_VER = '2026-11-26.02';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -2001,6 +2003,24 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown
       || (Number(body.width) && _wNow && Number(body.width) !== _wNow);
     if (_willSwitch && typeof setNote === 'function') setNote('正在切换画质…（画面会停 1 秒左右）', 2600);
   } catch (e) { }
+
+  // 2026-11-26【自动收敛 · 上报本机面板刷新率】：服务端自动升档（[auto-up]）原来只看"上屏帧率/丢帧/空档"
+  // 和原生播放器才有的 decPix，网页端从来没报过设备能力，于是能把 2K 档一路升到 120fps（=491 Mpix/s），
+  // 而手机面板只有 90Hz —— 多出来的帧既显示不了、又白吃码率和电。
+  // 这里把 __devCap.hz（页面自己用 rAF 实测的刷新率）随改档请求发给服务端，服务端**只在自动升档**时用它
+  // 夹"标准档"，手动档完全不受影响（用户选了 120 就还是 120，符合"手动档不被强制改"的宗旨）。
+  try {
+    var _hzDev = Number((window.__devCap && window.__devCap.hz) || 0);
+    // 只认"标准面板档"，并把实测值吸附到最近一档（±12% 内）；tick 在负载下会抖出 232Hz 这种怪值，
+    // 直接把怪值发给服务端会让"标准档"判定失真 —— 宁可这次不报，也不报错数。
+    var _STD_HZ = [30, 60, 90, 120, 144, 165, 240];
+    var _hzSnap = 0;
+    for (var _hi = 0; _hi < _STD_HZ.length; _hi++) {
+      var _hs = _STD_HZ[_hi];
+      if (_hzDev >= 30 && Math.abs(_hzDev - _hs) / _hs < 0.12) _hzSnap = _hs;
+    }
+    if (_hzSnap > 0) body.maxFps = _hzSnap;
+  } catch (eHz) { }
 
   var rj = null;
   try { rj = await (await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json(); } catch (e) { }
@@ -5205,12 +5225,23 @@ function updateWsHud() {
     // 2026-11-17：统一口径「模式/编码 · 分辨率 · 帧率 · 码率」，手机端换行也不丢字段
     // 2026-11-21（HUD 修正）：WS 没有"直连/中继"（那是 WebRTC 的 ICE 用词），这里写编码事实：
     // nvenc 零拷贝 / mf 核显硬编 / 纯 ffmpeg 不写后缀。
-    const _encTag = window.__paNativeEncoder ? ' 零拷贝' : (window.__paWsBackend ? ' 核显硬编' : '');
+    // 2026-11-25【显示 bug 修】：原来用 __paWsBackend（= wsHevc 能力位）当后端名，
+    // 于是"wsHevc=1 但实际跑 ffmpeg"的机器（客户 RTX 3070 Ti、无核显）会被显示成"核显硬编"。
+    // 必须用**实际在用的后端** __paEncBackend（nvenc / mf / ffmpeg）。
+    const _encTag = window.__paNativeEncoder ? ' 零拷贝'
+      : (window.__paEncBackend === 'mf' ? ' 核显硬编'
+        : (window.__paEncBackend === 'ffmpeg' ? ' 通用编码' : ''));
     const _parts = [];
     _parts.push(_codecTag + _encTag + ((h264.stream === 2) ? ' 流2' : ''));
     _parts.push(w && h ? (w + '×' + h) : '连接中');
     _parts.push(fps > 0.05 ? (Math.round(fps) + 'fps') : '…');
     if (mbps > 0) _parts.push(mbps.toFixed(1) + 'M');
+    // 2026-11-26【HUD：链路延迟】只补这一个字段，**不动其它 HUD**（流畅 / 低频 早就有，口径相同：
+    // 「 · 32ms」= /health 往返中位数，含服务端处理，见 rttMs 的注释）。
+    // 背景：WS 高清 HUD 原来只有 分辨率/帧率/码率，用户没法判断"卡"是网络还是编码（对标 UU 的 9ms 面板）。
+    // 约束（用户要求）：①只在有值（>0）时追加，不出现 "undefinedms" / "0ms"；②只追加一个短 token，
+    // 不换行、不重复、不加新字段名；③#stat（模式标签）一个字都不改，避免出现"两套数值打架"的老问题。
+    if (rttMs > 0) _parts.push(rttMs + 'ms');
     hud.textContent = _parts.join(' · ');
   } catch (e) { }
 }
@@ -13615,6 +13646,10 @@ bindImg(img);
       }
     }
     function show(on) {
+      // 2026-11-26【C】：有物理指针（电脑浏览器 / 外接鼠标）→ 不画远程光标，只留本机光标
+      try {
+        if (on && (IS_DESKTOP || document.body.classList.contains('ext-mouse'))) on = false;
+      } catch (e0) { }
       if (st.shown === on) return;
       st.shown = on;
       el.style.display = on ? 'block' : 'none';
@@ -14116,8 +14151,15 @@ bindImg(img);
       if (IS_DESKTOP) { game = false; }        // 游戏模式仍禁用（pointer lock 会藏光标 + 错坐标）
       var outside = false;
       try { outside = document.body.classList.contains('outside-stage'); } catch (e2) { }
-      // 桌面：画面内一律不让系统光标露脸（画面里由我们画）；手机：按 real/game 决定
-      var pageOwnsCursor = IS_DESKTOP ? !outside : ((real || game) && !outside);
+      // 2026-11-26【用户定案 C】：**有物理指针就别藏它**。
+      // 电脑浏览器、或手机上接了外接鼠标（body.ext-mouse）→ 本机光标即时跟手，保留它；
+      // 同时不再画远程光标（否则两个光标，且远程那个滞后 = 点不准）。
+      // 纯触摸（手机/平板没必要藏——触摸本来就没有箭头）才画远程真光标。
+      var extMouse = false;
+      try { extMouse = document.body.classList.contains('ext-mouse'); } catch (e3) { }
+      var physical = IS_DESKTOP || extMouse;
+      try { document.body.classList.toggle('pa-physical', physical); } catch (e4) { }
+      var pageOwnsCursor = physical ? false : ((real || game) && !outside);
       document.documentElement.classList.toggle('pa-hidecursor', pageOwnsCursor);
       document.documentElement.classList.toggle('gm-on', game);
       document.body.classList.toggle('gm-on', game);
@@ -14129,6 +14171,19 @@ bindImg(img);
     } catch (e) { }
   }
   window.__paApplyCursorUI = applyCursorUI;
+  // 2026-11-26【C】：接上外接鼠标/拔掉时，body.ext-mouse 是别处加的类 —— 这里监听它变化再重算一次，
+  // 否则"物理指针 → 保留本机光标"要等到别的时机才生效（用户会觉得"还是老样子"）。
+  try {
+    var _lastExtMouse = document.body.classList.contains('ext-mouse');
+    new MutationObserver(function () {
+      try {
+        var now = document.body.classList.contains('ext-mouse');
+        if (now === _lastExtMouse) return;
+        _lastExtMouse = now;
+        applyCursorUI();
+      } catch (e) { }
+    }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  } catch (e) { }
   function expApplyMode(m) {
     var real = (m === 'real');
     if (window.__paExp) { window.__paExp.mode = m; window.__paExp.real = real; }
@@ -14166,7 +14221,17 @@ bindImg(img);
       // real 模式下黄点的形状/大小/颜色没意义：置灰并禁点（CSS 跟着 body class 自动生效，不用重开面板）
       + ' body.expNoDot #p13nShapes, body.expNoDot #p13nImgRow, body.expNoDot #p13nSize, body.expNoDot #p13nColors { opacity:.3; pointer-events:none; }'
       // 2026-11-23【用户要求】：鼠标移到 UI 上时，一切"隐藏光标"的规则都被这一条压掉（放在最后 = 同优先级里最后生效）
-      + ' body.outside-stage, body.outside-stage *, body.outside-stage #overlay, body.outside-stage #stage, body.outside-stage canvas { cursor: auto !important; }';
+      + ' body.outside-stage, body.outside-stage *, body.outside-stage #overlay, body.outside-stage #stage, body.outside-stage canvas { cursor: auto !important; }'
+      // 2026-11-26【C】：有物理指针时，任何"隐藏光标"的规则都不生效。
+      // ⚠ 必须写足 specificity：body.mouse-real:not(.pa-desktop) #vid 是 (1,2,1)，
+      //   只写 body.pa-physical #vid (1,1,1) 会被它压过去（手机上接了外接鼠标就还是看不见光标）。
+      //   这里对成 (1,2,1) 并放在最后（同优先级 → 后者生效）。
+      + ' body.pa-physical.mouse-real #overlay, body.pa-physical.mouse-real #vid,'
+      + ' body.pa-physical.mouse-real #stage, body.pa-physical.mouse-real canvas,'
+      + ' body.pa-physical #overlay, body.pa-physical #vid, body.pa-physical #stage,'
+      + ' body.pa-physical canvas, body.pa-physical, body.pa-physical * { cursor: auto !important; }'
+      // 物理指针时也别再画我们那三个光标（避免"两个光标"）
+      + ' body.pa-physical #expCursor, body.pa-physical #dot, body.pa-physical #mcur { display: none !important; }';
     document.head.appendChild(css);
     expApplyMode(expMode());
     try { applyCursorUI(); } catch (e) { }
@@ -14864,7 +14929,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-25.01';
+export const PAGE_VER = '2026-11-26.02';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
