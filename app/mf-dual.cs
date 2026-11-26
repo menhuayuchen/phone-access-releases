@@ -1560,6 +1560,11 @@ float4 ps_main(VToP i) : SV_Target
     // 分段计时进 tg[]：0=CopyResource 1=Map 2=memcpy 3=Unmap，便于定位驱动慢在哪一步
     private static long[] tg = new long[4];
     private static readonly Stopwatch TgSw = Stopwatch.StartNew();
+    // 2026-11-26【运动探针 · 与 nvenc-dual 同口径】：每 15 帧在 NV12 亮面上按 16 像素抽样算帧差（≈1.6 万点），
+    // 打到 stderr `[motion] 0.0012` 给服务端做"自动档按内容调帧率"。这里本来就要 Map 回读，额外成本≈0。
+    private static int mTick;
+    private static long mLastPrintAt;
+    private static byte[] mPrev;
 
     private static void StageCopy(int slot)
     {
@@ -1601,6 +1606,30 @@ float4 ps_main(VToP i) : SV_Target
                     RtlMoveMemory(IntPtr.Add(cd, y * outW), IntPtr.Add(cs, y * box.RowPitch), new IntPtr(outW));
                 copied = ySize + ySize / 2;
             }
+            // 2026-11-26【运动探针】在已经 Map 好的亮面上抽样算帧差（额外成本≈0，每 15 帧一次）
+            try
+            {
+                if ((++mTick % 15) == 0 && outW > 16 && outH > 16)
+                {
+                    int cols = outW / 16 + 1, rows = outH / 16 + 1;
+                    if (mPrev == null || mPrev.Length != cols * rows) mPrev = new byte[cols * rows];
+                    int k = 0; long sum = 0;
+                    for (int yy = 0; yy < outH; yy += 16)
+                    {
+                        IntPtr row = IntPtr.Add(p, yy * box.RowPitch);
+                        for (int xx = 0; xx < outW; xx += 16)
+                        {
+                            byte v = System.Runtime.InteropServices.Marshal.ReadByte(row, xx);
+                            sum += Math.Abs(v - mPrev[k]);
+                            mPrev[k++] = v;
+                        }
+                    }
+                    double score = k > 0 ? (sum / (double)k) / 255.0 : 0;
+                    long tNow = Environment.TickCount;
+                    if (tNow - mLastPrintAt >= 500) { mLastPrintAt = tNow; Console.Error.WriteLine("[motion] " + score.ToString("F4")); }
+                }
+            }
+            catch { }
         }
         finally
         {

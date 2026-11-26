@@ -2489,7 +2489,9 @@ setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
 function h264AutoFpsTick() {
   try {
     if (!H264_MODE_AUTO) { h264.autoFpsCap = 0; return; }
-    if (!h264.proc || !h264.proc.__native || h264.proc.__mf) return;
+    // 2026-11-26：mf 后端现在也有运动探针（mf-dual 在回读 NV12 时顺手抽样算帧差），所以两者都允许。
+    // ffmpeg 兜底路没有探针（只在 SDR 兜底时用），那边不参与自动降帧。
+    if (!h264.proc || !h264.proc.__native) return;
     if (!h264.motionAt || (Date.now() - h264.motionAt) > 3000) return;
     const score = Number(h264.motionScore) || 0;
     if (score > 0.03) {
