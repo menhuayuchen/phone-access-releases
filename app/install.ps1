@@ -1630,7 +1630,21 @@ try {
             $oldCfg | Add-Member -NotePropertyName $k -NotePropertyValue $defProp.Value -Force
             [void]$changed.Add('同步:' + $k)
           }
-          if ($changed.Count -gt 0) {
+          # 2026-11-27【F27 旧默认值迁移】：1.0.27 的某个发布包把 screen.h264.nativeEncoder 写成了 false，
+          # 而升级只补"顶层缺键" -> 老客户一直保留 false，跑 ffmpeg 兜底（<=1600 宽、CPU 回读）。
+          # 客户真机（RTX 3070 Ti）实测：日志里 NVENC 探针全绿，配置却是 false，3070 Ti 白跑。
+          # 这里做**一次性**迁移：真正手动关过的人写 screen.h264.nativeForceOff=true 就不会被改。
+          try {
+            $h264Old = $oldCfg.screen.h264
+            if ($null -ne $h264Old) {
+              $nm = [string]$h264Old._nativeMigrated28
+              if ($h264Old.nativeEncoder -ne $true -and $h264Old.nativeForceOff -ne $true -and $nm -ne '1.0.28') {
+                $h264Old | Add-Member -NotePropertyName 'nativeEncoder' -NotePropertyValue $true -Force
+                $h264Old | Add-Member -NotePropertyName '_nativeMigrated28' -NotePropertyValue '1.0.28' -Force
+                [void]$changed.Add('迁移:nativeEncoder=false→true（旧默认值）')
+              }
+            }
+          } catch { }          if ($changed.Count -gt 0) {
             [System.IO.File]::WriteAllText($cfgDst, ($oldCfg | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
             Write-Ok ('已更新 product.config.json：' + ($changed -join '、') + '（版本号/更新源/套餐来自新版本；端口和开关等客户设置未动）')
           }

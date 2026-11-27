@@ -1,4 +1,4 @@
-﻿import { PAGE, PAGE_VER } from './page.mjs';
+import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
@@ -3473,7 +3473,24 @@ function h264NativeWanted() {
   // → ffmpeg 的 CPU hwdownload+scale 那条路"——用户体感就是"ff 下延迟和跟手明显不如 nvenc"。
   if (H264_ENCODER !== 'nvenc') return false;
   if (!fileExists(NATIVE_ENC_EXE)) return false;
-  try { if (!(cfgH264 && cfgH264.nativeEncoder === true)) return false; } catch { return false; }
+  // 2026-11-27【F27 旧默认值迁移·真机事故】客户诊断包（RTX 3070 Ti / 1.0.28）：
+  //   product.config.json 里 `nativeEncoder: false`（1.0.27 某个发布包写成 false，升级又保留客户配置）
+  //   → 一直走 ffmpeg 兜底（≤1600 宽、CPU 回读），而日志里 `[probe] NVENC 可用`、`零拷贝=可用` 全绿。
+  // 处理：配置为 false 但硬件探针确认 NVENC 可用时，**运行期按启用处理**（不改客户配置）；
+  // 真要强制关闭的机器写 `screen.h264.nativeForceOff: true`。
+  try {
+    if (!(cfgH264 && cfgH264.nativeEncoder === true)) {
+      if (!(cfgH264 && cfgH264.nativeForceOff === true) && H264_ENCODER === 'nvenc') {
+        if (!h264.__nativeCfgNote) {
+          h264.__nativeCfgNote = 1;
+          try { console.log('h264: [native] 配置 nativeEncoder=false（旧版本默认值），但硬件探针 NVENC 可用 → 本次按启用处理（不改配置）'); } catch { }
+        }
+        h264.nativeWhy = '配置 nativeEncoder=false（旧版本遗留）→ 已按硬件探针自动启用';
+        return true;
+      }
+      return false;
+    }
+  } catch { return false; }
   // 2026-11-21：桌面不在 NVIDIA 卡上 → NVENC 物理上编不了（真机 2026-11-20：混合模式下
   // OpenEncodeSessionEx 全版本失败 → 100% 黑屏）。探测没跑过/失败时不拦，按老路试一次。
   try {
