@@ -694,7 +694,7 @@ function Invoke-RobocopyCopy {
       # 2026-11-21（升级安全加固）：下面这些都是**每台机器自己的运行状态**。
       # 以前靠"打包时恰好没带上"来保护，等于靠运气；现在显式排除 ——
       # 哪怕哪天有人把生产目录里的它们打进包，升级也不会覆盖客户机上已有的那份。
-      'device-profiles.json', 'h264-quality.state.json', 'product.config.local.json', 'mode-pins.json',   // 2026-11-27【F46】：服务端记住的『固定选择』（按设备指纹），升级不能丢
+      'device-profiles.json', 'h264-quality.state.json', 'product.config.local.json', 'mode-pins.json',
       '*.bak', '*.bak-*'
   )
   # 改动（真实安装测试暴露的严重 bug）：原来这里写的是目录**名字**，靠 robocopy /XD 匹配。
