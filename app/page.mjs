@@ -927,7 +927,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-27.05';
+  const PA_PAGE_VER = '2026-11-27.06';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -12501,6 +12501,30 @@ bindImg(img);
     const sendBtn = box.querySelector('#cbSend');
     if (!ta) return;
     const setMsg = (t, c) => { if (msg) { msg.textContent = t; msg.style.color = c || '#868c96'; } };
+    /* 2026-11-27（用户要求「剪贴板同步只在 App 里做，按钮放在这个剪贴板栏里」）：
+       自动同步开关。只有壳提供了 setClipboard 能力时才显示 —— 浏览器里没有桥，
+       老版 APK 也没有这个方法，所以这两种情况这一行都不出现（不会出现"按了没反应"）。 */
+    try {
+      const syncRow = box.querySelector('#cbSyncRow');
+      const syncCb = box.querySelector('#cbSync');
+      const syncMsg = box.querySelector('#cbSyncMsg');
+      const api = window.__paClipSync;
+      if (syncRow && syncCb && api && api.supported()) {
+        syncRow.style.display = 'flex';
+        syncCb.checked = !!api.on();
+        const paintSync = () => {
+          if (!syncMsg) return;
+          syncMsg.textContent = syncCb.checked
+            ? '已打开：开着 App 时每 4 秒对一次；关掉 App / 切后台就停，不会在后台读剪贴板。'
+            : '关着：只有上面的手动「读取 / 发送」会碰剪贴板。';
+        };
+        paintSync();
+        syncCb.addEventListener('change', () => {
+          try { api.set(!!syncCb.checked); } catch (e0) { }
+          paintSync();
+        });
+      }
+    } catch (eSync) { }
     if (readBtn) readBtn.addEventListener('click', async () => {
       readBtn.disabled = true; setMsg('读取中…', '#868c96');
       let j = null;
@@ -13962,6 +13986,16 @@ bindImg(img);
     body += setSection('剪贴板（手机 ↔ 电脑）',
       '<div style="color:#868c96;font-size:12px;margin-bottom:8px">'
       + '把手机上的文字发到电脑，或在手机上读取电脑剪贴板（验证码、链接、命令最常用）。</div>'
+      // 2026-11-27（用户要求）：自动同步「只在 App 里做」。浏览器没有 paAppBridge，
+      // 这一行默认 display:none，由 clipboardBind 在检测到新版桥之后才显示 ——
+      // 老版 APK 没有 setClipboard 方法，也不会出现（避免按了没反应）。
+      + '<label id="cbSyncRow" style="display:none;align-items:flex-start;gap:9px;margin:0 0 10px;padding:9px 11px;'
+      + 'border-radius:10px;background:rgba(var(--accent-rgb),.08);border:1px solid rgba(var(--accent-rgb),.28);cursor:pointer">'
+      + '<input type="checkbox" id="cbSync" style="margin-top:2px;width:16px;height:16px;flex:0 0 auto">'
+      + '<span style="flex:1;min-width:0"><b style="color:#c9ccd1;font-size:12.5px">自动同步（App 专用）</b><br>'
+      + '<span style="color:#868c96;font-size:11.5px;line-height:1.6">打开后：手机上复制 → 电脑可以直接粘贴；'
+      + '电脑上复制 → 手机剪贴板自动换成它。<b style="color:#ffb454">默认关</b>，只在你开着 App 时工作。</span></span>'
+      + '</label>'
       + '<textarea id="cbText" placeholder="在这里输入或粘贴文字…" style="width:100%;min-height:86px;box-sizing:border-box;'
       + 'background:#0f1014;color:#e8eaee;border:1px solid #262932;border-radius:9px;padding:9px 11px;'
       + 'font:13px/1.5 ui-monospace,Consolas,monospace;resize:vertical"></textarea>'
@@ -13971,6 +14005,7 @@ bindImg(img);
       + '<button id="cbSend" style="background:#2f6feb;color:#fff;border:0;border-radius:9px;'
       + 'padding:8px 15px;font-size:12.5px;cursor:pointer">发送到电脑</button>'
       + '<span id="cbMsg" style="font-size:12px;color:#868c96"></span></div>'
+      + '<div id="cbSyncMsg" style="color:#6b7078;font-size:11px;margin-top:6px;line-height:1.6"></div>'
       + '<div style="color:#5c6169;font-size:11px;margin-top:8px;line-height:1.6">'
       + '上限 64KB；写入后电脑上 Ctrl+V 就能用。剪贴板内容会经过你自己的 Tailscale 网络，不经过第三方。</div>');
 
@@ -16084,6 +16119,58 @@ bindImg(img);
         setTimeout(paintTabs, 40);
       });
     }
+    /* ===== 剪贴板自动同步（2026-11-27，用户要求「只在 App 里做」）=================
+       分工：页面负责 HTTP（它手里有 KEY，也替 WebView 处理过证书），壳负责剪贴板本身
+       （浏览器里读写手机剪贴板都要用户手势，做不到自动）。
+       协议：
+         · 壳检测到手机剪贴板变了 → evaluateJavascript 调 window.paClipPush(文本) → 这里 POST /clipboard
+         · 壳每 4 秒（仅前台 + 开关打开）调 window.paClipPull() → 这里 GET /clipboard，
+           发现变了就交给壳 window.paAppBridge.setClipboard(文本) 写进手机剪贴板
+       开关只在「设置 → 功能 → 剪贴板」里出现，且只在壳提供 setClipboard 时显示。
+       ⚠ 没有 bridge（浏览器）时这里整套是空转，不发任何请求。 */
+    var clipBridgeOk = !!(window.paAppBridge && typeof window.paAppBridge.setClipboard === 'function');
+    var clipSyncOn = false;
+    try { clipSyncOn = !!(clipBridgeOk && localStorage.getItem('pa.clipSync') === '1'); } catch (ec0) { }
+    var clipLastSeen = '';
+    function clipApply(on) {
+      clipSyncOn = !!(on && clipBridgeOk);
+      try { localStorage.setItem('pa.clipSync', clipSyncOn ? '1' : '0'); } catch (ec1) { }
+      try { if (window.paAppBridge && window.paAppBridge.clipSync) window.paAppBridge.clipSync(clipSyncOn); } catch (ec2) { }
+      if (clipSyncOn) setTimeout(function () { try { window.paClipPull(); } catch (ec3) { } }, 600);
+    }
+    window.__paClipSync = {
+      on: function () { return clipSyncOn; },
+      set: clipApply,
+      supported: function () { return clipBridgeOk; }
+    };
+    window.paClipPush = function (text) {
+      if (!clipSyncOn) return;
+      var t = String(text == null ? '' : text);
+      if (!t) return;
+      try {
+        fetch('/clipboard', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: t })
+        }).catch(function () { });
+      } catch (ec4) { }
+    };
+    window.paClipPull = function () {
+      if (!clipSyncOn || !clipBridgeOk) return;
+      try {
+        fetch('/clipboard?_=' + Date.now(), { cache: 'no-store' })
+          .then(function (r) { return r.json(); })
+          .then(function (j) {
+            if (!j || !j.ok) return;
+            var t = String(j.text || '');
+            if (!t || t === clipLastSeen) return;
+            clipLastSeen = t;
+            try { window.paAppBridge.setClipboard(t); } catch (ec5) { }
+          })
+          .catch(function () { });
+      } catch (ec6) { }
+    };
+    // 上次开着同步、这次进来要接着生效 → 告诉壳重新开始监听与轮询
+    if (clipSyncOn) { try { if (window.paAppBridge.clipSync) window.paAppBridge.clipSync(true); } catch (ec7) { } }
   } catch (e) { }
 })();
 </script>
@@ -16091,7 +16178,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-27.05';
+export const PAGE_VER = '2026-11-27.06';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

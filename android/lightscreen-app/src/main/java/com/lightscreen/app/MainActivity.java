@@ -125,6 +125,19 @@ public class MainActivity extends Activity {
     private int fResW, fResH;
 
     private WebView web;
+
+    /* ===== 2026-11-27：剪贴板自动同步（只在 App 里做；开关在页面的「剪贴板」栏里）=====
+       分工：壳负责读写手机剪贴板（浏览器里这两件事都要用户手势，做不到自动），
+       页面负责 HTTP（它手里有访问密钥，也替 WebView 处理过证书）。
+       页面 → 壳：paAppBridge.clipSync(on) / paAppBridge.setClipboard(text)
+       壳 → 页面：evaluateJavascript 调 window.paClipPush(text) / window.paClipPull() */
+    private android.content.ClipboardManager clipMgr;
+    private android.content.ClipboardManager.OnPrimaryClipChangedListener clipListener;
+    private final android.os.Handler clipHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean clipSyncWanted = false;   // 用户在页面上把开关打开了
+    private boolean clipPolling = false;
+    private String clipLastSet = "";          // 刚由电脑写进手机的文本（防止回声又发回电脑）
+    private long clipLastSetAt = 0L;
     private FrameLayout root;
 
     /** https 尝试失败后要回落到的 http 地址（只回落一次） */
@@ -638,9 +651,139 @@ public class MainActivity extends Activity {
      *
      * 注意：@JavascriptInterface 的方法在**后台线程**被调用，碰 UI 必须切回主线程。
      */
+    // ---- 2026-11-27：剪贴板自动同步的壳侧实现 -------------------------------
+    /** 页面开关落地：打开就挂监听 + 起 4 秒轮询，关掉就全部摘掉。 */
+    private void setClipSyncEnabled(boolean on) {
+        clipSyncWanted = on;
+        if (on) startClipSync();
+        else stopClipSync();
+    }
+
+    private void startClipSync() {
+        try {
+            if (clipMgr == null) clipMgr = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipListener == null) {
+                clipListener = new android.content.ClipboardManager.OnPrimaryClipChangedListener() {
+                    @Override public void onPrimaryClipChanged() { onPhoneClipboardChanged(); }
+                };
+            }
+            try { clipMgr.removePrimaryClipChangedListener(clipListener); } catch (Throwable ignored) { }
+            clipMgr.addPrimaryClipChangedListener(clipListener);
+            startClipPolling();
+        } catch (Throwable ignored) { }
+    }
+
+    private void stopClipSync() {
+        try {
+            if (clipMgr != null && clipListener != null) clipMgr.removePrimaryClipChangedListener(clipListener);
+        } catch (Throwable ignored) { }
+        stopClipPolling();
+    }
+
+    private void startClipPolling() {
+        if (clipPolling) return;
+        clipPolling = true;
+        clipHandler.postDelayed(clipPollTick, 4000);
+    }
+
+    private void stopClipPolling() {
+        clipPolling = false;
+        try { clipHandler.removeCallbacks(clipPollTick); } catch (Throwable ignored) { }
+    }
+
+    /** 每 4 秒让页面去问一次电脑剪贴板（只在 App 前台 + 开关打开时跑）。 */
+    private final Runnable clipPollTick = new Runnable() {
+        @Override public void run() {
+            if (!clipPolling || !clipSyncWanted) return;
+            try { if (web != null) web.evaluateJavascript("(window.paClipPull&&window.paClipPull())", null); } catch (Throwable ignored) { }
+            clipHandler.postDelayed(this, 4000);
+        }
+    };
+
+    /** 手机剪贴板变了 → 交给页面发到电脑。 */
+    private void onPhoneClipboardChanged() {
+        if (!clipSyncWanted) return;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (clipMgr == null) return;
+                    android.content.ClipData clip = clipMgr.getPrimaryClip();
+                    if (clip == null || clip.getItemCount() <= 0) return;
+                    CharSequence cs = clip.getItemAt(0).coerceToText(MainActivity.this);
+                    if (cs == null) return;
+                    String t = cs.toString();
+                    if (t == null || t.length() == 0) return;
+                    if (t.length() > 60000) return;   // 与服务端 64KB 上限对齐，超长的直接不发
+                    // 防回声：刚由电脑写进来的文本，监听器也会触发一次，不要立刻又发回电脑
+                    if (t.equals(clipLastSet) && (System.currentTimeMillis() - clipLastSetAt) < 8000L) return;
+                    if (web != null) {
+                        web.evaluateJavascript("(window.paClipPush&&window.paClipPush(" + jsString(t) + "))", null);
+                    }
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    /** 电脑 → 手机：写进系统剪贴板，并记下来防止回声。 */
+    private void writePhoneClipboard(String text) {
+        try {
+            if (clipMgr == null) clipMgr = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            clipLastSet = text == null ? "" : text;
+            clipLastSetAt = System.currentTimeMillis();
+            clipMgr.setPrimaryClip(android.content.ClipData.newPlainText("轻屏", clipLastSet));
+        } catch (Throwable ignored) { }
+    }
+
+    /** 把任意文本转成安全的 JS 字符串字面量（evaluateJavascript 里用）。 */
+    private static String jsString(String s) {
+        if (s == null) return "''";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        sb.append('\'');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\': sb.append("\\\\"); break;
+                case '\'': sb.append("\\'"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\u2028': sb.append("\\u2028"); break;
+                case '\u2029': sb.append("\\u2029"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        sb.append('\'');
+        return sb.toString();
+    }
+
     private class AppBridge {
+
         @android.webkit.JavascriptInterface
         public String version() { return APP_VER; }
+
+        /**
+         * 2026-11-27：剪贴板自动同步的总开关（页面「设置 → 功能 → 剪贴板」里的勾选框调这里）。
+         * 关掉就立刻摘掉监听、停掉轮询，不在后台偷读剪贴板。
+         */
+        @android.webkit.JavascriptInterface
+        public void clipSync(final boolean on) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { setClipSyncEnabled(on); }
+            });
+        }
+
+        /**
+         * 2026-11-27：电脑剪贴板 → 手机剪贴板。页面拿到文本后交过来，
+         * 由壳写进系统剪贴板（浏览器做不到不需要手势的写入）。
+         */
+        @android.webkit.JavascriptInterface
+        public void setClipboard(final String text) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { writePhoneClipboard(text); }
+            });
+        }
 
         /**
          * 2026-11-21：页面「键盘」按钮主动要求弹软键盘。
@@ -2406,6 +2549,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 2026-11-27：剪贴板同步开着的话，回到前台重新挂监听 + 起轮询（后台时不读剪贴板）
+        try { if (clipSyncWanted) startClipSync(); } catch (Throwable ignored) { }
         // 2026-11-14：用户点图标/切换回 App 时，小窗自动关掉、画面回到 App 内（不用手动再点一次小窗）
         if (inFloat) { try { exitCompatFloat(); } catch (Throwable ignored) { } }
         requestImmersive();
@@ -2471,6 +2616,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         stopKeepAlive();       // 退到后台就不再空转帧回调（省电）
+        // 2026-11-27：退后台立刻停剪贴板监听与轮询（不动 clipSyncWanted，回前台自动恢复）
+        try { stopClipSync(); } catch (Throwable ignored) { }
         // v1.9：小窗模式下 Activity 退到后台是**故意的**（画面在悬浮窗里继续），
         // 这时绝不能 web.onPause()，否则 WebView 的定时器/渲染会被暂停，小窗就冻住了。
         if (!inFloat && web != null) web.onPause();
