@@ -1,4 +1,4 @@
-import { PAGE, PAGE_VER } from './page.mjs';
+﻿import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
@@ -2351,7 +2351,10 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       // 2026-11-21：**天花板分两种**（用户定的策略）：
       //   · 全自动档 → 视觉无损上限（bpp），避免"冲到 50M 再大跌 30% x2 → 17M"的来回横跳；
       //   · 手动档   → 完全按配置值（用户在设置里选的就是权威，不做任何暗改）。
-      const hardCeil = Math.max(3000, Number(H264_KBPS) || 0);
+      // 2026-11-27【F28】：全自动档的码率天花板不再取 H264_KBPS（它来自旧配置 kbps=6000 或旧手动档位）
+      // → 那会让全自动永远到不了 0.12bpp 该有的码率。自动档用产品上限（kbpsCap）+ abrAutoCeiling 决定；
+      // 手动档仍按配置值。
+      const hardCeil = H264_MODE_AUTO ? Math.max(3000, Number(kbpsCap) || 100000) : Math.max(3000, Number(H264_KBPS) || 0);
       const autoCeil = abrAutoCeiling();
       const ceiling = H264_MODE_AUTO ? Math.min(hardCeil, autoCeil) : hardCeil;
       try {
@@ -13715,11 +13718,26 @@ async function handler(req, res) {
         // 「要 2560 → 解不动 → 断 → 再要 2560」无限重连（用户现场）。
         // 用户显式选档（persist:true，设置面板）不受这条限制，那是人的决定。
         try {
+          // 2026-11-27【F28 一劳永逸：全自动档不继承"手动档的旧配置值"】
+          // 真机事故（客户诊断包）：config 里 width=1600/fps=30/kbps=6000 是 1.0.2x 时代留下的旧值，
+          // 升级只补顶层键 → 这些嵌套值永远不动 → 全自动档被"配置宽度 1600 / 配置码率 6M"永久压死。
+          // 正确口径：`screen.h264.width/fps/kbps` 是**手动档**的档位；全自动档的上限应该来自
+          // 设备能力（devProfCeiling）与产品上限（CAPTURE_W / kbpsCap），而不是旧配置。
+          // 想强行限死自动档宽度的机器写 `screen.h264.autoMaxWidth`。
           const cfgW = Number(cfgH264 && cfgH264.width) || 0;
-          if (cfgW > 0 && m.auto === true && m.persist !== true && Number(m.width) > cfgW) {
-            try { console.log('[devprof] 自动请求 ' + m.width + ' 超过配置宽度 ' + cfgW + ' → 压到配置宽度 client='
+          let _autoCeilW = cfgW;
+          if (cfgW > 0 && H264_MODE_AUTO) {
+            let _devW = 0;
+            try { const _p = _dpcid ? devProfCeiling(_dpcid) : null; if (_p && Number(_p.w) > 0) _devW = Number(_p.w); } catch { }
+            const _hardCap = Number(cfgH264 && cfgH264.autoMaxWidth) > 0
+              ? Math.min(Number(CAPTURE_W) || 2560, Number(cfgH264.autoMaxWidth))
+              : (Number(CAPTURE_W) || 2560);
+            _autoCeilW = Math.min(_hardCap, Math.max(cfgW, _devW || 0));
+          }
+          if (cfgW > 0 && m.auto === true && m.persist !== true && Number(m.width) > _autoCeilW) {
+            try { console.log('[devprof] 自动请求 ' + m.width + ' 超过自动档上限 ' + _autoCeilW + ' → 压到该上限 client='
               + String(_dpcid).slice(0, 24)); } catch { }
-            m.width = cfgW;
+            m.width = _autoCeilW;
             // 宽度压到配置线时，帧率也放回配置的帧率：设备档案里的 cap.fps 可能是旧的 60，
             // 而这块屏是 90Hz、配置也是 90 —— 不一起放回就会白丢 30fps。
             try {
