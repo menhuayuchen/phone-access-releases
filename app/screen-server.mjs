@@ -855,6 +855,27 @@ function deviceApplyCaps() {
 // 一个上限，P0-1 的自动起步档会用它（只降不升），于是下一次直接落在低一档，不再反复重连。
 // 规则（保守）：连续 2 次"有会话但 8 秒没帧"才降一档；稳定 120 秒没新失败才升回一档。
 const DEVPROF_FILE = join(HERE, 'device-profiles.json');
+// 2026-11-27【F46 固定选择·服务端记忆】：页面把「固定」存在 localStorage，但 App 换了入口 URL（http/https 不同源）
+// 或清过缓存时就读不到 —— 用户感受就是"固定这个选择不总是生效"。这里按**设备指纹**（UA+屏幕+DPR 的哈希）
+// 在服务端记一份：换入口、清缓存、换浏览器都能恢复。
+const MODE_PIN_FILE = join(HERE, 'mode-pins.json');
+let MODE_PINS = {};
+let __modePinsLoaded = false;
+function modePinsLoad() {
+  if (__modePinsLoaded) return;
+  __modePinsLoaded = true;
+  try {
+    const o = JSON.parse(String(readFileSync(MODE_PIN_FILE, 'utf8')).replace(/^\uFEFF/, ''));
+    if (o && o.pins && typeof o.pins === 'object') MODE_PINS = o.pins;
+  } catch { }
+}
+function modePinsSave() {
+  try {
+    const ks = Object.keys(MODE_PINS);
+    if (ks.length > 200) { ks.slice(0, ks.length - 200).forEach(function (k) { delete MODE_PINS[k]; }); }
+    writeFileSync(MODE_PIN_FILE, JSON.stringify({ v: 1, at: Date.now(), pins: MODE_PINS }), 'utf8');
+  } catch { }
+}
 const DEVPROF_FPS_STEPS = [120, 90, 60, 30];
 const DEVPROF_W_STEPS = [2560, 2368, 2048, 1920, 1600, 1280];
 let DEVPROF = {};
@@ -13217,6 +13238,7 @@ async function handler(req, res) {
       try { m = JSON.parse(b || '{}'); } catch { }
       // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
       const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+
       // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
       // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
       // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
@@ -13270,6 +13292,7 @@ async function handler(req, res) {
       try { m = JSON.parse(b || '{}'); } catch { }
       // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
       const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+
       // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
       // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
       // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
@@ -13584,6 +13607,15 @@ async function handler(req, res) {
           fps: (Number(cfgH264.fps) > 0 ? Number(cfgH264.fps) : H264_FPS),
           kbps: (Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : H264_KBPS)
         },
+        // 2026-11-27【F46】：这台设备（按指纹）固定过的组合；页面本地没固定时采纳它
+        pinMode: (function () {
+          try {
+            const _fp2 = String(url.searchParams.get("fp") || "").slice(0, 80);
+            if (!_fp2) return null;
+            modePinsLoad();
+            return MODE_PINS[_fp2] || null;
+          } catch { return null; }
+        })(),
         auto: H264_AUTO,
         // 2026-11-26：兜底编码把宽压到 1600 的事实（页面在设置面板里说清楚"你选 2560 为什么给 1600"）
         fallbackCap: H264_FB_CAP,
@@ -13618,6 +13650,7 @@ async function handler(req, res) {
       try { m = JSON.parse(b || '{}'); } catch { }
       // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
       const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+
       // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
       // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
       // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
@@ -13633,6 +13666,20 @@ async function handler(req, res) {
             h264.__dimLog = _dimTag;
             const _name = H264_MODE_AUTO ? "全自动" : (H264_AUTO_FPS ? "帧率自动" : (H264_AUTO_KBPS ? "码率自动" : "全手动"));
             try { console.log("h264: [mode] 维度标记 autoFps=" + (H264_AUTO_FPS ? 1 : 0) + " autoKbps=" + (H264_AUTO_KBPS ? 1 : 0) + " → " + _name); } catch { }
+          }
+        }
+      } catch { }
+      // 2026-11-27【F46】：按设备指纹记/清「固定选择」（必须在真正的画质请求入口、维度标记之后）
+      try {
+        const _fp = String((m && m.fp) || "").slice(0, 80);
+        if (_fp) {
+          modePinsLoad();
+          if (Number(m.pin) === 1) {
+            MODE_PINS[_fp] = { f: (H264_AUTO_FPS === true ? 1 : 0), k: (H264_AUTO_KBPS === true ? 1 : 0), fps: Number(m.fps) || 0, kbps: Number(m.kbps) || 0, at: Date.now() };
+            modePinsSave();
+          } else if (Number(m.pin) === 0 && MODE_PINS[_fp]) {
+            delete MODE_PINS[_fp];
+            modePinsSave();
           }
         }
       } catch { }
@@ -13980,7 +14027,8 @@ async function handler(req, res) {
                 H264_MODE_AUTO = (!!H264_AUTO_FPS && !!H264_AUTO_KBPS);
               }
             } catch { }
-            // 2026-11-27【F20 需要】：记住面板刷新率与解码像素预算，供"帧率回升"判据用
+      
+      // 2026-11-27【F20 需要】：记住面板刷新率与解码像素预算，供"帧率回升"判据用
             // 2026-11-27【F35 面板刷新率平滑】：自适应刷新面板（LTPO）会在"跟着内容降频"和"满血"之间跳
             // （实测同一台手机 52Hz / 113Hz 交替上报）。直接用瞬时值会让帧率档在 30↔90 之间抖，
             // 而每次改帧率虽然已走热切换（F34），但会白改。这里取最近 6 次上报的**最大值**，
@@ -14579,6 +14627,7 @@ async function handler(req, res) {
       try { m = JSON.parse(b || '{}'); } catch { }
       // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
       const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+
       // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
       // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
       // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，

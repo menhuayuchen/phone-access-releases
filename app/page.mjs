@@ -1423,6 +1423,16 @@ var hbTimer = null;
 // 服务端靠 client 判断"是不是主路主人"；不带 client 的请求以前会被当成合法改档 ——
 // 于是弱网里的第二路设备一触发 AUTOQ/降档，就把别人正在看的主路画质也改了（还会重启编码器）。
 // 这里统一补 client；如果在第二路（stream=2）再带上 stream，让改动只作用于自己那一路。
+// 2026-11-27【F46】：设备指纹（UA + 屏幕 + DPR 的简单哈希）—— 只用来在服务端认"同一台设备"，
+// 不含任何个人信息，也不跨设备共享。
+function paFp() {
+  try {
+    var s = (navigator.userAgent || "") + "|" + (screen.width || 0) + "x" + (screen.height || 0) + "|" + (window.devicePixelRatio || 1);
+    var h = 5381;
+    for (var i = 0; i < s.length; i++) { h = ((h << 5) + h + s.charCodeAt(i)) & 0x7fffffff; }
+    return "fp" + h.toString(36);
+  } catch (e) { return ""; }
+}
 function _qBody(obj) {
   var b = {};
   try { for (var k in obj) { if (Object.prototype.hasOwnProperty.call(obj, k)) b[k] = obj[k]; } } catch (e) { }
@@ -2151,7 +2161,7 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown
   // 2026-11-14：改画质请求一律带 client（默认"全自动"以前不带 → 被服务端守卫拒绝，自动画质永远设不上）；
   // 第二路时 _qBody 会自动补 stream:2，只改自己那一路。
   // 2026-11-27【F36】：按维度上报 —— 帧率自动/码率自动是两种不同的自动，服务端要分别知道。
-  var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps, autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps });
+  var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps, autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps, pin: HQMODE.pin ? 1 : 0, fp: paFp() });
   // 2026-11-18（"总是复现"根因之一）：启动时回放历史偏好 ≠ 用户此刻改档。
   // 带 persist:false 让服务端**只改运行时不写配置文件** —— 否则临时降档会被固化成永久配置。
   try { if (noPersist) body.persist = false; } catch (e) { }
@@ -2275,6 +2285,30 @@ function hqHudTag() {
 async function hqModeBoot() {
   try {
     hqModeLoad();
+    // 2026-11-27【F46】：本地没固定过，但服务端按指纹记着 → 采纳（换入口/清缓存也不会丢）
+    try {
+      if (!HQMODE.pin && typeof paFp === "function") {
+        const _pf = paFp();
+        if (_pf) {
+          const _pj = await (await fetch("/h264-quality?k=" + encodeURIComponent(KEY) + "&fp=" + encodeURIComponent(_pf), { cache: "no-store" })).json();
+          if (_pj && _pj.pinMode) {
+            const pm = _pj.pinMode;
+            HQMODE.pin = true;
+            HQMODE.autoFps = Number(pm.f) === 1;
+            HQMODE.autoKbps = Number(pm.k) === 1;
+            if (Number(pm.fps) > 0) HQMODE.lastFps = Number(pm.fps);
+            if (Number(pm.kbps) > 0) HQMODE.lastKbps = Number(pm.kbps);
+            try {
+              localStorage.setItem("hqPin", "1");
+              localStorage.setItem("hqAutoFps", HQMODE.autoFps ? "1" : "0");
+              localStorage.setItem("hqAutoKbps", HQMODE.autoKbps ? "1" : "0");
+              localStorage.setItem("hqFps", String(HQMODE.lastFps || 0));
+              localStorage.setItem("hqKbps", String(HQMODE.lastKbps || 0));
+            } catch (eS) { }
+          }
+        }
+      }
+    } catch (ePf) { }
     // 2026-11-16（P0-1）：起步档要用**终端解码能力**的结果，先等探测跑完（最多 1.2 秒）。
     // 探测本身就 500ms（量刷新率）+ 若干次 isConfigSupported，正常会在 1 秒内完成。
     try { if (typeof waitDevCap === 'function') await waitDevCap(1800); } catch (e) { }
