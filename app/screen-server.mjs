@@ -1,4 +1,4 @@
-import { PAGE, PAGE_VER } from './page.mjs';
+﻿import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
@@ -7227,7 +7227,7 @@ try {
               _ceilKbps = Math.max(2500, _ceilKbps);
               const _allowKbps = Math.min(_ceilKbps * 1.6, 20000);
               const _fpsNow = Math.max(15, Number(H264_FPS) || 30);
-              const _px = (_allowKbps * 1000 / 8) / (0.12 * _fpsNow);
+              const _px = (_allowKbps * 1000) / (0.12 * _fpsNow);   // 比特 / (bpp×fps) = 像素数（别再除 8）
               const _wByBudget = Math.floor(Math.sqrt(_px * (CAP_W / CAP_H)));
               _budgetW = Math.max(1280, Math.min(_ceilW, _wByBudget));
             } catch { }
