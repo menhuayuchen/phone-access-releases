@@ -7292,56 +7292,67 @@ try {
             if (_panel2 >= 60) _ceilF = Math.min(_ceilF, _panel2);
             const _decPix2 = Number(h264.clientDecPix) || 0;
             const _STEPS_F3 = [30, 60, 90, 120];
-            let _tF = 30;
-            for (const s of _STEPS_F3) { if (s <= _ceilF) _tF = s; }
-            // 2026-11-27【顺序修正：清晰度优先】原先把"目标帧率"放进预算公式 → 从 1280@30 起会先升成
-            // 1280@60（帧率吃掉宽度预算）。按产品口径（文字/桌面优先清晰度）改成：
-            //   ① 先按 30fps 的预算定宽度；② 再判断"这个宽度上 60fps 还装不装得下"；装得下才升帧率。
-            let _tW = _ceilW;
-            let _allowU = 0;
+            // 2026-11-27【F26 内容自适应：静态保清晰、动态保帧率】
+            // 固定"宽度优先"会让 120Hz 设备玩游戏也只有 30fps；固定"帧率优先"又会让看文档的人一直
+            // 吃低分辨率。对"广大用户 + 复杂设备"的最优解是按**画面运动量**决定取舍：
+            //   · 静止/文字桌面（实测 motion 0.0009~0.0013）→ 30fps，预算全给分辨率；
+            //   · 动态内容（motion ≥ 0.01；实测动态 0.066~0.279）→ 先取尽量高的帧率（60/90/120），
+            //     宽度按"该帧率下的可用预算"反算。
+            // 两道硬约束始终生效：① 设备解码像素预算 decPix；② 链路实测容量（ABR 实际码率）。
+            let _motion = null;
+            try { if (h264.motionAt && (Date.now() - Number(h264.motionAt)) < 5000) _motion = Number(h264.motionScore) || 0; } catch { }
+            const _dynamic = (_motion !== null && _motion >= 0.01);
+            // 预算基准（与当前帧率无关）：min(当前像素@30fps 的 0.12bpp 需求, ABR 实测) × 1.6
+            let _allowU = 0, _pxBudgetBase = 0;
             try {
-              // 2026-11-27【修 30↔120 振荡】：预算基准必须**与当前帧率无关**。
-              // 原来用 abrAutoCeiling()（= 像素×**当前fps**×bpp）→ 切到 120fps 时上限虚高到 44M，
-              // 下一轮 ABR 实测只有 10M → 又退回 30fps → 每 60 秒来回跳一次（真机实测）。
-              // 改成：基准 = 当前像素在 **30fps** 下的视觉无损需求，且不超过 ABR 实测码率。
-              let _ceilKbps = 0;
-              try { _ceilKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000); } catch { }
-              _ceilKbps = Math.max(2500, _ceilKbps);
-              try {
-                const _obs = Number((ABR && ABR.kbps) || 0) || 0;
-                if (_obs > 0) _ceilKbps = Math.min(_ceilKbps, _obs);
-              } catch { }
-              // 2026-11-27【F23 按实测码率估容量】原来用"当前上限 ×1.6"：上限本身是按当前像素算的（循环），
-              // 12:0x 实测就是这样 —— 从 2048 一步爬到 2560（乐观），实际链路只撑 ~7M → 拥塞 → 退回 1728，
-              // 每 2 分钟一次 1~2 秒闪。改成 max(ABR 实际码率, 2500) × 1.3 作为容量估计，更接近现场。
-              let _capKbps = Number((ABR && ABR.kbps) || 0) || 0;
-              if (_capKbps > 0) _ceilKbps = Math.min(_ceilKbps, _capKbps);
-              // 2026-11-27：低 RTT（<40ms，通常同网/直连近端）时把预算上限放宽到 24M ——
-              // 高刷（60~120fps）需要更大预算；是否真的用得上仍由 ABR 实测决定。
+              // 2026-11-27【关键修正】：容量基准必须是 **ABR 实测吞吐**，不能用"当前像素的 30fps 需求"。
+              // 台架上后者会把 22M 的链路算成 5.8M 预算（因为它按当前 1280 宽算），等于自己把自己锁死。
+              // ABR 还没跑起来（刚起流）时才退回"当前像素的 30fps 需求"。
+              let _baseKbps = 0;
+              try { _baseKbps = Number((ABR && ABR.kbps) || 0) || 0; } catch { }
+              if (!(_baseKbps > 0)) {
+                try { _baseKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000); } catch { }
+              }
+              _baseKbps = Math.max(2500, _baseKbps);
               let _rttNow2 = 0;
               try { _rttNow2 = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0; } catch { }
-              const _allowCap = (_rttNow2 > 0 && _rttNow2 < 40) ? 24000 : 20000;
-              _allowU = Math.min(Math.max(_ceilKbps, 2500) * 1.6, _allowCap);
-              const _pxBudget30 = (_allowU * 1000) / (0.12 * 30);
-              const _wByBudget = Math.floor(Math.sqrt(_pxBudget30 / (CAP_H / CAP_W)));
-              _tW = Math.max(1280, Math.min(_ceilW, _wByBudget));
-              // ② 帧率：只有在"目标宽度 × 60fps × 0.09bpp"仍装得进预算时才升 60
-              // ② 帧率：**逐档校验**，取"装得进预算"的最高档（原来只校验了 60，选中的 120 根本没验）
-              if (_tF > 30) {
-                const _stepsDown = [120, 90, 60, 30];
-                let _fit = 30;
-                for (const _s of _stepsDown) {
-                  if (_s > _ceilF) continue;
-                  const _bppS = (_s > 30) ? 0.09 : 0.12;
-                  const _needS = Math.round(_tW * (_tW * (CAP_H / CAP_W)) * _s * _bppS / 1000);
-                  if (_needS <= _allowU) { _fit = _s; break; }
+              // 近端直连（<40ms）放 30M：高刷 + 高分辨率需要；远中继仍 20M，由 ABR 实测决定用不用得上
+              const _allowCap = (_rttNow2 > 0 && _rttNow2 < 40) ? 30000 : 20000;
+              _allowU = Math.min(Math.max(_baseKbps, 2500) * 1.6, _allowCap);
+              _pxBudgetBase = (_allowU * 1000) / (0.12 * 30);
+            } catch { }
+            // 逐档尝试：动态从高帧率往低试，静态直接 30fps；每档反算"能用的宽度"，取第一个 ≥1280 的组合
+            let _tF = 30;
+            let _tW = Math.max(1280, Math.min(_ceilW, Math.floor(Math.sqrt(_pxBudgetBase / (CAP_H / CAP_W)))));
+            try {
+              const _order = _dynamic ? [120, 90, 60, 30] : [30];
+              for (const _s of _order) {
+                if (_s > _ceilF) continue;
+                const _bppS = (_s > 30) ? 0.09 : 0.12;
+                const _pxS = (_allowU * 1000) / (_bppS * Math.max(15, _s));
+                let _wS = Math.floor(Math.sqrt(_pxS / (CAP_H / CAP_W)));
+                _wS = Math.min(_ceilW, _wS);
+                // 取不超过 _wS 的最大标准档（DEVPROF_W_STEPS 从高到低）
+                let _swBest = 0;
+                try { for (const sw of DEVPROF_W_STEPS) { if (sw <= _wS && sw > _swBest) _swBest = sw; } } catch { _swBest = 0; }
+                if (_swBest < 1280) continue;
+                // 解码像素预算：这台设备解不动就换下一档
+                if (_decPix2 > 0) {
+                  const _pxTotal = Math.round(_swBest * (_swBest * (CAP_H / CAP_W)));
+                  if (_pxTotal * _s > _decPix2) continue;
                 }
-                _tF = _fit;
+                _tF = _s; _tW = _swBest;
+                break;
               }
             } catch { }
             if (_decPix2 > 0) {
               const _aspect2 = CAP_H / CAP_W;
               while (_tF > 30 && Math.round(_tW * (_tW * _aspect2)) * _tF > _decPix2) { _tF = (_tF <= 30) ? 30 : (_tF === 60 ? 30 : Math.floor(_tF / 2)); }
+              // 2026-11-27：连 30fps 都超解码预算时（小预算设备 + 我们仍想给高分辨率），把宽度压下来，
+              // 而不是让页面去解"解不动"的尺寸（那会变成 decode error → 黑屏/重连）。
+              if (_tF <= 30) {
+                while (_tW > 1280 && Math.round(_tW * (_tW * _aspect2)) * 30 > _decPix2) { _tW = evenDown(Math.max(1280, Math.round(_tW * 0.9))); }
+              }
             }
             // 2026-11-27【F23】：10 分钟内学到的"撑不住的宽度"要压住目标 —— 允许继续往上爬，
             // 但**不许越过它**（失败在 2560，就最多爬到 2048），避免每 2 分钟闪一次。
