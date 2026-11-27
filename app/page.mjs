@@ -698,17 +698,24 @@ body.ha-right #paHandle {
              border-radius: calc(20px * var(--uis)); overflow: hidden; color: #2a3441;
              /* 2026-11-27 真机外观第一版返工：原来只写 rgba(255,255,255,.58)，
                 压在黑色画面上实测是"灰板子"（58% 白 + 黑 = 中灰），一点不白。
-                改成本身就带白色的渐变（上亮下柔），暗画面/亮画面都不会变脏、也不刺眼。
-                2026-11-27 下午：三档透明度抽成 CSS 变量（--padA1/2/3），面板里的「透明度」按钮改它
-                （用户要求可调：不同画面上"舒服的白色"不是一个数）。 */
-             --padA1: .72; --padA2: .60; --padA3: .54;
+                2026-11-27 下午（用户真机截图："特意仿照苹果那种很好的透明"）第二版返工：
+                苹果的玻璃**不是白漆，是"重模糊 + 轻白纱"** —— 关键三味：
+                  ① blur 30px：背后的内容只剩色块和光，不再有可辨认的细节；
+                  ② saturate(.95)（不是 >1！）：采过一轮 1.8，彩色壁纸会"透出来喊"，降饱和才像玻璃；
+                  ③ 白纱只 55%→38%：再高就变死白（第一版 72% 的毛病），再低字就压不住。
+                文字相应加实 + 一道白色描边光，靠这点保住可读性（见下面 X/S/Hint 三行）。 */
+             --padA1: .55; --padA2: .45; --padA3: .38;
              background: linear-gradient(170deg, rgba(255,255,255,var(--padA1)) 0%, rgba(250,252,255,var(--padA2)) 58%, rgba(245,249,255,var(--padA3)) 100%);
-             -webkit-backdrop-filter: blur(20px) saturate(1.8); backdrop-filter: blur(20px) saturate(1.8);
+             -webkit-backdrop-filter: blur(30px) saturate(.95) brightness(1.08);
+             backdrop-filter: blur(30px) saturate(.95) brightness(1.08);
              border: 1px solid rgba(255,255,255,.92);
-             box-shadow: 0 calc(10px * var(--uis)) calc(26px * var(--uis)) rgba(6,10,18,.32),
+             box-shadow: 0 calc(10px * var(--uis)) calc(28px * var(--uis)) rgba(6,10,18,.34),
                          inset 0 1px 0 rgba(255,255,255,.78);
              font: 500 calc(12px * var(--uis))/1.3 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
              touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+    /* 玻璃反光：左上角一道很淡的斜向白光（和 iOS/macOS 的材质同一路子，一眼就像"一块玻璃"而不是"一块白板"） */
+    #paPad::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 0;
+                    background: linear-gradient(142deg, rgba(255,255,255,.34) 0%, rgba(255,255,255,.06) 38%, rgba(255,255,255,0) 62%); }
     #paPad.on { display: block; }
     /* 老 WebView / 不支持 backdrop-filter 时退化成更实的白，保证"仍看得清边界"而不是变成透明玻璃渣 */
     @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -716,26 +723,28 @@ body.ha-right #paHandle {
     }
     /* 拖拽中只加"被按住"的观感（描边+内阴影），不再改底色 —— 否则会和用户设的透明度抢 */
     #paPad.pad-drag { border-color: rgba(255,255,255,1);
-                       box-shadow: 0 calc(10px * var(--uis)) calc(26px * var(--uis)) rgba(6,10,18,.38),
+                       box-shadow: 0 calc(10px * var(--uis)) calc(28px * var(--uis)) rgba(6,10,18,.40),
                                    inset 0 1px 0 rgba(255,255,255,.9); }
-    #paPadGrab { position: absolute; left: 0; right: 0; top: 0; height: calc(24px * var(--uis));
+    #paPadGrab { position: absolute; left: 0; right: 0; top: 0; height: calc(24px * var(--uis)); z-index: 1;
                  display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
     #paPadGrab::after { content: ''; width: calc(40px * var(--uis)); height: calc(5px * var(--uis));
-                        border-radius: 99px; background: rgba(58,70,86,.20); }
-    #paPadX, #paPadS { position: absolute; top: 0; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
+                        border-radius: 99px; background: rgba(58,70,86,.24); }
+    /* 顶部两个小按钮：压在彩色画面上也要看得清 → 颜色更实 + 白色描边光 */
+    #paPadX, #paPadS { position: absolute; top: 0; z-index: 1; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
                        padding: 0; border: 0; background: transparent; cursor: pointer;
-                       color: rgba(38,52,68,.62); font-size: calc(14px * var(--uis)); line-height: 1;
+                       color: rgba(26,38,52,.86); font-size: calc(14px * var(--uis)); line-height: 1;
+                       text-shadow: 0 1px 0 rgba(255,255,255,.55);
                        -webkit-tap-highlight-color: transparent; }
     #paPadS { right: calc(28px * var(--uis)); font-size: calc(13px * var(--uis)); }
     #paPadX { right: calc(2px * var(--uis)); }
-    #paPadX:active, #paPadS:active, #paPadS.on { color: rgba(20,30,42,.95); }
+    #paPadX:active, #paPadS:active, #paPadS.on { color: rgba(12,20,30,.98); }
     /* 设置页：盖住触摸面（不是 #paPadBody 的子节点，所以调参数时不会顺手推光标） */
     #paPadSet { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
                 display: none; padding: calc(8px * var(--uis)) calc(11px * var(--uis)); box-sizing: border-box; }
     #paPadSet.on { display: block; }
     .padRow { display: flex; align-items: center; gap: calc(7px * var(--uis));
               height: calc(34px * var(--uis)); }
-    .padLbl { flex: 1 1 auto; font-size: calc(12.5px * var(--uis)); color: rgba(38,52,68,.74); }
+    .padLbl { flex: 1 1 auto; font-size: calc(12.5px * var(--uis)); color: rgba(26,38,52,.84); }
     .padStep { width: calc(32px * var(--uis)); height: calc(27px * var(--uis)); padding: 0;
                border-radius: calc(9px * var(--uis)); border: 1px solid rgba(58,74,94,.18);
                background: rgba(255,255,255,.62); color: #243040; cursor: pointer;
@@ -743,9 +752,9 @@ body.ha-right #paHandle {
                -webkit-tap-highlight-color: transparent; }
     .padStep:active { background: rgba(255,255,255,.95); }
     .padVal { min-width: calc(56px * var(--uis)); text-align: center; font-weight: 600;
-              font-size: calc(12.5px * var(--uis)); color: #1f2b3a; }
+              font-size: calc(12.5px * var(--uis)); color: #121b26; }
     .padSetNote { margin-top: calc(6px * var(--uis)); font-size: calc(10.5px * var(--uis));
-                  line-height: 1.5; color: rgba(44,58,74,.50); }
+                  line-height: 1.5; color: rgba(30,42,56,.62); }
     .padReset { margin-top: calc(7px * var(--uis)); width: 100%; height: calc(30px * var(--uis));
                 border-radius: calc(10px * var(--uis)); border: 1px solid rgba(58,74,94,.16);
                 background: rgba(255,255,255,.55); color: rgba(38,52,68,.86); cursor: pointer;
@@ -753,26 +762,30 @@ body.ha-right #paHandle {
     .padReset:active { background: rgba(255,255,255,.95); }
     #paPadBody { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
                  touch-action: none; }
-    /* 极淡的点阵：暗示"这里是一块可滑动的触摸面"，同时不干扰看画面 */
-    #paPadBody::before { content: ''; position: absolute; inset: 0; opacity: .5;
-                         background-image: radial-gradient(rgba(46,60,78,.13) 1px, transparent 1px);
-                         background-size: calc(18px * var(--uis)) calc(18px * var(--uis));
-                         background-position: center; }
-    #paPadHint { position: absolute; left: calc(8px * var(--uis)); right: calc(8px * var(--uis));
+    /* 2026-11-27：**删掉原来的点阵**（用户真机截图："特意仿照苹果"）——
+       苹果的材质是纯玻璃、没有纹理；点阵压在彩色壁纸上会显得像"网格贴纸"，也挡视线。 */
+    #paPadHint { position: absolute; left: calc(36px * var(--uis)); right: calc(36px * var(--uis));
                  bottom: calc(7px * var(--uis)); text-align: center; white-space: nowrap; overflow: hidden;
-                 color: rgba(44,58,74,.44); font-size: calc(10.5px * var(--uis)); letter-spacing: 0;
+                 color: rgba(28,40,54,.66); font-size: calc(10.5px * var(--uis)); letter-spacing: 0;
+                 text-shadow: 0 1px 0 rgba(255,255,255,.5);
                  pointer-events: none; transition: opacity .45s; }
     #paPadRipple { position: absolute; left: 0; top: 0; width: 0; height: 0; border-radius: 50%;
                    border: 2px solid rgba(56,110,196,.50); transform: translate(-50%, -50%);
                    opacity: 0; pointer-events: none; }
     #paPadRipple.go { animation: paPadRip .34s ease-out; }
     @keyframes paPadRip { from { width: 6px; height: 6px; opacity: .8; } to { width: calc(72px * var(--uis)); height: calc(72px * var(--uis)); opacity: 0; } }
-    #paPadCorner { position: absolute; right: 0; bottom: 0; width: calc(32px * var(--uis)); height: calc(32px * var(--uis));
-                   cursor: nwse-resize; touch-action: none; }
-    #paPadCorner::after { content: ''; position: absolute; right: calc(7px * var(--uis)); bottom: calc(7px * var(--uis));
-                          width: calc(11px * var(--uis)); height: calc(11px * var(--uis));
-                          border-right: 2px solid rgba(46,60,78,.34); border-bottom: 2px solid rgba(46,60,78,.34);
+    /* 两个拉伸角：右下（改宽高）+ 左下（用户要求补的，改宽高时右边固定、向左长） */
+    #paPadCorner, #paPadCornerL { position: absolute; bottom: 0; width: calc(32px * var(--uis)); height: calc(32px * var(--uis));
+                                  touch-action: none; }
+    #paPadCorner { right: 0; cursor: nwse-resize; }
+    #paPadCornerL { left: 0; cursor: nesw-resize; }
+    #paPadCorner::after, #paPadCornerL::after { content: ''; position: absolute; bottom: calc(7px * var(--uis));
+                                                width: calc(11px * var(--uis)); height: calc(11px * var(--uis));
+                                                border-bottom: 2px solid rgba(46,60,78,.38); }
+    #paPadCorner::after { right: calc(7px * var(--uis)); border-right: 2px solid rgba(46,60,78,.38);
                           border-bottom-right-radius: calc(6px * var(--uis)); }
+    #paPadCornerL::after { left: calc(7px * var(--uis)); border-left: 2px solid rgba(46,60,78,.38);
+                           border-bottom-left-radius: calc(6px * var(--uis)); }
   </style>
   <div id="blk"></div>
   <div id="overlay"></div>
@@ -7427,9 +7440,9 @@ window.__paMouseDelta = function (dx, dy) {
 // ============================================================================
 (function paPadInit() {
   try {
-    var KEY_RECT = 'paPadRect', KEY_ON = 'paPadOn', KEY_SENS = 'paPadSens', KEY_ALPHA = 'paPadAlpha';
+    var KEY_RECT = 'paPadRect', KEY_SENS = 'paPadSens', KEY_ALPHA = 'paPadAlpha';
     var S = window.__paPad = {
-      on: false, sens: 1.6, alpha: 0.72, el: null, body: null, rip: null, hint: null,
+      on: false, sens: 1.6, alpha: 0.55, el: null, body: null, rip: null, hint: null,
       set: null, gear: null, rowSens: null, rowAlpha: null,
       rect: null, ptrs: {}, order: [], mode: 'idle',
       lastX: 0, lastY: 0, startAt: 0, moveDist: 0,
@@ -7438,7 +7451,7 @@ window.__paMouseDelta = function (dx, dy) {
       lastTapAt: 0, prevReal: null, hintTimer: 0,
       stat: { mm: 0, wheel: 0, click: 0, right: 0, hold: 0, dup: 0 }
     };
-    // 灵敏度 1.6 是起点（和游戏鼠标同一个数）；透明度 0.72 是外观定稿值。
+    // 灵敏度 1.6 是起点（和游戏鼠标同一个数）；透明度 0.55 是"苹果玻璃"那版的定稿值（0.72 会变死白）。
     // 两个都能在面板里的「⚙」里直接调（用户 2026-11-27：不同画面上"舒服的白色"不是一个数）。
     try {
       var _sv = Number(localStorage.getItem(KEY_SENS));
@@ -7566,8 +7579,13 @@ window.__paMouseDelta = function (dx, dy) {
       body.appendChild(rip);
       var corner = document.createElement('div');
       corner.id = 'paPadCorner';
-      corner.title = '按住拖动，改大小';
+      corner.title = '按住拖动，改大小（右下）';
       el.appendChild(corner);
+      // 2026-11-27（用户要求）：左下角也来一个拉伸角 —— 面板贴右边放的时候，用左手就能拉宽
+      var cornerL = document.createElement('div');
+      cornerL.id = 'paPadCornerL';
+      cornerL.title = '按住拖动，改大小（左下）';
+      el.appendChild(cornerL);
       // 设置页：盖在触摸面上（#paPadSet 不是 #paPadBody 的子节点 → 调参数时不会顺手推光标）
       var set = document.createElement('div');
       set.id = 'paPadSet';
@@ -7645,16 +7663,16 @@ window.__paMouseDelta = function (dx, dy) {
       reset.addEventListener('click', function (e) {
         e.preventDefault(); e.stopPropagation();
         S.rect = defaultRect(); applyRect(); rectSave();
-        S.sens = 1.6; S.alpha = 0.72;
-        try { localStorage.setItem(KEY_SENS, '1.6'); localStorage.setItem(KEY_ALPHA, '0.72'); } catch (e3) { }
+        S.sens = 1.6; S.alpha = 0.55;          // 与 CSS 里的默认值 / 状态初值保持一致，别三处各写一个数
+        try { localStorage.setItem(KEY_SENS, '1.6'); localStorage.setItem(KEY_ALPHA, '0.55'); } catch (e3) { }
         padApplyAlpha(); paintSettings();
         padNote('触控板已恢复默认（大小/位置/灵敏度/透明度）', 1800);
       });
 
-      // ---- 拖动移动 / 右下角改大小（走 pointer capture，手指滑出面板也跟得住）----
+      // ---- 拖动移动 / 右下角、左下角改大小（走 pointer capture，手指滑出面板也跟得住）----
       function geom(e, kind) {
         e.preventDefault(); e.stopPropagation();
-        var tgt = (kind === 'move') ? grab : corner;
+        var tgt = (kind === 'move') ? grab : ((kind === 'resizeL') ? cornerL : corner);
         var g = { kind: kind, id: e.pointerId, x: e.clientX, y: e.clientY,
                   x0: S.rect.x, y0: S.rect.y, w0: S.rect.w, h0: S.rect.h };
         try { tgt.setPointerCapture(e.pointerId); } catch (eG0) { }
@@ -7663,7 +7681,13 @@ window.__paMouseDelta = function (dx, dy) {
           ev.preventDefault(); ev.stopPropagation();
           var dx = ev.clientX - g.x, dy = ev.clientY - g.y;
           if (g.kind === 'move') { S.rect.x = g.x0 + dx; S.rect.y = g.y0 + dy; }
-          else { S.rect.w = Math.max(150, g.w0 + dx); S.rect.h = Math.max(100, g.h0 + dy); }
+          else if (g.kind === 'resizeL') {
+            // 左下角：右边固定，向左拉宽（宽度到下限后 x 也不再往外跑，避免“拉不动但整块在飘”）
+            var nw = Math.max(150, g.w0 - dx);
+            S.rect.x = g.x0 + (g.w0 - nw);
+            S.rect.w = nw;
+            S.rect.h = Math.max(100, g.h0 + dy);
+          } else { S.rect.w = Math.max(150, g.w0 + dx); S.rect.h = Math.max(100, g.h0 + dy); }
           clampRect(S.rect); applyRect();
         };
         var up = function (ev) {
@@ -7680,6 +7704,7 @@ window.__paMouseDelta = function (dx, dy) {
       }
       grab.addEventListener('pointerdown', function (e) { geom(e, 'move'); });
       corner.addEventListener('pointerdown', function (e) { geom(e, 'resize'); });
+      cornerL.addEventListener('pointerdown', function (e) { geom(e, 'resizeL'); });
 
       // ---- 触摸面：这一块才是"触控板" ------------------------------------------
       body.addEventListener('pointerdown', function (e) {
@@ -7828,7 +7853,6 @@ window.__paMouseDelta = function (dx, dy) {
       if (S.setSettings) S.setSettings(false);   // 每次打开都先给"触摸面"，不要停在设置页
       S.el.classList.add('on');
       S.on = true;
-      try { localStorage.setItem(KEY_ON, '1'); } catch (eO0) { }
       padCursorTake();
       padReleaseAll();
       paintBtn();
@@ -7845,7 +7869,6 @@ window.__paMouseDelta = function (dx, dy) {
       if (S.setSettings) S.setSettings(false);
       if (S.el) { try { S.el.classList.remove('on'); } catch (eX0) { } }
       S.on = false;
-      try { localStorage.setItem(KEY_ON, '0'); } catch (eX1) { }
       padCursorGive();
       paintBtn();
     }
@@ -7868,13 +7891,11 @@ window.__paMouseDelta = function (dx, dy) {
       window.addEventListener('resize', _onResize);
       window.addEventListener('orientationchange', _onResize);
     } catch (eRz) { }
-    // 上次开着就自动恢复（记住用户的选择）。延后 1.2 秒：等 expInit 把真光标那条链挂上，
-    // 否则刚打开会有一小会儿"没光标可看"。
-    try {
-      if (!IS_DESKTOP && localStorage.getItem(KEY_ON) === '1') {
-        setTimeout(function () { try { if (!S.on) padOpen(); } catch (eA) { } }, 1200);
-      }
-    } catch (eA2) { }
+    // 2026-11-27（用户真机反馈："这个触摸屏默认不要打开"）：**不再自动恢复上次的开关状态**。
+    // 每次进页面都从"没有触控板"开始，想用就点「更多 → 触控板」。
+    // 位置/大小/灵敏度/透明度照样记住（那是偏好，不是"要不要显示"）。
+    // 顺手把老版本可能留下的 paPadOn 清掉，免得以后又被谁读回去。
+    try { localStorage.removeItem('paPadOn'); } catch (eClr) { }
   } catch (eAll) {
     try { console.warn('paPad:', eAll); } catch (eL) { }
   }
