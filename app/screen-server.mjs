@@ -5107,6 +5107,24 @@ function h264Ensure(wantCodec, force) {
   }
   if (h264.proc) {
     if (H264_CODEC === H264_WANT_CODEC) return;
+    // 2026-11-27【F18-A 切换闸门】：8 秒内刚发起过一次 codec 切换 → **不再重启**，本次请求按当前 codec 走。
+    // 现场（10:0x，手机流量/中继东京，长时间黑屏）：WS 页面要 HEVC、RTC 侧车要 H.264（App 的 WebView
+    // 不支持 H.265），每来一个请求就 force 重启编码器；旧进程还没退完，另一个请求又把它切回去
+    // → 每次 `codec-init-timeout`、页面 3.5 秒等不到 init → 转 RTC → 再触发一次切换……死循环，
+    // 直到「HEVC 冷却」把需求钉成 H.264 才稳定。调用方都能自适应 H.264，所以宁可按现状走。
+    const _swAge = Date.now() - (Number(h264.switchAt) || 0);
+    if (h264.switchAt && _swAge < 8000) {
+      const _pendingTo = String(h264.switchTo || '?');
+      H264_WANT_CODEC = H264_CODEC;
+      if (!h264.__gateNotedAt || Date.now() - h264.__gateNotedAt > 8000) {
+        h264.__gateNotedAt = Date.now();
+        try { console.log('h264: [codec] 切换中（' + Math.round(_swAge / 1000) + ' 秒前刚发起 → ' + _pendingTo + '）→ 本次不重启，按当前 ' + H264_CODEC + ' 建会话'); } catch { }
+      }
+      return;
+    }
+    h264.switchAt = Date.now();
+    h264.switchTo = H264_WANT_CODEC;
+    h264.switchFrom = H264_CODEC;
     let otherViewers = 0;
     if (!force) {
       try {
@@ -14444,6 +14462,10 @@ async function handler(req, res) {
             viewers: (h264.clients ? h264.clients.size : 0),
             hevcAvail: !!HEVC_AVAIL,
             wsH264CoolMsLeft: Math.max(0, (Number(h264.wsH264At) || 0) + 60000 - Date.now()),
+            // F18-A：切换状态回显（页面据此决定"再等一轮"而不是立刻转 RTC）
+            switching: !!((Number(h264.switchAt) || 0) && (Date.now() - Number(h264.switchAt) < 8000)),
+            switchAgeMs: (Number(h264.switchAt) || 0) ? (Date.now() - Number(h264.switchAt)) : 0,
+            switchTo: String(h264.switchTo || ''),
             note: (H264_CODEC === 'h264' && H264_CODEC_CFG === 'hevc')
               ? '主路临时是 H.264（配置是 hevc）：下一个 H.264 观众离开后需等编码器重启/无人观看才回 HEVC'
               : '',

@@ -3126,7 +3126,11 @@ async function startRtc264() {
     try { if (window.__hevcCap && (__hevcCap.wc || __hevcCap.hw || __hevcCap.main10)) return true; } catch (e2) { }
     return false;
   })();
-  const reqCodec = wantHevcNow ? 'hevc' : 'h264';
+  // 2026-11-27【F18-C】App 的 WebView 的 RTC 实现不支持 H.265（服务端日志实测：
+  // [rtc264-answer] 失败(unable to start track, codec is not supported by remote)），
+  // 先要 HEVC 只会白失败一轮、还会顺带触发一次编码器切换 → 直接要 H.264。
+  const _isWvUa = /;\s*wv\)/i.test(String(navigator.userAgent || ''));
+  const reqCodec = (!_isWvUa && wantHevcNow) ? 'hevc' : 'h264';
   R.reqCodec = reqCodec;
   // 2026-11-11（C 方案）：建会话前先问服务端"我该走哪一路"。
   // 只在没有/超过 20 秒没问过时才问（重连循环里不必每次都问）。
@@ -5890,12 +5894,37 @@ async function startH264() {
       // 2026-11-17：WS 通道 5 秒没 init → 只关掉 WS 这条路并切回 WebRTC（HEVC 仍可用），
       // 不要 markHevcFallback（那会全局关 HEVC → 改报 h264 → 第二路重建 → 反复重连）。
       if (window.__paWsHevc === 1) {
-        window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
-        try { window.__paWsHevcFailed = 1; } catch (e2) { }
-        try { wsFailReport('5s-no-init codec=' + String(h264.codec || '') + ' wsState=' + (h264.ws ? h264.ws.readyState : '-')); } catch (e2) { }
-        try { wsDetachForFallback(); } catch (e2) { }
-        setNote('WebSocket 通道没起来，改用 WebRTC（HEVC）', 6000);
-        restartH264();
+        // 2026-11-27【F18-B】先问一句服务端是不是正在切 codec。
+        // 现场（手机流量/中继东京，长时间黑屏）：页面 3.5 秒没 init 就转 RTC，而服务端切换 codec
+        // 最慢要 ~7 秒（等旧进程退出 6.25 秒 + 新编码器起来）→ 必然超时；转 RTC 又触发一次切换 → 死循环。
+        // 现在：切换中就先再等 6 秒重连 WS，别跳 RTC。
+        var _fbOnce = function (whyWhy) {
+          window.__paWsHevc = 0; window.__paWsHevcTriedH264 = 1;
+          try { window.__paWsHevcFailed = 1; } catch (e2) { }
+          try { wsFailReport(String(whyWhy || 'no-init') + ' codec=' + String(h264.codec || '') + ' wsState=' + (h264.ws ? h264.ws.readyState : '-')); } catch (e2) { }
+          try { wsDetachForFallback(); } catch (e2) { }
+          setNote('WebSocket 通道没起来，改用 WebRTC（H.264）', 6000);
+          restartH264();
+        };
+        try {
+          fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .then(function (st) {
+              var ci = (st && st.codecInfo) || {};
+              var switching = !!(ci.switching || (ci.want && ci.codec && ci.want !== ci.codec));
+              if (switching && window.__paWsSwitchWait !== 1) {
+                window.__paWsSwitchWait = 1;
+                setNote('电脑端正在切换编码（最多几秒），稍等…', 5000);
+                h264.failTimer = setTimeout(function () {
+                  if (state.mode === 'h264' && !h264.configured) restartH264();
+                }, 6000);
+                return;
+              }
+              window.__paWsSwitchWait = 0;
+              _fbOnce('no-init');
+            })
+            .catch(function () { _fbOnce('no-init'); });
+        } catch (e3) { _fbOnce('no-init'); }
         return;
       }
       // 2026-11-17：服务端正在重启（/health 也连不上）时，这**不说明**高清通道有问题，
