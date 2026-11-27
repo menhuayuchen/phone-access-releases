@@ -2846,7 +2846,8 @@ try {
       const _cfgK = Number(H264_KBPS) || 0;
       const _decPix = Number(h264.clientDecPix) || 0;
       const _panel = Number(h264.panelHz) || 0;
-      let _ceilF = Math.min(60, Number(fpsCap) || 120, _panel >= 30 ? _panel : 60);
+      // 2026-11-27【F48 体验优先】：帧率上限 60 → 设备能力（改帧率走热切换，不黑屏）
+      let _ceilF = Math.min(120, Number(fpsCap) || 120, _panel >= 30 ? _panel : 120);
       if (_decPix > 0) { while (_ceilF > 30 && _ceilF * _px > _decPix) _ceilF = (_ceilF === 60) ? 30 : Math.floor(_ceilF / 2); }
       let _target = 30;
       for (const _s of [120, 90, 60, 30]) { if (_s <= _ceilF) { _target = _s; break; } }
@@ -7463,6 +7464,8 @@ try {
             let _motion = null;
             try { if (h264.motionAt && (Date.now() - Number(h264.motionAt)) < 5000) _motion = Number(h264.motionScore) || 0; } catch { }
             const _dynamic = (_motion !== null && _motion >= 0.01);
+            // 2026-11-27【F48】：动态内容优先在当前宽度上升帧率（热切换），不为升帧率降分辨率。
+            const _keepW = _dynamic && Number(H264_W) >= 1280;
             // 预算基准（与当前帧率无关）：min(当前像素@30fps 的 0.12bpp 需求, ABR 实测) × 1.6
             let _allowU = 0, _pxBudgetBase = 0;
             try {
@@ -7510,7 +7513,9 @@ try {
                 try { for (const sw of DEVPROF_W_STEPS) { if (sw <= _wS && sw > _swBest) _swBest = sw; } } catch { _swBest = 0; }
                 if (_swBest < 1280) continue;
                 // 解码像素预算：这台设备解不动就换下一档
-                if (_decPix2 > 0) {
+                // 2026-11-27【F48】：动态内容不为了帧率牺牲分辨率（保持当前宽度）
+            try { if (_keepW && Number(H264_W) > 0 && Number(H264_W) <= _ceilW && _tW < Number(H264_W)) _tW = Number(H264_W); } catch { }
+            if (_decPix2 > 0) {
                   const _pxTotal = Math.round(_swBest * (_swBest * (CAP_H / CAP_W)));
                   if (_pxTotal * _s > _decPix2) continue;
                 }
@@ -7518,6 +7523,8 @@ try {
                 break;
               }
             } catch { }
+            // 2026-11-27【F48】：动态内容不为了帧率牺牲分辨率（保持当前宽度）
+            try { if (_keepW && Number(H264_W) > 0 && Number(H264_W) <= _ceilW && _tW < Number(H264_W)) _tW = Number(H264_W); } catch { }
             if (_decPix2 > 0) {
               const _aspect2 = CAP_H / CAP_W;
               while (_tF > 30 && Math.round(_tW * (_tW * _aspect2)) * _tF > _decPix2) { _tF = (_tF <= 30) ? 30 : (_tF === 60 ? 30 : Math.floor(_tF / 2)); }
@@ -7536,7 +7543,8 @@ try {
               const _fN = Math.max(15, Number(H264_FPS) || 30);
               const _bppN = (_pxN > 0 && _avN > 0) ? ((_avN * 1000) / (_pxN * _fN)) : 0;
               const _bppT = (_fN > 30) ? 0.09 : 0.12;
-              if (_bppN > 0 && _bppN < _bppT * 0.75) {
+              // 2026-11-27【F48 体验优先】：阈值 0.75 → 0.60（少降一次分辨率=少一次重建）
+              if (_bppN > 0 && _bppN < _bppT * 0.60) {
                 h264.clarityN = (Number(h264.clarityN) || 0) + 1;
                 if (h264.clarityN >= 2) {
                   let _dw = 0;
@@ -7629,9 +7637,26 @@ try {
                 try { console.log('h264: [link] 候选档 ' + _sW + '@' + _tF + '（下次决策再确认，防抖）'); } catch { }
               }
             }
-            if (_applyOk && _sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
+            // 2026-11-27【F48 体验优先·宽度变更节流】：一次观看会话里宽度最多变 3 次。
+            // 每次换宽度都要重建编码器（黑 1~2 秒），观看久了 ABR/内容波动会让它反复触发。
+            // 额度用完后只允许调帧率（热切换）和码率，下一场重新给。
+            try { if (!(Date.now() - Number(h264.lastViewerAt || 0) < 120000)) h264.widthChgN = 0; } catch { }
+            try { if (h264AnyViewer()) h264.lastViewerAt = Date.now(); } catch { }
+            let _widthOk = true;
+            try {
+              if (_sW > 0 && _sW !== H264_W && Number(h264.widthChgN || 0) >= 3) {
+                _widthOk = false;
+                if (!h264.__wcLogAt || Date.now() - h264.__wcLogAt > 60000) {
+                  h264.__wcLogAt = Date.now();
+                  try { console.log('h264: [体验] 本场已重建 3 次（宽度 ' + H264_W + '）→ 本次不换分辨率，只调帧率/码率'); } catch { }
+                }
+                _sW = H264_W;
+              }
+            } catch { }
+            if (_applyOk && _widthOk && _sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
               const _oldW2 = H264_W, _oldF2 = H264_FPS;
               const _fpsOnly = (_sW === _oldW2) && (_tF !== _oldF2);
+              if (_sW !== _oldW2) { h264.widthChgN = (Number(h264.widthChgN) || 0) + 1; }
               H264_W = evenDown(_sW);
               H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
               H264_FPS = _tF;
