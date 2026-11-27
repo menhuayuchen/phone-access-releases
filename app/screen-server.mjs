@@ -5200,7 +5200,9 @@ function h264StartWindow() {
     // 2026-11-10：强制恒定帧率（CFR）。ddagrab 是 VFR（桌面变才出帧），
     // 不补帧的话帧间隔忽长忽短，浏览器判定为抖动 → jitter buffer 自动膨胀 → 「缓」一路涨到 300ms。
     // 实测 iPhone 17 Pro 也一样涨，说明问题在发送端不是设备解码。
-    '-r', String(H264_FPS),
+    // 2026-11-27[F55]：窗口采集只有 capFps（≤30），原来输出仍按 H264_FPS（可能 90）→
+    // ffmpeg 把 30 帧补成 90 帧（实测 7 秒收 517 帧≈74fps，白占码率/CPU）。输出必须跟采集一致。
+    '-r', String(capFps),
       ...h264EncArgs()
     ];
     let ff = null;
@@ -5213,6 +5215,8 @@ function h264StartWindow() {
       return;
     }
     h264.proc = ff;
+    // 2026-11-27[F55]：窗口模式的实际出流尺寸/帧率与全屏不同，单独记下来给 /h264-status 用
+    h264.winStream = { hwnd: H264_WIN, w: w, h: h, fps: capFps, at: Date.now() };
     try { cap.stdout.pipe(ff.stdin); } catch (e) { }
     h264AttachEncoder(ff);
     console.log('h264: window encoder ' + w + 'x' + h);
@@ -15363,6 +15367,9 @@ function diagSaveBundle(done) {
       input: { http: INPUT_STATS.http, ws: INPUT_STATS.ws },
       // 单窗口采集（实验）：非 0 表示正在抓这个窗口
       win: H264_WIN,
+      // 2026-11-27[F55]：单窗口模式的实际出流（窗口尺寸可能和 H264_W/H264_FPS 完全不同，
+      // 原来诊断里只看 width/fps 会被误导：实测窗口 1439x1600@30 却报 2560x1600@90）
+      winStream: h264.winStream || null,
       // 单窗口采集时，被采集窗口客户区在屏幕上的物理矩形（页面输入坐标用）
       winRect: h264.winRect || null,
       mon: H264_MON,
