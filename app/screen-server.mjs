@@ -5193,9 +5193,11 @@ function h264StartWindow() {
     const args = [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', w + 'x' + h, '-r', String(capFps), '-i', 'pipe:0',
-      // 窗口尺寸可能是奇数（NVENC 要求偶数），且过大的窗口缩到 1920 宽再编码
+      // 窗口尺寸可能是奇数（NVENC 要求偶数），且过大的窗口缩到 1280 宽再编码
+      // 2026-11-27[F56]：上限 1920 → 1280。实测 2560 宽的大窗口经 PrintWindow+BGRA 管道只有 ~6fps，
+      // 缩到 1280 后 CPU/带宽压力都降下来；小窗口本来就不受影响（只缩不放）。
       // 2026-11-06：format=nv12 去掉，改成 -pix_fmt nv12，让 swscale 一次 pass 完成缩放+转换
-      '-vf', 'scale=min(iw\\,1920):-2:flags=lanczos+accurate_rnd',
+      '-vf', 'scale=min(iw\\,1280):-2:flags=lanczos+accurate_rnd',
       '-pix_fmt', 'nv12',
     // 2026-11-10：强制恒定帧率（CFR）。ddagrab 是 VFR（桌面变才出帧），
     // 不补帧的话帧间隔忽长忽短，浏览器判定为抖动 → jitter buffer 自动膨胀 → 「缓」一路涨到 300ms。
@@ -5216,7 +5218,11 @@ function h264StartWindow() {
     }
     h264.proc = ff;
     // 2026-11-27[F55]：窗口模式的实际出流尺寸/帧率与全屏不同，单独记下来给 /h264-status 用
-    h264.winStream = { hwnd: H264_WIN, w: w, h: h, fps: capFps, at: Date.now() };
+    try {
+      const _sw = Math.min(w, 1280);
+      const _sh = Math.max(2, evenDown(Math.round(_sw * h / w)));
+      h264.winStream = { hwnd: H264_WIN, w: _sw, h: _sh, srcW: w, srcH: h, fps: capFps, at: Date.now() };
+    } catch (e) { h264.winStream = { hwnd: H264_WIN, w: w, h: h, fps: capFps, at: Date.now() }; }
     try { cap.stdout.pipe(ff.stdin); } catch (e) { }
     h264AttachEncoder(ff);
     console.log('h264: window encoder ' + w + 'x' + h);
