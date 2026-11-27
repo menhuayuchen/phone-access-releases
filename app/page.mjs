@@ -714,8 +714,23 @@ body.ha-right #paHandle {
              font: 500 calc(12px * var(--uis))/1.3 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
              touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
     /* 玻璃反光：左上角一道很淡的斜向白光（和 iOS/macOS 的材质同一路子，一眼就像"一块玻璃"而不是"一块白板"） */
-    #paPad::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 0;
+    #paPad::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 2;
                     background: linear-gradient(142deg, rgba(255,255,255,.34) 0%, rgba(255,255,255,.06) 38%, rgba(255,255,255,0) 62%); }
+    /* 2026-11-27（真机实测：WebView 认 backdrop-filter 却采不到硬件解码的视频帧）→ **模糊自己画**。
+       每 100ms 把面板覆盖的那块画面缩到 1/4 画进这张小 canvas（几万像素/次，开销极小），
+       再交给 CSS blur（元素滤镜，兼容性远好于 backdrop-filter）糊开 —— 不依赖任何 backdrop 能力。 */
+    /* ⚠ canvas 是**替换元素**：光写 inset:0 不会拉伸它（会按 canvas 的固有像素尺寸渲染，
+       实测只有 108×69 贴在左上角）。必须显式给 width/height 100%。 */
+    #paPadGlass { position: absolute; inset: 0; width: 100%; height: 100%;
+                  z-index: 0; pointer-events: none; display: none;
+                  filter: blur(11px) saturate(.88) brightness(1.1);
+                  transform: scale(1.08); transform-origin: 50% 50%; }
+    #paPad.glass-on { background: transparent;
+                      -webkit-backdrop-filter: none; backdrop-filter: none; }
+    #paPad.glass-on #paPadGlass { display: block; }
+    /* 白纱必须压在图**上面**（元素自己的 background 在子节点下面，会被 canvas 盖住）→ 改成独立一层 */
+    #paPad.glass-on::before { content: ''; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+      background: linear-gradient(170deg, rgba(255,255,255,var(--padA1)) 0%, rgba(250,252,255,var(--padA2)) 58%, rgba(245,249,255,var(--padA3)) 100%); }
     #paPad.on { display: block; }
     /* 2026-11-27 第二版兜底（用户真机截图暴露）：**没有毛玻璃就不许装白墙**。
        旧兜底写的是 rgba(255,255,255,.92) —— 那等于"完全不透明"，用户看到的是一块白板。
@@ -744,12 +759,12 @@ body.ha-right #paHandle {
     #paPad.pad-drag { border-color: rgba(255,255,255,1);
                        box-shadow: 0 calc(10px * var(--uis)) calc(28px * var(--uis)) rgba(6,10,18,.40),
                                    inset 0 1px 0 rgba(255,255,255,.9); }
-    #paPadGrab { position: absolute; left: 0; right: 0; top: 0; height: calc(24px * var(--uis)); z-index: 1;
+    #paPadGrab { position: absolute; left: 0; right: 0; top: 0; height: calc(24px * var(--uis)); z-index: 3;
                  display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
     #paPadGrab::after { content: ''; width: calc(40px * var(--uis)); height: calc(5px * var(--uis));
                         border-radius: 99px; background: rgba(58,70,86,.24); }
     /* 顶部两个小按钮：压在彩色画面上也要看得清 → 颜色更实 + 白色描边光 */
-    #paPadX, #paPadS { position: absolute; top: 0; z-index: 1; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
+    #paPadX, #paPadS { position: absolute; top: 0; z-index: 3; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
                        padding: 0; border: 0; background: transparent; cursor: pointer;
                        color: rgba(26,38,52,.86); font-size: calc(14px * var(--uis)); line-height: 1;
                        text-shadow: 0 1px 0 rgba(255,255,255,.55);
@@ -758,7 +773,7 @@ body.ha-right #paHandle {
     #paPadX { right: calc(2px * var(--uis)); }
     #paPadX:active, #paPadS:active, #paPadS.on { color: rgba(12,20,30,.98); }
     /* 设置页：盖住触摸面（不是 #paPadBody 的子节点，所以调参数时不会顺手推光标） */
-    #paPadSet { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
+    #paPadSet { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0; z-index: 3;
                 display: none; padding: calc(8px * var(--uis)) calc(11px * var(--uis)); box-sizing: border-box; }
     #paPadSet.on { display: block; }
     .padRow { display: flex; align-items: center; gap: calc(7px * var(--uis));
@@ -779,7 +794,7 @@ body.ha-right #paHandle {
                 background: rgba(255,255,255,.55); color: rgba(38,52,68,.86); cursor: pointer;
                 font-size: calc(11.5px * var(--uis)); -webkit-tap-highlight-color: transparent; }
     .padReset:active { background: rgba(255,255,255,.95); }
-    #paPadBody { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
+    #paPadBody { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0; z-index: 3;
                  touch-action: none; }
     /* 2026-11-27：**删掉原来的点阵**（用户真机截图："特意仿照苹果"）——
        苹果的材质是纯玻璃、没有纹理；点阵压在彩色壁纸上会显得像"网格贴纸"，也挡视线。 */
@@ -794,7 +809,7 @@ body.ha-right #paHandle {
     #paPadRipple.go { animation: paPadRip .34s ease-out; }
     @keyframes paPadRip { from { width: 6px; height: 6px; opacity: .8; } to { width: calc(72px * var(--uis)); height: calc(72px * var(--uis)); opacity: 0; } }
     /* 两个拉伸角：右下（改宽高）+ 左下（用户要求补的，改宽高时右边固定、向左长） */
-    #paPadCorner, #paPadCornerL { position: absolute; bottom: 0; width: calc(32px * var(--uis)); height: calc(32px * var(--uis));
+    #paPadCorner, #paPadCornerL { position: absolute; bottom: 0; z-index: 3; width: calc(32px * var(--uis)); height: calc(32px * var(--uis));
                                   touch-action: none; }
     #paPadCorner { right: 0; cursor: nwse-resize; }
     #paPadCornerL { left: 0; cursor: nesw-resize; }
@@ -7522,7 +7537,8 @@ window.__paMouseDelta = function (dx, dy) {
     // 用户真机截图上正是这么暴露的（面板压在亮绿崖壁和暗部上颜色几乎一样 = 背后根本没透过来）。
     function padApplyAlpha() {
       if (!S.el) return;
-      var k = S.blurOk ? 1 : 0.6;
+      // 有真模糊（自绘成功，或设备真能 blur）才用满白纱；否则降成雾面，别做成白板。
+      var k = (S.glassOn || (S.blurOk && !S.mediaFail)) ? 1 : 0.6;
       var a = S.alpha * k;
       try {
         S.el.style.setProperty('--padA1', Math.max(0.20, a).toFixed(2));
@@ -7536,9 +7552,111 @@ window.__paMouseDelta = function (dx, dy) {
       S.el.style.top = S.rect.y + 'px';
       S.el.style.width = S.rect.w + 'px';
       S.el.style.height = S.rect.h + 'px';
+      padGlassSoon();          // 拖动/改大小时立刻跟着重画一次（不然玻璃里的画面会"拖后 100ms"）
+    }
+    var _glassAt = 0;
+    function padGlassSoon() {
+      var now = Date.now();
+      if (now - _glassAt < 40) return;
+      _glassAt = now;
+      try { padGlassTick(); } catch (eGS) { }
     }
 
     function padNote(msg, ms) { try { setNote(msg, ms || 2200); } catch (eN) { } }
+
+    // ==========================================================================
+    // 自绘毛玻璃（2026-11-27 真机复现后加的）
+    // --------------------------------------------------------------------------
+    // 事实：这台平板的 WebView **认** backdrop-filter（CSS.supports 返回 true），但**采不到硬件
+    // 解码的视频帧** —— 用户把透明度开到 40% 依然是一块白板。这是 WebView 合成层的限制，
+    // 调参数救不了，只能自己做模糊：
+    //   ① 每 100ms 取"面板覆盖的那块画面"，缩小画进一张 1/4 尺寸的小 canvas（几万像素）；
+    //   ② 小 canvas 用 CSS filter: blur() 放大（元素滤镜兼容性远好于 backdrop-filter）；
+    //   ③ 白纱改成 ::before 压在图上面（元素自己的 background 在子节点下面，会被盖住）。
+    // 成本：每次 ~3 万像素的 drawImage，10Hz → 比一帧视频解码便宜两个数量级。
+    // ==========================================================================
+    function padGlassSrc() {
+      try { if (typeof media === 'function') { var m = media(); if (m) return m; } } catch (e0) { }
+      try { if (h264 && h264.canvas) return h264.canvas; } catch (e1) { }
+      try { if (isVideoMode() && vid) return vid; } catch (e2) { }
+      try { return img || null; } catch (e3) { return null; }
+    }
+    function padGlassStop() {
+      if (S.glassTimer) { clearInterval(S.glassTimer); S.glassTimer = 0; }
+    }
+    function padGlassStart() {
+      if (S.glassTimer) return;
+      S.glassTimer = setInterval(function () { try { padGlassTick(); } catch (e) { } }, 100);
+    }
+    function padGlassTick() {
+      try {
+        if (!S.on || !S.el || !S.glass || !S.gctx) return;
+        if (document.hidden) return;                       // 切后台不画（省电，也省一次 drawImage）
+        var src = padGlassSrc();
+        if (!src) return;
+        var sw = 0, sh = 0;
+        try { sw = src.videoWidth || src.width || 0; sh = src.videoHeight || src.height || 0; } catch (e1) { }
+        if (!sw || !sh) return;
+        var pr = S.el.getBoundingClientRect();
+        if (!pr.width || !pr.height) return;
+        var box = contentBox();                              // 画面在页面上的实际矩形（含 contain/cover）
+        if (!box || !box.width || !box.height) return;
+        var l = Math.max(pr.left, box.left), t = Math.max(pr.top, box.top);
+        var r = Math.min(pr.right, box.left + box.width), b = Math.min(pr.bottom, box.top + box.height);
+        var cv = S.glass, ctx = S.gctx;
+        var dw = Math.max(24, Math.min(240, Math.round(pr.width / 5)));
+        var dh = Math.max(18, Math.min(170, Math.round(pr.height / 5)));
+        if (cv.width !== dw || cv.height !== dh) { cv.width = dw; cv.height = dh; }
+        ctx.clearRect(0, 0, dw, dh);
+        ctx.fillStyle = '#07090c';                            // 画面之外（黑边）用近黑，和视频黑边一致
+        ctx.fillRect(0, 0, dw, dh);
+        if (r > l + 1 && b > t + 1) {
+          // 交集在面板内的相对位置 → 小 canvas 里的目标矩形
+          var dx = (l - pr.left) / pr.width * dw, dy = (t - pr.top) / pr.height * dh;
+          var dW = (r - l) / pr.width * dw, dH = (b - t) / pr.height * dh;
+          // 页面坐标 → 采集坐标（toScreen 已经处理了缩放/铺满/采集矩形）→ 再换算成流尺寸
+          var p0 = toScreen(l, t), p1 = toScreen(r, b);
+          var cap = null;
+          try { cap = state.rect || PA_LAST_SRC || null; } catch (e2) { cap = null; }
+          var kx = (cap && cap.w) ? (sw / cap.w) : 1, ky = (cap && cap.h) ? (sh / cap.h) : 1;
+          var sx = Math.max(0, Math.min(sw - 1, p0.x * kx));
+          var sy = Math.max(0, Math.min(sh - 1, p0.y * ky));
+          var sW = (p1.x - p0.x) * kx, sH = (p1.y - p0.y) * ky;
+          sW = Math.max(1, Math.min(sw - sx, sW));
+          sH = Math.max(1, Math.min(sh - sy, sH));
+          try { ctx.drawImage(src, sx, sy, sW, sH, dx, dy, Math.max(1, dW), Math.max(1, dH)); } catch (e3) { }
+        }
+        // 取样判空（只判一次有效内容）：有的设备 drawImage(硬件解码视频) 会返回全黑。
+        // 那种情况下切到自绘反而把面板变成黑板 → 先数失败次数，满 20 次（约 2 秒）就降级成"雾面"（真半透明），
+        // 但**继续每帧尝试** —— 画面后来能读了就自动切回自绘（本仓规矩：瞬时故障不许判死）。
+        if (!S.glassOn) {
+          var gotContent = false;
+          try {
+            var dd = ctx.getImageData(0, 0, dw, dh).data;
+            for (var i2 = 0; i2 < dd.length; i2 += 4 * 31) {
+              if (Math.abs(dd[i2] - 7) > 8 || Math.abs(dd[i2 + 1] - 9) > 8 || Math.abs(dd[i2 + 2] - 12) > 8) { gotContent = true; break; }
+            }
+          } catch (e6) { gotContent = true; }     // 读不到像素（被污染等）就别挡功能
+          if (!gotContent) {
+            S.glassFail = (S.glassFail || 0) + 1;
+            if (S.glassFail >= 20 && !S.mediaFail) {
+              S.mediaFail = true;
+              try { S.el.classList.add('noblur'); } catch (e7) { }
+              padApplyAlpha();
+              try { if (S.paintRender) S.paintRender(); } catch (e8) { }
+            }
+            return;
+          }
+          S.glassFail = 0;
+          S.mediaFail = false;
+          S.glassOn = true;
+          try { S.el.classList.add('glass-on'); } catch (e9a) { }
+          try { S.el.classList.remove('noblur'); } catch (e9) { }
+          padApplyAlpha();
+          try { if (S.paintRender) S.paintRender(); } catch (e10) { }
+        }
+      } catch (e) { }
+    }
     function padRipple(cx, cy) {
       try {
         if (!S.rip || !S.body) return;
@@ -7586,7 +7704,13 @@ window.__paMouseDelta = function (dx, dy) {
       el.id = 'paPad';
       el.setAttribute('role', 'group');
       el.setAttribute('aria-label', '虚拟触控板');
-      if (!S.blurOk) el.classList.add('noblur');     // 没有背景模糊 → 雾面模式（真半透 + 局部白底）
+      if (!S.blurOk) el.classList.add('noblur');     // 兜底：连自绘都还没画出来时，别退成白墙
+      // 自绘毛玻璃的画布（最底层）
+      var glass = document.createElement('canvas');
+      glass.id = 'paPadGlass';
+      el.appendChild(glass);
+      S.glass = glass;
+      try { S.gctx = glass.getContext('2d'); } catch (eG2) { S.gctx = null; }
       var grab = document.createElement('div');
       grab.id = 'paPadGrab';
       grab.title = '按住拖动，移动整块面板';
@@ -7651,11 +7775,21 @@ window.__paMouseDelta = function (dx, dy) {
       // 把它写在设置里，以后谁看着不对都能一眼知道是设备能力还是参数问题。
       var setRender = document.createElement('div');
       setRender.className = 'padSetNote';
-      setRender.textContent = S.blurOk
-        ? '渲染：毛玻璃（背景模糊可用）'
-        : '渲染：雾面（这台设备的 WebView 不支持背景模糊，已自动改成真半透明；透明度调高一点更好认字）';
       set.appendChild(setRender);
       S.setRender = setRender;
+      S.paintRender = function () {
+        try {
+          if (!S.setRender) return;
+          S.setRender.textContent = S.glassOn
+            ? '渲染：自绘毛玻璃（页面自己模糊面板底下的画面，不依赖 WebView 的 backdrop-filter）'
+            : (S.mediaFail
+              ? '渲染：雾面（这台设备读不到画面帧，做不了模糊；已自动改成真半透明）'
+              : (S.blurOk
+                ? '渲染：浏览器毛玻璃（还没拿到画面帧，先按 CSS 显示；拿到后自动切成自绘）'
+                : '渲染：雾面（还没拿到画面帧）'));
+        } catch (ePR) { }
+      };
+      S.paintRender();
       var reset = document.createElement('button');
       reset.type = 'button'; reset.className = 'padReset';
       reset.textContent = '恢复默认（大小 / 位置 / 灵敏度 / 透明度）';
@@ -7897,10 +8031,8 @@ window.__paMouseDelta = function (dx, dy) {
       padCursorTake();
       padReleaseAll();
       paintBtn();
-      if (!S.blurOk && !S.warnedNoBlur) {
-        S.warnedNoBlur = true;
-        padNote('这台设备不支持背景模糊：触控板已用「真半透明」模式（⚙ → 透明度 可调）', 3000);
-      }
+      padGlassStart();          // 自绘毛玻璃：开面板才开始画，关掉立刻停
+      padGlassSoon();
       try {
         if (S.hint) {
           S.hint.style.opacity = '1';
@@ -7911,6 +8043,7 @@ window.__paMouseDelta = function (dx, dy) {
     }
     function padClose() {
       padReleaseAll();
+      padGlassStop();
       if (S.setSettings) S.setSettings(false);
       if (S.el) { try { S.el.classList.remove('on'); } catch (eX0) { } }
       S.on = false;
