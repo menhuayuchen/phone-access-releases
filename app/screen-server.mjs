@@ -321,6 +321,14 @@ let H264_FB_CAP = null;
 // 用户在设置里手动选的档位**一律照旧**（手动档有绝对权威，配置里的 kbps 就是它的上限）。
 // 判断依据：最近一次生效的画质请求是 auto:true 还是 auto:false。
 let H264_MODE_AUTO = true;
+// 2026-11-27【F36 分维度自动】：页面的四种模式是「全自动 / 帧率自动 / 码率自动 / 全手动」，
+// 但服务端以前只认一个 H264_MODE_AUTO —— 页面把混合模式发成 auto:false，服务端就当成手动，
+// 于是"帧率自动"没有服务端自适、"码率自动"连 ABR 都不跑（实测 /h264-status 里 mode=manual）。
+// 现在页面按维度上报 autoFps / autoKbps；null = 老客户端没报，沿用 H264_MODE_AUTO 的旧语义。
+let H264_AUTO_FPS = null;
+let H264_AUTO_KBPS = null;
+function h264FpsAutoNow() { return (H264_AUTO_FPS === null) ? H264_MODE_AUTO : !!H264_AUTO_FPS; }
+function h264KbpsAutoNow() { return (H264_AUTO_KBPS === null) ? H264_MODE_AUTO : !!H264_AUTO_KBPS; }
 // 2026-11-24【中继自适应·面向普通用户】----------------------------------------
 // 现实：不少用户在家里宽带（CGNAT）+ 手机流量的组合下，Tailscale 打不通直连 → 走 DERP 中继，
 // 延迟 200ms+（现场实测客户走纽伦堡中继，rtt 948ms）。这种情况下 2K@90 只会把缓冲堆满、手感崩，
@@ -474,7 +482,8 @@ function relayAutoCap() {
     const _rtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0;
     const _tier = currentAutoTier();
     const d = policyDecide({
-      mode: H264_MODE_AUTO ? 'auto' : 'manual',
+      mode: H264_MODE_AUTO ? 'auto' : (h264FpsAutoNow() || h264KbpsAutoNow() ? 'mixed' : 'manual'),
+      autoFps: h264FpsAutoNow() ? 1 : 0, autoKbps: h264KbpsAutoNow() ? 1 : 0,
       link: PEER_LINK.kind || 'unknown',
       tier: _tier,
       devCap: (DEVICE && DEVICE.caps) || null,
@@ -2308,6 +2317,21 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
   //   · 语义：开 50M 不代表一直发 50M —— 画面静止时 VBR 本来就只发 0.6M；
   //           链路扛不住自动降；链路一好又自己爬回上限附近。
   function h264AbrTick() {
+    // 2026-11-27【F38 手动码率必须钉死】：全手动 / 帧率自动时码率是用户选的，ABR 不许自己爬 ——
+    // 实测"全手动 kbps=30000"时 ABR 从沿用值 14746 一路爬到 25225，用户看到的码率与选择不符。
+    // 这里直接钉回 H264_KBPS（只下发一次），之后完全跳过自适应逻辑。
+    try {
+      if (!h264KbpsAutoNow()) {
+        const _want = Math.max(2000, Number(H264_KBPS) || 0);
+        if (_want > 0 && Number(ABR.kbps) !== _want) {
+          ABR.kbps = _want; ABR.target = _want; ABR.calm = 0; ABR.consec = 0;
+          ABR.gaps0 = Number(h264WsGap1) || 0; ABR.drops0 = Number(h264WsDropCount) || 0; ABR.audioDrops0 = Number(audioDropChunks) || 0;
+          try { h264.proc.stdin.write(JSON.stringify({ kbps: _want, fps: H264_FPS }) + '\n'); } catch { }
+          try { console.log('h264: [abr] 手动档：码率钉住 ' + _want + 'kbps（不参与自适应）'); } catch { }
+        }
+        return;
+      }
+    } catch { }
     try {
       // 2026-11-20（关键修正）：**观众数判断必须放在 h264.proc 之前**。
       // 原来先判 proc：最后一个观众走了之后编码器被拆掉（proc=null）→ 直接 return →
@@ -2354,11 +2378,12 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       // 2026-11-27【F28】：全自动档的码率天花板不再取 H264_KBPS（它来自旧配置 kbps=6000 或旧手动档位）
       // → 那会让全自动永远到不了 0.12bpp 该有的码率。自动档用产品上限（kbpsCap）+ abrAutoCeiling 决定；
       // 手动档仍按配置值。
-      const hardCeil = H264_MODE_AUTO ? Math.max(3000, Number(kbpsCap) || 100000) : Math.max(3000, Number(H264_KBPS) || 0);
+      // 2026-11-27【F36】：码率是否自动由 h264KbpsAutoNow() 决定（帧率自动模式下码率是用户固定值，不跑 ABR 上限）
+      const hardCeil = h264KbpsAutoNow() ? Math.max(3000, Number(kbpsCap) || 100000) : Math.max(3000, Number(H264_KBPS) || 0);
       const autoCeil = abrAutoCeiling();
-      const ceiling = H264_MODE_AUTO ? Math.min(hardCeil, autoCeil) : hardCeil;
+      const ceiling = h264KbpsAutoNow() ? Math.min(hardCeil, autoCeil) : hardCeil;
       try {
-        if (H264_MODE_AUTO && ceiling < hardCeil && ABR.kbps >= ceiling - 500 && (!ABR.__autoCeilLogAt || Date.now() - ABR.__autoCeilLogAt > 60000)) {
+        if (h264KbpsAutoNow() && ceiling < hardCeil && ABR.kbps >= ceiling - 500 && (!ABR.__autoCeilLogAt || Date.now() - ABR.__autoCeilLogAt > 60000)) {
           ABR.__autoCeilLogAt = Date.now();
           console.log('h264: [abr] 自动档已到视觉无损上限 ' + ceiling + 'kbps（配置上限 ' + hardCeil + '，手动档不受此限）');
         }
@@ -2711,7 +2736,7 @@ setInterval(() => { try { h264AbrTick(); } catch { } }, 2000);
 //   只作用于「自动档 + 自研 nvenc 后端」；手动档、mf、ffmpeg 一律不动。
 function h264AutoFpsTick() {
   try {
-    if (!H264_MODE_AUTO) { h264.autoFpsCap = 0; return; }
+    if (!h264FpsAutoNow()) { h264.autoFpsCap = 0; return; }
     // 2026-11-26【真机踩到】：mf 探针是有的，但 **mf-dual 只认 {"key":1}，不支持运行中改帧率/码率**
     // —— 在 mf 上改 H264_FPS 只改了我们自己的状态显示，编码器还是按启动时的帧率跑（客户端 HUD 也不会变），
     // 等于"假降帧"。所以自动降帧暂时只对 nvenc 生效；等 mf-dual 支持热改帧率（重建 MFT 输出类型）再放开。
@@ -2750,6 +2775,53 @@ function h264AutoFpsApply(why) {
   } catch { }
 }
 try { setInterval(function () { try { h264AutoFpsTick(); } catch { } }, 1000).unref?.(); } catch { }
+// 2026-11-27【F37 帧率自动（混合模式：宽度/码率由用户定，只调帧率）】
+// 以前"帧率自动"在服务端等于手动（页面发 auto:false）→ 除了静止降 30fps 之外没有任何自适应。
+// 这里补：动态内容 + 直连 + 装得下用户固定码率 + 不超面板/解码预算 → **热切换**升帧率（不重建编码器）。
+// 静态降档由 h264AutoFpsTick 负责（30 秒静止 → 30fps）。
+try {
+  setInterval(function () {
+    try {
+      if (H264_MODE_AUTO || !h264FpsAutoNow() || !h264AnyViewer() || !h264.proc) return;
+      if (String(PEER_LINK.kind || '') === 'relay') return;
+      const _freshM = h264.motionAt && (Date.now() - Number(h264.motionAt)) < 5000;
+      const _mo = _freshM ? (Number(h264.motionScore) || 0) : null;
+      if (!(_mo !== null && _mo >= 0.01)) return;            // 只有动态内容才升
+      const _px = (Number(H264_W) || 0) * (Number(H264_H) || 0);
+      if (!(_px > 0)) return;
+      const _cfgK = Number(H264_KBPS) || 0;
+      const _decPix = Number(h264.clientDecPix) || 0;
+      const _panel = Number(h264.panelHz) || 0;
+      let _ceilF = Math.min(60, Number(fpsCap) || 120, _panel >= 30 ? _panel : 60);
+      if (_decPix > 0) { while (_ceilF > 30 && _ceilF * _px > _decPix) _ceilF = (_ceilF === 60) ? 30 : Math.floor(_ceilF / 2); }
+      let _target = 30;
+      for (const _s of [120, 90, 60, 30]) { if (_s <= _ceilF) { _target = _s; break; } }
+      if (_target <= 30) return;
+      const _bpp = (_target > 30) ? 0.09 : 0.12;
+      const _need = Math.round(_px * _target * _bpp / 1000);
+      if (_cfgK > 0 && _need > _cfgK) {
+        // 2026-11-27【F41】：原来每 15 秒刷一条"装不下 60fps → 维持 60fps"（自相矛盾且刷屏）。
+        // 现在：文案说清"保持当前帧率"，并且同一原因 1 分钟内只打一次。
+        try {
+          const _whyF = "need>" + _target + "@" + _need + "/" + _cfgK;
+          const _nowF = Date.now();
+          if (h264.__fpsLogWhy !== _whyF || !h264.__fpsLogAt || _nowF - h264.__fpsLogAt > 60000) {
+            h264.__fpsLogWhy = _whyF; h264.__fpsLogAt = _nowF;
+            console.log('h264: [fps] 动态内容，但用户固定码率 ' + _cfgK + 'kbps 装不下 ' + _target + 'fps（要 ' + _need + 'kbps）→ 保持当前 ' + H264_FPS + 'fps');
+          }
+        } catch { }
+        return;
+      }
+      if (_target !== H264_FPS) {
+        const _oldF3 = H264_FPS;
+        H264_FPS = _target;
+        try { h264.proc.stdin.write(JSON.stringify({ kbps: _cfgK || H264_KBPS, fps: H264_FPS }) + '\n'); } catch { }
+        try { console.log('h264: [fps] 帧率自动（动态 ' + _mo.toFixed(3) + '）' + _oldF3 + ' → ' + H264_FPS + 'fps（热切换，宽度/码率不动）'); } catch { }
+        h264.__fpsUpAt = Date.now(); h264.fpsUpFrom = _oldF3; h264.fpsUpAt = Date.now();
+      }
+    } catch { }
+  }, 15000).unref?.();
+} catch { }
 
 // 2026-11-22【弱后端自动降档 · 混合显卡真机实测】核显（mf）和 ffmpeg 兜底路的瓶颈**不是 CPU**，
 // 而是"等 GPU/回读"：AMD 610M + HDR 实测 2304×1440 只能 25~54fps（map 10~25ms/帧），1280×800 能到 59。
@@ -13115,6 +13187,26 @@ async function handler(req, res) {
     req.on('end', () => {
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
+      const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+      // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
+      // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
+      // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
+      // 实测被标成"全手动"，"全手动"又被标成"全自动"（自锁）。
+      try {
+        if (m && (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean")) {
+          if (typeof m.autoFps === "boolean") H264_AUTO_FPS = !!m.autoFps;
+          if (typeof m.autoKbps === "boolean") H264_AUTO_KBPS = !!m.autoKbps;
+          H264_MODE_AUTO = (!!H264_AUTO_FPS && !!H264_AUTO_KBPS);
+          h264.autoFlagsAt = Date.now();
+          const _dimTag = String(!!H264_AUTO_FPS) + String(!!H264_AUTO_KBPS);
+          if (h264.__dimLog !== _dimTag) {
+            h264.__dimLog = _dimTag;
+            const _name = H264_MODE_AUTO ? "全自动" : (H264_AUTO_FPS ? "帧率自动" : (H264_AUTO_KBPS ? "码率自动" : "全手动"));
+            try { console.log("h264: [mode] 维度标记 autoFps=" + (H264_AUTO_FPS ? 1 : 0) + " autoKbps=" + (H264_AUTO_KBPS ? 1 : 0) + " → " + _name); } catch { }
+          }
+        }
+      } catch { }
       const hw = Number(m.hwnd) || 0;
       const prevWin = H264_WIN;
       H264_WIN = hw > 0 ? Math.round(hw) : 0;
@@ -13148,6 +13240,26 @@ async function handler(req, res) {
       const jr = (code, obj) => { try { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); } catch { } };
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
+      const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+      // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
+      // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
+      // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
+      // 实测被标成"全手动"，"全手动"又被标成"全自动"（自锁）。
+      try {
+        if (m && (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean")) {
+          if (typeof m.autoFps === "boolean") H264_AUTO_FPS = !!m.autoFps;
+          if (typeof m.autoKbps === "boolean") H264_AUTO_KBPS = !!m.autoKbps;
+          H264_MODE_AUTO = (!!H264_AUTO_FPS && !!H264_AUTO_KBPS);
+          h264.autoFlagsAt = Date.now();
+          const _dimTag = String(!!H264_AUTO_FPS) + String(!!H264_AUTO_KBPS);
+          if (h264.__dimLog !== _dimTag) {
+            h264.__dimLog = _dimTag;
+            const _name = H264_MODE_AUTO ? "全自动" : (H264_AUTO_FPS ? "帧率自动" : (H264_AUTO_KBPS ? "码率自动" : "全手动"));
+            try { console.log("h264: [mode] 维度标记 autoFps=" + (H264_AUTO_FPS ? 1 : 0) + " autoKbps=" + (H264_AUTO_KBPS ? 1 : 0) + " → " + _name); } catch { }
+          }
+        }
+      } catch { }
       // 2026-11-16（P0-1/P0-3）：分流请求里也带 devCap（页面 stream-pick 发的），
       // 先把它记下来 —— 第二路档位要靠"设备能力上限"来算（s2PlanFor → devProfCeiling）。
       try { devProfNoteCap(String(m.client || ''), m.devCap); } catch { }
@@ -13476,6 +13588,26 @@ async function handler(req, res) {
       };
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
+      const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+      // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
+      // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
+      // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
+      // 实测被标成"全手动"，"全手动"又被标成"全自动"（自锁）。
+      try {
+        if (m && (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean")) {
+          if (typeof m.autoFps === "boolean") H264_AUTO_FPS = !!m.autoFps;
+          if (typeof m.autoKbps === "boolean") H264_AUTO_KBPS = !!m.autoKbps;
+          H264_MODE_AUTO = (!!H264_AUTO_FPS && !!H264_AUTO_KBPS);
+          h264.autoFlagsAt = Date.now();
+          const _dimTag = String(!!H264_AUTO_FPS) + String(!!H264_AUTO_KBPS);
+          if (h264.__dimLog !== _dimTag) {
+            h264.__dimLog = _dimTag;
+            const _name = H264_MODE_AUTO ? "全自动" : (H264_AUTO_FPS ? "帧率自动" : (H264_AUTO_KBPS ? "码率自动" : "全手动"));
+            try { console.log("h264: [mode] 维度标记 autoFps=" + (H264_AUTO_FPS ? 1 : 0) + " autoKbps=" + (H264_AUTO_KBPS ? 1 : 0) + " → " + _name); } catch { }
+          }
+        }
+      } catch { }
       // 2026-11-24【策略收口·第二处（真机实测发现）】：
       // 只在 h264Start 里压是不够的 —— 手机现场：起编码器时压到 1920x30，
       // 但页面随后的 auto 改档请求又把 H264_FPS 提回 60（实测 w=1440 fps=60，中继上只到 16fps）。
@@ -13551,7 +13683,9 @@ async function handler(req, res) {
       try {
         if (m.auto === true || m.auto === false) {
           const _before = H264_MODE_AUTO;
-          h264ModeNote(_dpcid, m.auto === true);
+          // 2026-11-27【F42】：有维度标记时，"自动"=两项都自动（H264_MODE_AUTO 已由标记算出）
+        const _dimPresent = (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean");
+        h264ModeNote(_dpcid, _dimPresent ? !!H264_MODE_AUTO : (m.auto === true));
           if (_before !== H264_MODE_AUTO) {
             try { console.log('h264: [mode] 全自动=' + (H264_MODE_AUTO ? 1 : 0) + '（来自 client=' + String(_dpcid || '-').slice(0, 12)
               + (String(PRIMARY_OWNER.client || '') === _dpcid ? ' =主路主人' : '；主人 ' + String(PRIMARY_OWNER.client || '无').slice(0, 12)) + '）'); } catch { }
@@ -13805,14 +13939,26 @@ async function handler(req, res) {
             m.fps = Math.min(fpsWant, cfgF0);
             // 2026-11-26【自动档按内容调帧率】：客户端每 8 秒会把帧率写回自己的请求 —— 这里把它记成"基准"，
             // 静止时由 h264AutoFpsTick 夹到 30，有变化再回到这个基准（不跟客户端打架）。
-            try { if (H264_MODE_AUTO && Number(m.fps) > 0) h264.autoFpsBase = Number(m.fps); } catch { }
+            try { if (h264FpsAutoNow() && Number(m.fps) > 0) h264.autoFpsBase = Number(m.fps); } catch { }
+            // 2026-11-27【F36 诊断】：记录这次请求有没有带按维度的自动标记 ——
+            // 用来区分"手机还在跑旧页面（没带）"和"用户明确选了全手动（带了 false）"。
+            try { if (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean") h264.autoFlagsAt = Date.now(); } catch { }
+            try { if (typeof m.autoFps === "boolean") H264_AUTO_FPS = !!m.autoFps; } catch { }
+            try { if (typeof m.autoKbps === "boolean") H264_AUTO_KBPS = !!m.autoKbps; } catch { }
+            // 2026-11-27【F39】：老页面的 auto 与新的两个维度曾经混用，会出现"标签说全手动、两个维度却是 1"的自相矛盾。
+            // 规则：只要这次请求带了维度标记，就以**维度**为唯一真相（两项都自动 = 全自动）。
+            try {
+              if (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean") {
+                H264_MODE_AUTO = (!!H264_AUTO_FPS && !!H264_AUTO_KBPS);
+              }
+            } catch { }
             // 2026-11-27【F20 需要】：记住面板刷新率与解码像素预算，供"帧率回升"判据用
             // 2026-11-27【F35 面板刷新率平滑】：自适应刷新面板（LTPO）会在"跟着内容降频"和"满血"之间跳
             // （实测同一台手机 52Hz / 113Hz 交替上报）。直接用瞬时值会让帧率档在 30↔90 之间抖，
             // 而每次改帧率虽然已走热切换（F34），但会白改。这里取最近 6 次上报的**最大值**，
             // 只降不升（面板真降频时，由"设备压力"那套（F29）来收，不靠这个值）。
             try {
-              if (H264_MODE_AUTO && Number(m.maxFps) >= 30) {
+              if (Number(m.maxFps) >= 30) {
                 const _hz = Number(m.maxFps);
                 if (!Array.isArray(h264.panelHist)) h264.panelHist = [];
                 h264.panelHist.push(_hz);
@@ -13820,8 +13966,8 @@ async function handler(req, res) {
                 h264.panelHz = Math.max.apply(null, h264.panelHist);
               }
             } catch { }
-            try { if (H264_MODE_AUTO && Number(m.decPix) > 0) h264.clientDecPix = Number(m.decPix); } catch { }
-            try { if (H264_MODE_AUTO && h264.autoFpsCap > 0) m.fps = Math.min(m.fps, h264.autoFpsCap); } catch { }
+            try { if (Number(m.decPix) > 0) h264.clientDecPix = Number(m.decPix); } catch { }
+            try { if (h264FpsAutoNow() && h264.autoFpsCap > 0) m.fps = Math.min(m.fps, h264.autoFpsCap); } catch { }
           }
         } catch { }
         // 2026-11-19（重连死循环的最后一道闸）：自动请求不得超过配置宽度。
@@ -14128,6 +14274,16 @@ async function handler(req, res) {
       // 2026-11-09：这里也走实验模式的上下限（否则页面调 240fps/100Mbps 会被静默压回 60/40000）。
       if (Number.isFinite(f)) H264_FPS = Math.max(10, Math.min(fpsCap, Math.round(f)));
       if (Number.isFinite(k)) H264_KBPS = Math.max(2000, Math.min(kbpsCap, Math.round(k)));
+      // 2026-11-27【F43 手动档热更新】：全手动 / 帧率手选时，改 fps 或 kbps 以前只改内存变量，
+      // 编码器还在按旧参数跑（实测：请求 30fps，流一直是 120fps）。这里直接写 stdin 热更新；
+      // 宽度变了不在这里处理（分辨率必须重建编码器，交给原有逻辑）。
+      try {
+        const _onlyFR = (H264_W === _preW) && (H264_FPS !== _preF || H264_KBPS !== _preK);
+        if (_onlyFR && h264.proc && h264.proc.stdin && !h264.proc.__mf && !h264.proc.__pre) {
+          h264.proc.stdin.write(JSON.stringify({ kbps: H264_KBPS, fps: H264_FPS }) + "\n");
+          try { console.log('h264: [hot] 手动档参数热更新 fps ' + _preF + '→' + H264_FPS + ' / kbps ' + _preK + '→' + H264_KBPS + '（不重启）'); } catch { }
+        }
+      } catch { }
       // 2026-11-10：防"高帧率 + 低码率"把 NVENC 弄崩。
       // 实测 2560x1600@240fps + 30000kbps 时 ffmpeg 直接 exit -8（每帧只有 125 字节码率预算，
       // 编码器拒绝），表现为黑屏、等很久不恢复、日志里反复 "ffmpeg exit 4294967256"。
@@ -14393,6 +14549,26 @@ async function handler(req, res) {
       const n = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : 0);
       let m = {};
       try { m = JSON.parse(b || '{}'); } catch { }
+      // 2026-11-27【F43】：记下请求前的运行参数 —— 用来判断"这次只改了帧率/码率"还是"改了宽度"。
+      const _preW = H264_W, _preF = H264_FPS, _preK = H264_KBPS;
+      // 2026-11-27【F42】：按维度的自动标记必须在这里（body 一解析完）就读 ——
+      // 原来写在 [auto-up] 块里，而那个块只有"当前已经是全自动"才进，
+      // 于是「帧率自动 / 码率自动」这类 auto:false 的请求永远读不到自己的标记，
+      // 实测被标成"全手动"，"全手动"又被标成"全自动"（自锁）。
+      try {
+        if (m && (typeof m.autoFps === "boolean" || typeof m.autoKbps === "boolean")) {
+          if (typeof m.autoFps === "boolean") H264_AUTO_FPS = !!m.autoFps;
+          if (typeof m.autoKbps === "boolean") H264_AUTO_KBPS = !!m.autoKbps;
+          H264_MODE_AUTO = (!!H264_AUTO_FPS && !!H264_AUTO_KBPS);
+          h264.autoFlagsAt = Date.now();
+          const _dimTag = String(!!H264_AUTO_FPS) + String(!!H264_AUTO_KBPS);
+          if (h264.__dimLog !== _dimTag) {
+            h264.__dimLog = _dimTag;
+            const _name = H264_MODE_AUTO ? "全自动" : (H264_AUTO_FPS ? "帧率自动" : (H264_AUTO_KBPS ? "码率自动" : "全手动"));
+            try { console.log("h264: [mode] 维度标记 autoFps=" + (H264_AUTO_FPS ? 1 : 0) + " autoKbps=" + (H264_AUTO_KBPS ? 1 : 0) + " → " + _name); } catch { }
+          }
+        }
+      } catch { }
       // 2026-11-14（P4 服务端兜底）：客户端切后台时 Android WebView 会把 JS 冻结，
       // 页面里 120 秒的 setTimeout、以及原生到点后 evaluateJavascript 调的停流，实测**两条路都不触发**
       // （真机验证：page-bg-120s / app-bg-120s 各 0 次，而客户端后台期间 diag 直接停了）。
@@ -14754,7 +14930,8 @@ async function handler(req, res) {
       policy: (function () {
         try {
           const d = policyDecide({
-            mode: H264_MODE_AUTO ? 'auto' : 'manual',
+            mode: H264_MODE_AUTO ? 'auto' : (h264FpsAutoNow() || h264KbpsAutoNow() ? 'mixed' : 'manual'),
+      autoFps: h264FpsAutoNow() ? 1 : 0, autoKbps: h264KbpsAutoNow() ? 1 : 0,
             link: PEER_LINK.kind || 'unknown',
             tier: currentAutoTier(),
             devCap: (DEVICE && DEVICE.caps) || null,
@@ -14766,6 +14943,15 @@ async function handler(req, res) {
             // 2026-11-27【模式归属】：现在"全自动/手动"按主路主人记账（审计 F5），这里把
             // "是谁定的"回显出来 —— 多设备现场排查第一件事就是看这个。
             modeOwner: String(PRIMARY_OWNER.client || '').slice(0, 12) || '',
+            // 2026-11-27【F36】：四种模式在服务端的真实语义（1=该维度自动）
+            autoFps: h264FpsAutoNow() ? 1 : 0, autoKbps: h264KbpsAutoNow() ? 1 : 0,
+            // 2026-11-27【诊断】：手机有没有真的把按维度标记发上来（0=还在跑旧页面）
+            autoFlagsSeen: h264.autoFlagsAt ? 1 : 0,
+            // 2026-11-27【F39】：标签只看两个维度（不再混用 H264_MODE_AUTO，避免自相矛盾）
+            autoDim: (function () {
+              const _f = h264FpsAutoNow(), _k = h264KbpsAutoNow();
+              return (_f && _k) ? "全自动" : (_f ? "帧率自动" : (_k ? "码率自动" : "全手动"));
+            })(),
             modeBy: (function () {
               try {
                 const o = String(PRIMARY_OWNER.client || '').slice(0, 40);

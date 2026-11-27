@@ -2139,7 +2139,8 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown
   var useK = HQMODE.autoKbps ? HQMODE.autoStartKbps : HQMODE.lastKbps;
   // 2026-11-14：改画质请求一律带 client（默认"全自动"以前不带 → 被服务端守卫拒绝，自动画质永远设不上）；
   // 第二路时 _qBody 会自动补 stream:2，只改自己那一路。
-  var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps });
+  // 2026-11-27【F36】：按维度上报 —— 帧率自动/码率自动是两种不同的自动，服务端要分别知道。
+  var body = _qBody({ fps: useF, kbps: useK, auto: HQMODE.autoFps && HQMODE.autoKbps, autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps });
   // 2026-11-18（"总是复现"根因之一）：启动时回放历史偏好 ≠ 用户此刻改档。
   // 带 persist:false 让服务端**只改运行时不写配置文件** —— 否则临时降档会被固化成永久配置。
   try { if (noPersist) body.persist = false; } catch (e) { }
@@ -2321,7 +2322,9 @@ function __hqFollowSrvProf() {
     var now = Date.now();
     if (now - (Number(HQMODE.srvProfAppliedAt) || 0) < 60000) return;
     HQMODE.srvProfAppliedAt = now;
-    var b = { fps: lowerF ? f : (eff || f), auto: true };
+    // 2026-11-27【F40】：原来写死 auto:true —— 会把服务端模式覆盖回「全自动」
+    // （实测：切到帧率自动后又被这条请求翻回去，status 里两维度都变成 1）。改为按维度上报。
+    var b = { fps: lowerF ? f : (eff || f), auto: (!!HQMODE.autoFps && !!HQMODE.autoKbps), autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps };
     if (lowerW) b.width = w;
     _hqSay('这台设备解码跟不上，自动降到 ' + (lowerW ? (w + '×') : '') + (b.fps || '') + '…', '#ffb454');
     try { console.log('devcap: 跟随服务端档位 → ' + (lowerW ? (w + 'x') : '') + b.fps + '@' + (Number(p.kbps) || '?')); } catch (e) { }
@@ -3069,7 +3072,8 @@ async function autoqApply(kbps) {
   AUTOQ.kbps = Math.max(6000, Math.min(100000, Math.round(Number(kbps) || 12000)));   // 2026-11-17：跟配置走，不再写死 20M
   AUTOQ.lastApply = Date.now();
   try { localStorage.setItem('hqAutoKbps', String(AUTOQ.kbps)); } catch (e) { }
-  try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody({ kbps: AUTOQ.kbps, auto: true })) }); } catch (e) { }
+  // 2026-11-27【F40】：原来写死 auto:true —— 会在「码率自动」时把帧率也翻成自动。改为按维度上报。
+  try { await fetch('/h264-quality', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(_qBody({ kbps: AUTOQ.kbps, auto: (!!HQMODE.autoFps && !!HQMODE.autoKbps), autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps })) }); } catch (e) { }
 }
 function autoqTick() {
   if (!AUTOQ.on) return;
