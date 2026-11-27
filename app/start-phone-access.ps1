@@ -1,4 +1,14 @@
 ﻿param([switch]$Quiet)
+# 2026-11-27 S3/F17: mask ?k= in printed URLs when stdout is redirected (supervisor/autostart logs).
+# MUST be top-level: PS functions are scoped to the block they are defined in; putting this inside one
+# banner branch made the other branch throw "Mask-KeyUrl is not recognized" and leak the plaintext URL.
+$script:__maskKey = $true
+try { $script:__maskKey = [bool][Console]::IsOutputRedirected } catch { $script:__maskKey = $true }
+function Mask-KeyUrl([string]$u) {
+    if (-not $u) { return $u }
+    if (-not $script:__maskKey) { return $u }
+    return [regex]::Replace($u, '(?<=[?&])k=[^&\s]+', 'k=******')
+}
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
@@ -356,15 +366,6 @@ if ($enableWebConsole) {
     Write-Qr $loginUrl (Join-Path $here 'login-url.txt') (Join-Path $here 'qr-login.png') | Out-Null
   }
   if ($qrPath -and -not $Quiet) { Start-Process -FilePath $qrPath }
-# 2026-11-27 S3: mask ?k= in printed URLs when stdout is redirected (supervisor/autostart logs).
-# The full URLs are still written to screen-url.txt / screen-url-ip.txt / phone-url.txt / QR files.
-$script:__maskKey = $true
-try { $script:__maskKey = [bool][Console]::IsOutputRedirected } catch { $script:__maskKey = $true }
-function Mask-KeyUrl([string]$u) {
-    if (-not $u) { return $u }
-    if (-not $script:__maskKey) { return $u }
-    return [regex]::Replace($u, '(?<=[?&])k=[^&\s]+', 'k=******')
-}
 
 
   Write-Host ''
