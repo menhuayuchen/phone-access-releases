@@ -717,9 +717,28 @@ body.ha-right #paHandle {
     #paPad::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 0;
                     background: linear-gradient(142deg, rgba(255,255,255,.34) 0%, rgba(255,255,255,.06) 38%, rgba(255,255,255,0) 62%); }
     #paPad.on { display: block; }
-    /* 老 WebView / 不支持 backdrop-filter 时退化成更实的白，保证"仍看得清边界"而不是变成透明玻璃渣 */
+    /* 2026-11-27 第二版兜底（用户真机截图暴露）：**没有毛玻璃就不许装白墙**。
+       旧兜底写的是 rgba(255,255,255,.92) —— 那等于"完全不透明"，用户看到的是一块白板。
+       现在：模糊不可用时走"雾面模式"（#paPad.noblur，由 JS 用 CSS.supports 实测后加），
+       白纱由 JS 缩到 0.6 倍（约 33%），另外给每一个"有字的小块"自己背一层白 —— 可读性靠局部，不靠整面白墙。 */
+    #paPad.noblur #paPadHint { background: rgba(255,255,255,.66); border-radius: 99px;
+                               padding: calc(2px * var(--uis)) calc(9px * var(--uis));
+                               left: calc(38px * var(--uis)); right: calc(38px * var(--uis)); }
+    #paPad.noblur #paPadX, #paPad.noblur #paPadS { border-radius: 99px; background: rgba(255,255,255,.6);
+                                                   width: calc(24px * var(--uis)); height: calc(24px * var(--uis));
+                                                   top: calc(0px * var(--uis)); }
+    #paPad.noblur #paPadX { right: calc(4px * var(--uis)); }
+    #paPad.noblur #paPadS { right: calc(30px * var(--uis)); }
+    /* 设置页字多且小，雾面模式下必须自己背一层更实的白（面积小，不影响"面板透"的整体观感） */
+    #paPad.noblur #paPadSet { background: rgba(255,255,255,.82); border-radius: calc(16px * var(--uis));
+                              border: 1px solid rgba(255,255,255,.85); }
+    #paPad.noblur::after { background: linear-gradient(142deg, rgba(255,255,255,.18) 0%, rgba(255,255,255,0) 55%); }
+    /* 雾面模式没有模糊做"衬底"，压在白窗口上时白描边会看丢 → 补一道很淡的深色内细线，任何背景上都认得出边界 */
+    #paPad.noblur { box-shadow: 0 calc(10px * var(--uis)) calc(28px * var(--uis)) rgba(6,10,18,.30),
+                                 inset 0 0 0 1px rgba(28,42,58,.18); }
     @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-      #paPad { background: rgba(255,255,255,.92); }
+      /* 纯 CSS 兜底（万一 JS 那条没跑）：至少别退成实白 */
+      #paPad { background: rgba(255,255,255,.33); }
     }
     /* 拖拽中只加"被按住"的观感（描边+内阴影），不再改底色 —— 否则会和用户设的透明度抢 */
     #paPad.pad-drag { border-color: rgba(255,255,255,1);
@@ -7448,7 +7467,7 @@ window.__paMouseDelta = function (dx, dy) {
       lastX: 0, lastY: 0, startAt: 0, moveDist: 0,
       holdTimer: 0, holding: false,
       twoAt: 0, twoMoved: 0, twoLastY: 0, wheelAcc: 0,
-      lastTapAt: 0, prevReal: null, hintTimer: 0,
+      lastTapAt: 0, prevReal: null, hintTimer: 0, blurOk: true, warnedNoBlur: false,
       stat: { mm: 0, wheel: 0, click: 0, right: 0, hold: 0, dup: 0 }
     };
     // 灵敏度 1.6 是起点（和游戏鼠标同一个数）；透明度 0.55 是"苹果玻璃"那版的定稿值（0.72 会变死白）。
@@ -7459,6 +7478,15 @@ window.__paMouseDelta = function (dx, dy) {
       var _av = Number(localStorage.getItem(KEY_ALPHA));
       if (_av >= 0.40 && _av <= 0.94) S.alpha = _av;
     } catch (eSens) { }
+
+    // 2026-11-27（用户真机截图暴露的真问题）：这台平板的 WebView 实测**没有** backdrop-filter ——
+    // 我的兜底当时写成 rgba(255,255,255,.92)，于是"毛玻璃"变成"一块白板"，透明全丢。
+    // 判据用 CSS.supports 现场实测（不猜型号、不猜版本），不支持就走"雾面模式"：
+    // 白纱缩到 0.6 倍，可读性交给有字的小块自己背白底（见 CSS 里的 #paPad.noblur ...）。
+    try {
+      S.blurOk = !!(window.CSS && CSS.supports
+        && (CSS.supports('backdrop-filter: blur(1px)') || CSS.supports('-webkit-backdrop-filter: blur(1px)')));
+    } catch (eB0) { S.blurOk = false; }
 
     // ---- 几何：位置/大小记在 localStorage，认不出来就回默认 --------------------
     function vw() { return window.innerWidth || 0; }
@@ -7490,13 +7518,16 @@ window.__paMouseDelta = function (dx, dy) {
     }
     function rectSave() { try { localStorage.setItem(KEY_RECT, JSON.stringify(S.rect)); } catch (eR2) { } }
     // 透明度：CSS 里三档白分上/中/下，这里只改三个变量（保持"上亮下柔"的关系，不会因为调透明度变成一块死白）
+    // 2026-11-27：模糊不可用的设备（雾面模式）整体缩到 0.6 倍 —— 没有模糊还用 55% 白就是一块白板，
+    // 用户真机截图上正是这么暴露的（面板压在亮绿崖壁和暗部上颜色几乎一样 = 背后根本没透过来）。
     function padApplyAlpha() {
       if (!S.el) return;
-      var a = S.alpha;
+      var k = S.blurOk ? 1 : 0.6;
+      var a = S.alpha * k;
       try {
-        S.el.style.setProperty('--padA1', Math.max(0.34, a).toFixed(2));
-        S.el.style.setProperty('--padA2', Math.max(0.28, a - 0.12).toFixed(2));
-        S.el.style.setProperty('--padA3', Math.max(0.24, a - 0.18).toFixed(2));
+        S.el.style.setProperty('--padA1', Math.max(0.20, a).toFixed(2));
+        S.el.style.setProperty('--padA2', Math.max(0.16, a - 0.12 * k).toFixed(2));
+        S.el.style.setProperty('--padA3', Math.max(0.13, a - 0.18 * k).toFixed(2));
       } catch (eA) { }
     }
     function applyRect() {
@@ -7555,6 +7586,7 @@ window.__paMouseDelta = function (dx, dy) {
       el.id = 'paPad';
       el.setAttribute('role', 'group');
       el.setAttribute('aria-label', '虚拟触控板');
+      if (!S.blurOk) el.classList.add('noblur');     // 没有背景模糊 → 雾面模式（真半透 + 局部白底）
       var grab = document.createElement('div');
       grab.id = 'paPadGrab';
       grab.title = '按住拖动，移动整块面板';
@@ -7615,6 +7647,15 @@ window.__paMouseDelta = function (dx, dy) {
       setNote.textContent = '灵敏度越大，同样的手指位移推得越远（和 Windows 的“提高指针精确度”叠加）。'
         + '透明度是这块白玻璃的不透明程度，压暗画面时调高一点更清爽。';
       set.appendChild(setNote);
+      // 渲染模式自述：真机上"看起来不透明"只有一个原因 —— 这台 WebView 没有背景模糊。
+      // 把它写在设置里，以后谁看着不对都能一眼知道是设备能力还是参数问题。
+      var setRender = document.createElement('div');
+      setRender.className = 'padSetNote';
+      setRender.textContent = S.blurOk
+        ? '渲染：毛玻璃（背景模糊可用）'
+        : '渲染：雾面（这台设备的 WebView 不支持背景模糊，已自动改成真半透明；透明度调高一点更好认字）';
+      set.appendChild(setRender);
+      S.setRender = setRender;
       var reset = document.createElement('button');
       reset.type = 'button'; reset.className = 'padReset';
       reset.textContent = '恢复默认（大小 / 位置 / 灵敏度 / 透明度）';
@@ -7856,6 +7897,10 @@ window.__paMouseDelta = function (dx, dy) {
       padCursorTake();
       padReleaseAll();
       paintBtn();
+      if (!S.blurOk && !S.warnedNoBlur) {
+        S.warnedNoBlur = true;
+        padNote('这台设备不支持背景模糊：触控板已用「真半透明」模式（⚙ → 透明度 可调）', 3000);
+      }
       try {
         if (S.hint) {
           S.hint.style.opacity = '1';
