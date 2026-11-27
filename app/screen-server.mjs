@@ -1,4 +1,4 @@
-﻿import { PAGE, PAGE_VER } from './page.mjs';
+import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
@@ -412,8 +412,28 @@ function peerLinkRefresh(force) {
       const lp = pickLinkPeer(peers);
       const pick = lp.pick || null;
       const prev = PEER_LINK.kind;
-      PEER_LINK.kind = lp.kind || '';
-      PEER_LINK.why = String(lp.why || '');
+      // 2026-11-27【F21：状态滞后会让"直连"被误判成中继】
+      // 现场：`tailscale status --json` 报 peer `CurAddr=''` + `Relay=tok`（像中继），
+      // 但 `tailscale ping neo8` 明确是 **direct [2409:8900:…]:60396，71ms**。
+      // 状态里的 CurAddr 是懒更新的：连上后可能长时间为空 → 我们判 relay → 起流时按中继压档
+      // → 用户"明明是直连，画质却一直 1280×800"。
+      // 交叉校验：客户端每 5 秒上报 rtt；**中继（东京/新加坡）不可能 60~70ms**。
+      // 只有"状态说中继 + 实测 rtt<120ms + 数据新鲜"才翻成直连，方向保守（反过来不动）。
+      let _kindNow = String(lp.kind || '');
+      let _whyNow = String(lp.why || '');
+      let _override = '';
+      try {
+        const _freshRtt = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000);
+        const _rttNow = _freshRtt ? (Number(h264.clientRtt) || 0) : 0;
+        if (_kindNow === 'relay' && _freshRtt && _rttNow > 0 && _rttNow < 120) {
+          _override = 'status=relay 但客户端实测 rtt=' + Math.round(_rttNow) + 'ms → 按直连';
+          _kindNow = 'direct';
+          _whyNow = 'Tailscale 状态滞后（CurAddr 为空），但实测 RTT 只有 ' + Math.round(_rttNow) + 'ms（中继不可能这么低）→ 按直连处理';
+        }
+      } catch { }
+      PEER_LINK.override = _override;
+      PEER_LINK.kind = _kindNow;
+      PEER_LINK.why = _whyNow;
       PEER_LINK.relay = (PEER_LINK.kind === 'relay') ? String(pick.relayZh || pick.relay || '') : '';
       // 2026-11-24：记下"两端各自的家中继" —— 用户问"为什么电脑和手机走的不是同一个中继"，
       // 答案就在这两个字段：家不同 → 流量要 DERP→DERP 转发 → 往返是两段之和（现场 500~800ms）。
@@ -14503,6 +14523,9 @@ async function handler(req, res) {
         peerHsAgeMs: (PEER_LINK.peerHsAgeMs === null || PEER_LINK.peerHsAgeMs === undefined) ? null : Number(PEER_LINK.peerHsAgeMs),
         peerDirect: PEER_LINK.peerDirect, peerCurAddr: PEER_LINK.peerCurAddr || '',
         selfDerp: PEER_LINK.selfDerp || '', peerRelay: PEER_LINK.peerRelay || '',
+        // 2026-11-27【F21】：Tailscale 状态说中继、但客户端实测 RTT 太低被翻成直连时，这里会写明原因
+        override: PEER_LINK.override || '',
+        clientRttMs: (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0,
       },
       // 2026-11-26【自动档阶梯的可诊断化】：第几级 / 干净窗口累计多久 / 冷却还剩多久 / 观察窗还剩多久。
       // 客户问"自动档什么时候能自己变清楚"时，这一块就是答案。
