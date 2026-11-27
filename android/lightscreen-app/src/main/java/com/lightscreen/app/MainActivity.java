@@ -137,6 +137,8 @@ public class MainActivity extends Activity {
     private boolean clipSyncWanted = false;   // 用户在页面上把开关打开了
     private boolean clipPolling = false;
     private String clipLastSet = "";          // 刚由电脑写进手机的文本（防止回声又发回电脑）
+    private String clipLastPushed = "";       // 最近一次已经从手机推到电脑的文本（去重）
+    private boolean clipBaselineDone = false; // 首次只记起点，不把手机上早先的旧内容倒给电脑
     private long clipLastSetAt = 0L;
     private FrameLayout root;
 
@@ -655,8 +657,12 @@ public class MainActivity extends Activity {
     /** 页面开关落地：打开就挂监听 + 起 4 秒轮询，关掉就全部摘掉。 */
     private void setClipSyncEnabled(boolean on) {
         clipSyncWanted = on;
-        if (on) startClipSync();
-        else stopClipSync();
+        if (on) {
+            startClipSync();
+        } else {
+            clipBaselineDone = false;   // 下次再开重新记起点
+            stopClipSync();
+        }
     }
 
     private void startClipSync() {
@@ -670,6 +676,13 @@ public class MainActivity extends Activity {
             try { clipMgr.removePrimaryClipChangedListener(clipListener); } catch (Throwable ignored) { }
             clipMgr.addPrimaryClipChangedListener(clipListener);
             startClipPolling();
+            // 2026-11-27：Android 10+ 在别的 App 里复制时我们读不到剪贴板，
+            // 只能等「切回轻屏」这一刻补一次。首次只记起点（baseline），之后每次都补推。
+            final boolean baseline = !clipBaselineDone;
+            clipBaselineDone = true;
+            clipHandler.postDelayed(new Runnable() {
+                @Override public void run() { pushCurrentClipboard(baseline); }
+            }, baseline ? 300 : 900);
         } catch (Throwable ignored) { }
     }
 
@@ -700,12 +713,23 @@ public class MainActivity extends Activity {
         }
     };
 
-    /** 手机剪贴板变了 → 交给页面发到电脑。 */
-    private void onPhoneClipboardChanged() {
+    /**
+     * 手机 → 电脑：把当前手机剪贴板推给页面。
+     *
+     * 2026-11-27 真机（RMX8899 / Android 16）报「电脑收不到手机的」后的修法：
+     * Android 10+ 只允许**有输入焦点**的 App 读剪贴板。用户在微信/QQ 里复制的那一刻，
+     * 轻屏在后台 → 监听器即便触发，getPrimaryClip() 也返回 null，于是"复制了但电脑没反应"。
+     * 现在补两条入口：
+     *   ① 监听器（App 在前台时复制，例如页面里选中文字）
+     *   ② **回到前台时主动读一次**（最常用的路径：别的 App 里复制 → 切回轻屏）
+     * baseline=true 表示只是记一个起点（刚打开开关时不要把手机上早先的旧内容倒给电脑）。
+     */
+    private void pushCurrentClipboard(final boolean baseline) {
         if (!clipSyncWanted) return;
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 try {
+                    if (clipMgr == null) clipMgr = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                     if (clipMgr == null) return;
                     android.content.ClipData clip = clipMgr.getPrimaryClip();
                     if (clip == null || clip.getItemCount() <= 0) return;
@@ -714,8 +738,11 @@ public class MainActivity extends Activity {
                     String t = cs.toString();
                     if (t == null || t.length() == 0) return;
                     if (t.length() > 60000) return;   // 与服务端 64KB 上限对齐，超长的直接不发
-                    // 防回声：刚由电脑写进来的文本，监听器也会触发一次，不要立刻又发回电脑
+                    if (baseline) { clipLastPushed = t; return; }          // 只记起点，不发送
+                    if (t.equals(clipLastPushed)) return;                  // 没换过
+                    // 防回声：刚由电脑写进来的文本不要再发回电脑
                     if (t.equals(clipLastSet) && (System.currentTimeMillis() - clipLastSetAt) < 8000L) return;
+                    clipLastPushed = t;
                     if (web != null) {
                         web.evaluateJavascript("(window.paClipPush&&window.paClipPush(" + jsString(t) + "))", null);
                     }
@@ -724,12 +751,19 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 手机剪贴板变了（监听器入口）→ 走同一条推送路径。 */
+    private void onPhoneClipboardChanged() {
+        pushCurrentClipboard(false);
+    }
+
     /** 电脑 → 手机：写进系统剪贴板，并记下来防止回声。 */
     private void writePhoneClipboard(String text) {
         try {
             if (clipMgr == null) clipMgr = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             clipLastSet = text == null ? "" : text;
             clipLastSetAt = System.currentTimeMillis();
+            // 这段文字本来就在电脑上，不需要再推回去
+            clipLastPushed = clipLastSet;
             clipMgr.setPrimaryClip(android.content.ClipData.newPlainText("轻屏", clipLastSet));
         } catch (Throwable ignored) { }
     }
