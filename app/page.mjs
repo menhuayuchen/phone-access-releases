@@ -927,7 +927,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-27.06';
+  const PA_PAGE_VER = '2026-11-27.07';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -16132,10 +16132,20 @@ bindImg(img);
     var clipSyncOn = false;
     try { clipSyncOn = !!(clipBridgeOk && localStorage.getItem('pa.clipSync') === '1'); } catch (ec0) { }
     var clipLastSeen = '';
-    function clipApply(on) {
+    function clipApply(on, restore) {
       clipSyncOn = !!(on && clipBridgeOk);
       try { localStorage.setItem('pa.clipSync', clipSyncOn ? '1' : '0'); } catch (ec1) { }
-      try { if (window.paAppBridge && window.paAppBridge.clipSync) window.paAppBridge.clipSync(clipSyncOn); } catch (ec2) { }
+      try {
+        var br = window.paAppBridge;
+        if (br && br.clipSync) {
+          if (restore) {
+            // 页面加载恢复：告诉壳"这不是用户刚拨的开关"，别把刚复制的内容当成基线吞掉
+            try { br.clipSync(clipSyncOn, true); } catch (eR) { br.clipSync(clipSyncOn); }
+          } else {
+            br.clipSync(clipSyncOn);
+          }
+        }
+      } catch (ec2) { }
       if (clipSyncOn) setTimeout(function () { try { window.paClipPull(); } catch (ec3) { } }, 600);
     }
     window.__paClipSync = {
@@ -16169,8 +16179,14 @@ bindImg(img);
           .catch(function () { });
       } catch (ec6) { }
     };
-    // 上次开着同步、这次进来要接着生效 → 告诉壳重新开始监听与轮询
-    if (clipSyncOn) { try { if (window.paAppBridge.clipSync) window.paAppBridge.clipSync(true); } catch (ec7) { } }
+    // 上次开着同步、这次进来要接着生效 → 告诉壳重新开始监听与轮询。
+    // 第二个参数 true = "这是页面恢复，不是用户刚拨开关"，壳据此不记基线（见 clipApply 注释）。
+    if (clipSyncOn) {
+      try {
+        var br0 = window.paAppBridge;
+        if (br0 && br0.clipSync) { try { br0.clipSync(true, true); } catch (eR0) { br0.clipSync(true); } }
+      } catch (ec7) { }
+    }
   } catch (e) { }
 })();
 </script>
@@ -16178,7 +16194,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-27.06';
+export const PAGE_VER = '2026-11-27.07';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))

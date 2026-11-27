@@ -137,8 +137,8 @@ public class MainActivity extends Activity {
     private boolean clipSyncWanted = false;   // 用户在页面上把开关打开了
     private boolean clipPolling = false;
     private String clipLastSet = "";          // 刚由电脑写进手机的文本（防止回声又发回电脑）
-    private String clipLastPushed = "";       // 最近一次已经从手机推到电脑的文本（去重）
-    private boolean clipBaselineDone = false; // 首次只记起点，不把手机上早先的旧内容倒给电脑
+    private String clipLastPushed = null;     // 最近一次已经从手机推到电脑的文本（去重；null = 还没从 prefs 读）
+    private boolean clipBaselinePending = false; // 只有"用户刚把开关打开"那一次才记基线，不把旧内容倒给电脑
     private long clipLastSetAt = 0L;
     private FrameLayout root;
 
@@ -654,15 +654,42 @@ public class MainActivity extends Activity {
      * 注意：@JavascriptInterface 的方法在**后台线程**被调用，碰 UI 必须切回主线程。
      */
     // ---- 2026-11-27：剪贴板自动同步的壳侧实现 -------------------------------
-    /** 页面开关落地：打开就挂监听 + 起 4 秒轮询，关掉就全部摘掉。 */
-    private void setClipSyncEnabled(boolean on) {
+    /**
+     * 页面开关落地：打开就挂监听 + 起 4 秒轮询，关掉就全部摘掉。
+     *
+     * 2026-11-27 第二轮真机（冷启动复现）：**基线不能"每个进程第一次都算"** ——
+     * 用户先在别的 App 复制、再打开轻屏时，冷启动的那次基线会把刚复制的文字当"起点"吞掉
+     * （所以"还是没通"）。现在改成：
+     *   · 只有 **用户把开关从关拨到开** 那一次记基线（防止把手上的旧内容倒给电脑）；
+     *   · 开关状态与"上次推过的文本"都落 SharedPreferences，
+     *     之后每次冷启动/回前台都按"跟上次推过的比，变了才推"来判断。
+     */
+    private void setClipSyncEnabled(boolean on) { setClipSyncEnabled(on, false); }
+
+    private void setClipSyncEnabled(boolean on, boolean restore) {
         clipSyncWanted = on;
+        try { prefs().edit().putBoolean("clipSync", on).apply(); } catch (Throwable ignored) { }
         if (on) {
+            // 只有"用户刚把开关拨开"才记基线；页面加载恢复（restore）不记，
+            // 否则冷启动会把用户刚在别处复制的内容当起点吞掉。
+            clipBaselinePending = !restore;
             startClipSync();
         } else {
-            clipBaselineDone = false;   // 下次再开重新记起点
+            clipBaselinePending = false;
             stopClipSync();
         }
+    }
+
+    private String clipPushed() {
+        if (clipLastPushed == null) {
+            try { clipLastPushed = prefs().getString("clipLastPushed", ""); } catch (Throwable ignored) { clipLastPushed = ""; }
+        }
+        return clipLastPushed;
+    }
+
+    private void rememberPushed(String t) {
+        clipLastPushed = t;
+        try { prefs().edit().putString("clipLastPushed", t).apply(); } catch (Throwable ignored) { }
     }
 
     private void startClipSync() {
@@ -676,10 +703,10 @@ public class MainActivity extends Activity {
             try { clipMgr.removePrimaryClipChangedListener(clipListener); } catch (Throwable ignored) { }
             clipMgr.addPrimaryClipChangedListener(clipListener);
             startClipPolling();
-            // 2026-11-27：Android 10+ 在别的 App 里复制时我们读不到剪贴板，
-            // 只能等「切回轻屏」这一刻补一次。首次只记起点（baseline），之后每次都补推。
-            final boolean baseline = !clipBaselineDone;
-            clipBaselineDone = true;
+            // Android 10+ 在别的 App 里复制时我们读不到剪贴板，
+            // 只能等「切回轻屏 / 重新挂监听」这一刻补一次。
+            final boolean baseline = clipBaselinePending;
+            clipBaselinePending = false;
             clipHandler.postDelayed(new Runnable() {
                 @Override public void run() { pushCurrentClipboard(baseline); }
             }, baseline ? 300 : 900);
@@ -716,15 +743,21 @@ public class MainActivity extends Activity {
     /**
      * 手机 → 电脑：把当前手机剪贴板推给页面。
      *
-     * 2026-11-27 真机（RMX8899 / Android 16）报「电脑收不到手机的」后的修法：
-     * Android 10+ 只允许**有输入焦点**的 App 读剪贴板。用户在微信/QQ 里复制的那一刻，
-     * 轻屏在后台 → 监听器即便触发，getPrimaryClip() 也返回 null，于是"复制了但电脑没反应"。
-     * 现在补两条入口：
-     *   ① 监听器（App 在前台时复制，例如页面里选中文字）
-     *   ② **回到前台时主动读一次**（最常用的路径：别的 App 里复制 → 切回轻屏）
-     * baseline=true 表示只是记一个起点（刚打开开关时不要把手机上早先的旧内容倒给电脑）。
+     * 2026-11-27 真机（RMX8899 / Android 16）两轮反馈后的修法：
+     * ① Android 10+ 只允许**有输入焦点**的 App 读剪贴板 —— 在微信/QQ 里复制那一刻轻屏在后台，
+     *    监听器即使触发，getPrimaryClip() 也返回 null。所以补了「回到前台主动读一次」。
+     * ② **页面可能还没加载完**：冷启动时 onResume 立刻跑，WebView 里的 window.paClipPush 还不存在，
+     *    evaluateJavascript 静默失败 —— 而旧代码先把 clipLastPushed 记成了这段文字，
+     *    于是这条内容**永远不会再发**（真机「还是没通」很可能就是这个）。
+     *    现在改成：页面回话 "ok" 才算推成功；否则 1.5 秒后重试（最多 3 次），
+     *    重试时重新读一次剪贴板，期间又复制了新内容就发最新的。
+     * baseline=true 表示只记起点（刚打开开关时不要把手机上早先的旧内容倒给电脑）。
      */
     private void pushCurrentClipboard(final boolean baseline) {
+        pushCurrentClipboard(baseline, 0);
+    }
+
+    private void pushCurrentClipboard(final boolean baseline, final int attempt) {
         if (!clipSyncWanted) return;
         runOnUiThread(new Runnable() {
             @Override public void run() {
@@ -738,17 +771,39 @@ public class MainActivity extends Activity {
                     String t = cs.toString();
                     if (t == null || t.length() == 0) return;
                     if (t.length() > 60000) return;   // 与服务端 64KB 上限对齐，超长的直接不发
-                    if (baseline) { clipLastPushed = t; return; }          // 只记起点，不发送
-                    if (t.equals(clipLastPushed)) return;                  // 没换过
+                    if (baseline) { rememberPushed(t); return; }           // 只记起点，不发送
+                    if (t.equals(clipPushed())) return;                    // 没换过（跨进程也认得出）
                     // 防回声：刚由电脑写进来的文本不要再发回电脑
                     if (t.equals(clipLastSet) && (System.currentTimeMillis() - clipLastSetAt) < 8000L) return;
-                    clipLastPushed = t;
-                    if (web != null) {
-                        web.evaluateJavascript("(window.paClipPush&&window.paClipPush(" + jsString(t) + "))", null);
-                    }
+                    sendClipToPage(t, attempt);
                 } catch (Throwable ignored) { }
             }
         });
+    }
+
+    /** 把文字交给页面发出去；页面回 "ok" 才记成已推，否则稍后重试。 */
+    private void sendClipToPage(final String t, final int attempt) {
+        try {
+            if (web == null) { retryClipLater(attempt); return; }
+            String expr = "(function(){try{if(!window.paClipPush)return 'no';window.paClipPush("
+                + jsString(t) + ");return 'ok';}catch(e){return 'no';}})()";
+            web.evaluateJavascript(expr, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String value) {
+                    boolean ok = value != null && value.indexOf("ok") >= 0;
+                    if (ok) { rememberPushed(t); return; }
+                    retryClipLater(attempt);   // 页面还没就绪（冷启动）→ 稍后重来
+                }
+            });
+        } catch (Throwable ignored) {
+            retryClipLater(attempt);
+        }
+    }
+
+    private void retryClipLater(final int attempt) {
+        if (attempt >= 3) return;   // 约 4.5 秒都没就绪就放弃这一条，下次回前台再补
+        clipHandler.postDelayed(new Runnable() {
+            @Override public void run() { pushCurrentClipboard(false, attempt + 1); }
+        }, 1500);
     }
 
     /** 手机剪贴板变了（监听器入口）→ 走同一条推送路径。 */
@@ -762,8 +817,8 @@ public class MainActivity extends Activity {
             if (clipMgr == null) clipMgr = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             clipLastSet = text == null ? "" : text;
             clipLastSetAt = System.currentTimeMillis();
-            // 这段文字本来就在电脑上，不需要再推回去
-            clipLastPushed = clipLastSet;
+            // 这段文字本来就在电脑上，不需要再推回去（也落盘，冷启动后仍然认得出）
+            rememberPushed(clipLastSet);
             clipMgr.setPrimaryClip(android.content.ClipData.newPlainText("轻屏", clipLastSet));
         } catch (Throwable ignored) { }
     }
@@ -800,11 +855,20 @@ public class MainActivity extends Activity {
         /**
          * 2026-11-27：剪贴板自动同步的总开关（页面「设置 → 功能 → 剪贴板」里的勾选框调这里）。
          * 关掉就立刻摘掉监听、停掉轮询，不在后台偷读剪贴板。
+         * 单参数版 = 老页面 / 用户点击，按"用户操作"处理（可触发一次基线）。
          */
         @android.webkit.JavascriptInterface
-        public void clipSync(final boolean on) {
+        public void clipSync(final boolean on) { clipSync(on, false); }
+
+        /**
+         * 2026-11-27：带 restore 的版本 —— 页面**加载时恢复**上次的开关状态用这个。
+         * restore=true 表示"不是用户刚拨的开关"，所以不记基线：
+         * 否则冷启动时会把用户刚在别的 App 复制的内容当起点吞掉（真机「还是没通」的原因）。
+         */
+        @android.webkit.JavascriptInterface
+        public void clipSync(final boolean on, final boolean restore) {
             runOnUiThread(new Runnable() {
-                @Override public void run() { setClipSyncEnabled(on); }
+                @Override public void run() { setClipSyncEnabled(on, restore); }
             });
         }
 
