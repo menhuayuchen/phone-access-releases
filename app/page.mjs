@@ -52,7 +52,11 @@ header { display:flex; gap:6px; align-items:center; background:#15161a; flex-wra
          border-bottom:1px solid #24262b;
          padding: calc(6px + var(--sa-t)) calc(8px + var(--sa-r)) 6px calc(8px + var(--sa-l)); }
 /* 2026-11-18（用户：弹窗要跟画面大小匹配 + 加明显关闭键）：尺寸全改 clamp/比例，不再写死 px。 */
-#zoomPop { position:fixed; right:8px; z-index:40; display:none; width:min(330px, 46vw);
+/* 2026-11-27（用户要求把「缩放」搬进抽屉）：原来的落点是算 headerEl 的位置、贴在顶栏按钮下方，
+   而 <header> 从 2026-11-08 起就不存在了（headerEl 恒为 null）→ 这段定位其实是死代码，
+   弹层一直落在「静态流位置」。现在改成固定锚在工具条上方，从哪个入口点开都一样。 */
+#zoomPop { position:fixed; right:8px; bottom:calc(84px + var(--sa-b)); top:auto; z-index:40; display:none;
+           width:min(340px, 92vw); max-height:calc(100dvh - 180px); overflow-y:auto;
            background:#1b1d23; border:1px solid #3a3e4a; border-radius:clamp(10px, 1.8vh, 18px);
            padding:clamp(8px, 1.6vh, 13px);
            box-shadow:0 10px 30px rgba(0,0,0,.55); }
@@ -145,14 +149,34 @@ body.mini #stage { position:fixed; inset:0; flex:none; }
 /* 追加：特殊键按钮行的布局。kbbar 允许换行后，原来 textarea + 发送 仍占第一行，
    #keysrow 和 #keynote 用 flex-basis:100% 各自独占一整行，不影响原有排版 */
 #kbbar { flex-wrap: wrap; }
-#keysrow { flex:0 0 100%; display:flex; flex-wrap:wrap; gap:clamp(4px, 0.9vh, 7px); }
-#keysrow .kbtn { flex:1 1 auto; min-width:clamp(46px, 10vw, 62px);
-                 padding:clamp(6px, 1.2vh, 10px) clamp(5px, 1vw, 9px);
-                 font-size:clamp(11px, 2.4vmin, 13px); touch-action:manipulation; }
+/* 2026-11-27（用户：「修」）：原来 9 个特殊键是 flex:1 1 auto 换行 —— 393px 宽的屏上
+   第 8/9 个（↓ →）会被拉成半屏宽、撤销再独占一行，键盘区看着是碎的。
+   改成 5 列等宽 grid：退格/删除/回车/Esc/Tab 一排，←/↑/↓/→ 一排，撤销正好落在第 10 格，
+   两排齐平；格子等宽，不再随文字长度变形。 */
+#keysrow { flex:0 0 100%; display:grid; grid-template-columns:repeat(5, minmax(0, 1fr));
+           gap:clamp(4px, 0.9vh, 7px); }
+#keysrow .kbtn { min-width:0; padding:clamp(6px, 1.2vh, 10px) 2px;
+                 font-size:clamp(11px, 2.4vmin, 13px); touch-action:manipulation;
+                 white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #keysrow .kbtn.down { background:#31527a; border-color:#4a7cb0; color:#eaf3ff; transform:scale(0.97); }
-#keysrow .kundo { flex:1 1 100%; background:#3a2f24; border-color:#5c4a38; color:#ffd9b0; }
+/* 撤销现在是普通格子（第 10 格）：原来 flex 1 1 100% 独占整行，在 grid 里不生效也没必要 */
+#keysrow .kundo { background:#3a2f24; border-color:#5c4a38; color:#ffd9b0; }
 #keysrow .kundo.down { background:#5b452f; border-color:#8a6a48; }
 #keynote { flex:0 0 100%; color:#6b7079; font-size:clamp(10px, 1.6vh, 11.5px); line-height:1.35; }
+/* 2026-11-27（用户要求：「把命令与键盘融合，键盘占大部分、命令占小部分」）：
+   两个小页签（键盘 / 命令）—— 键盘栏里它们是整行宽度里的第一行，命令栏里单独一行回收起。
+   页签本身很小（22px 高、11px 字），不抢键盘的视觉重心。 */
+.paBarTabs { display:flex; gap:6px; align-items:center; margin:0 0 3px; }
+#kbbar .paBarTabs { flex:0 0 100%; }
+#cmdbar .paBarTabs { flex:0 0 auto; }
+.paBarTabs button { height:22px; padding:0 10px; font-size:11px; line-height:1; border-radius:11px;
+                    background:transparent; border:1px solid transparent; color:#7d838c; }
+.paBarTabs button.on { background:rgba(var(--accent-rgb),.16); border-color:rgba(var(--accent-rgb),.45); color:#8CF6E9; }
+.paBarTabs button:active { background:rgba(255,255,255,.08); }
+#cmdClose { flex:0 0 auto; width:26px; height:26px; padding:0; border-radius:50%;
+            background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.16); color:#C6CCD4;
+            font-size:14px; line-height:1; display:flex; align-items:center; justify-content:center; }
+#cmdClose:active { background:rgba(255,255,255,.18); }
 #stage:focus { outline:none; }
 #cmdbar { position:absolute; left:0; right:0; bottom:0; z-index:10; display:none; flex-direction:column; gap:6px;
           padding:8px; background:#181a1f; border-top:1px solid #2b2e35; }
@@ -205,15 +229,21 @@ body.mouse-real #mcur, body.mouse-real #dot, body.gm-on #mcur, body.gm-on #dot {
 @media (max-width: 480px) {
   /* 更窄的竖屏手机：按钮和间距再收一点，保证两行内放得下 */
 }
-/* 设置里的折叠窗：标题可点，内容收起；更紧凑的卡片外观 */
-.setSec { margin-top:12px; background:#1a1c22; border:1px solid #292c35; border-radius:12px; overflow:hidden; }
-.secHead { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:11px 14px; cursor:pointer; user-select:none; -webkit-tap-highlight-color:transparent; }
+/* 设置里的折叠窗：标题可点，内容收起。
+   2026-11-27（用户：「很多折叠窗栏很长，实际上没必要这样，可以更紧凑一点，更人性化一点」）：
+   ① 卡头从 11px 上下内距压到 7px，卡间距 12px → 8px（17 张卡时省下近一屏的空白）；
+   ② 标题右侧加一行「里面有什么」的摘要（.secSub，来自 SEC_SUB 表），
+      收起状态也能看出该不该点开 —— 这才是「人性化」的那一半。 */
+.setSec { margin-top:8px; background:#1a1c22; border:1px solid #292c35; border-radius:10px; overflow:hidden; }
+.secHead { display:flex; align-items:center; gap:7px; padding:7px 12px; cursor:pointer; user-select:none; -webkit-tap-highlight-color:transparent; }
 .secHead:active { background:#20232b; }
-.secTitle { color:#c9ccd1; font-size:12.5px; font-weight:700; letter-spacing:.04em; }
+.secTitle { color:#c9ccd1; font-size:12.5px; font-weight:700; letter-spacing:.04em; flex:0 0 auto; }
+.secSub { flex:1 1 auto; min-width:0; text-align:right; color:#6b7078; font-size:11px;
+          white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .secChev { color:#6b7078; font-size:12px; transition:transform .18s; flex-shrink:0; }
 .setSec.closed .secChev { transform:rotate(-90deg); }
 .setSec.closed .secBody { display:none; }
-.secBody { padding:2px 14px 13px; border-top:1px solid #22242b; }
+.secBody { padding:2px 12px 11px; border-top:1px solid #22242b; }
 
 /* ===== 2026-11-08 UI 改版第 2 批：视觉皮肤（A 案 · 近黑 + 冷青）=====
    这一批只换外观：颜色 / 圆角 / 描边 / 交互色。**不动任何元素的尺寸和位置**，
@@ -392,6 +422,10 @@ select { background: var(--s3); color:#C6CCD4; border:1px solid var(--stroke); b
 #paDock button {
   position: static; left: auto; top: auto; transform: none; opacity: 1;
   width: auto; min-width: 52px; height: 46px; padding: 0 10px;
+  /* 2026-11-27（工具条加了 4 个字的「播放来源」）：不写 nowrap 的话，固定定位的容器
+     只有半屏可用宽度（left:50%），flex 会把按钮压到 min-width，中文就在词中间折行 ——
+     实测「播放/来源」竖排成两行。工具条的按钮一律不许折行。 */
+  white-space: nowrap; flex: 0 0 auto;
   display: flex; align-items: center; justify-content: center;
   border-radius: 20px; border: 1px solid transparent;
   background: transparent; color: #C6CCD4; font-size: 12.5px; line-height: 1;
@@ -606,7 +640,10 @@ body.ha-right #paHandle {
        不能自动播放），但按钮原来藏在抽屉里，用户根本想不到要先去点一下，体感就是"没声音"。 -->
   <button id="snd" title="传输电脑声音">声音</button>
   <button id="ctl" title="控制开关">控制</button>
-  <button id="zoomBtn" title="三指及以上手势的缩放方式">缩放</button>
+  <!-- 2026-11-27（用户要求）：播放来源从抽屉搬上工具条 —— 它是"看哪块屏"的高频入口，
+       藏在抽屉里每次都要两步。id 仍是 srcBtn，事件绑定与 syncSrcBtn 一个字没改。
+       缩放则相反（低频，一年调一次），搬进抽屉。 -->
+  <button id="srcBtn" title="播放来源：点这里切换屏幕/窗口">播放来源</button>
   <button id="moreBtn" title="更多功能">更多</button>
 </div>
 <!-- 右边缘把手：工具条收起后点它拉出来，平时只占 26px 宽，几乎不挡画面 -->
@@ -615,12 +652,18 @@ body.ha-right #paHandle {
 <div id="paSheet" role="dialog" aria-label="更多功能">
   <div class="paGrab"></div>
   <div class="paGrid">
-    <button id="mCrisp">清晰</button>
-    <button id="mSmooth">流畅</button>
-    <button id="srcBtn" title="播放来源：全部屏幕（点这里切换屏幕/窗口）">播放来源</button>
+    <!-- 2026-11-27（用户要求「抽屉合并」）：原来的「清晰 / 流畅」两格合成一个可切换的「画质」。
+         两个老按钮留在 DOM 里当状态载体（:1703 读 btnCrisp 的 class、:6337 / :9690 直接
+         btnCrisp.click()、:5599 / :9896 直接 btnSmooth.click()）—— 拆掉会连带 10 个调用点，
+         所以这里只把它们隐藏，另加一个可见代理按钮（JS 见 qualityBtn 那段）。 -->
+    <button id="qualityBtn" title="画质：当前清晰（HEVC 高清）；点一下切到流畅">画质：清晰</button>
+    <button id="mCrisp" style="display:none">清晰</button>
+    <button id="mSmooth" style="display:none">流畅</button>
     <button id="deskBtn" title="最小化所有窗口，露出桌面">桌面</button>
-    <button id="cmdBtn">命令</button>
-   <button id="paApps" title="网页应用：把电脑上的网页服务加到手机里">应用</button>
+    <!-- 2026-11-27（用户要求「命令并进键盘，键盘为主、命令为辅」）：命令不再占抽屉一格，
+         入口改成键盘栏里的一个小页签（见 #kbbar 顶部）。这里保留按钮本身但隐藏 ——
+         JS 里 btnCmd.classList.toggle('on') 等语句直接引用它，摘掉会报错。 -->
+    <button id="cmdBtn" style="display:none">命令</button>
     <!-- 2026-11-21：游戏适配 —— 相对鼠标（3D 视角）。开启后拖动=转动视角（走真光标的相对位移），
          点=左键、长按=右键、两指=滚轮；这条路径**不使用**页面自绘的虚拟光标。 -->
     <button id="gmBtn" title="游戏鼠标：拖动=转视角（真光标相对位移），点=左键，长按=右键">游戏鼠标</button>
@@ -632,6 +675,9 @@ body.ha-right #paHandle {
     <!-- 2026-11-11：全屏常驻入口。真机实测：全屏**不会**提高刷新率（raf 仍 60），
          但能去掉浏览器工具栏、多出显示面积、锁横屏 —— 对远控观看本身就是体验提升。 -->
     <button id="fsBtn" title="全屏观看（隐藏浏览器工具栏，多一点画面面积）">全屏</button>
+    <!-- 2026-11-27（用户要求）：缩放从工具条搬进抽屉（一年调一次的低频项）；
+         工具条上那个位置换成高频的「播放来源」。id 仍是 zoomBtn，绑定不变。 -->
+    <button id="zoomBtn" title="三指及以上手势的缩放方式">缩放</button>
     <!-- 2026-11-12：**只在 Android 壳（APK）里显示**：修改电脑地址。
          浏览器里没有 window.paAppBridge，这个按钮保持隐藏（下面有 JS 控制）。
          用户要求：不要 App 上的浮层按钮，入口要放进页面自己的「更多」里。 -->
@@ -828,6 +874,13 @@ body.ha-right #paHandle {
   <div id="mcur" style="position:fixed;left:0;top:0;width:16px;height:22px;pointer-events:none;z-index:9999;display:none;background:no-repeat url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2216%22 height=%2222%22 viewBox=%220 0 16 22%22><path d=%22M1 1 L1 17 L5 13 L8 21 L11 20 L8 12 L14 12 Z%22 fill=%22%23fff%22 stroke=%22%23000%22 stroke-width=%221%22/></svg>');transform:translate(-1px,-1px)"></div>
   <div id="note"></div>
   <div id="kbbar">
+    <!-- 2026-11-27（用户要求）：命令并进键盘栏 —— 键盘是主、命令是次。
+         这两个小页签只做「转发点击」给原来的 #kbBtn / #cmdBtn，显示/隐藏的状态机一个字没改；
+         命令面板本身还是原来那块 #cmdbar，一次只显示一个。 -->
+    <div class="paBarTabs">
+      <button type="button" data-pa-tab="kb" class="on">键盘</button>
+      <button type="button" data-pa-tab="cmd">命令</button>
+    </div>
     <textarea id="kbtext" rows="1" placeholder="在这里打字，发到电脑…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
     <button id="kbsend">发送</button>
 <!-- 2026-11-18：键盘栏的明显关闭键（用户要求：只有键盘要 ✕，抽屉和缩放不要） -->
@@ -844,18 +897,27 @@ body.ha-right #paHandle {
       <button class="kbtn" data-vk="38" title="上方向键">↑</button>
       <button class="kbtn" data-vk="40" title="下方向键">↓</button>
       <button class="kbtn" data-vk="39" title="右方向键">→</button>
-      <button class="kbtn kundo" id="kbundo">撤销(Ctrl+Z)</button>
+      <!-- 2026-11-27（用户：「修」）：格子从"独占一整行"改成 5 列 grid 的第 10 格，
+           文字「撤销(Ctrl+Z)」在 1/5 宽的格子里放不下 → 按钮只写「撤销」，含义放进 title，
+           下面 #keynote 那段本来就是完整解释（它是承诺的边界，不能删）。 -->
+      <button class="kbtn kundo" id="kbundo" title="撤销 = 给电脑发一次 Ctrl+Z（由电脑上的软件执行）">撤销</button>
     </div>
     <!-- 这一行必须写清楚：说成「撤回」就是假承诺。发出去的字是模拟键盘敲进电脑前台窗口的，
          系统层面收不回来；Ctrl+Z 只是让电脑上的软件自己撤销，能不能撤由那个软件决定 -->
     <div id="keynote">撤销 = 给电脑发一次 Ctrl+Z，由电脑上的软件自己执行，只对支持撤销的窗口有效（记事本/Word/浏览器）；已经敲进去的文字系统层面收不回来。</div>
   </div>
   <div id="cmdbar">
+    <!-- 2026-11-27：和键盘栏同一套页签（键盘是主、命令是次），返回键盘点左边那个 -->
+    <div class="paBarTabs">
+      <button type="button" data-pa-tab="kb">键盘</button>
+      <button type="button" data-pa-tab="cmd" class="on">命令</button>
+    </div>
     <textarea id="cmdtext" rows="2" placeholder="PowerShell 命令，在这台电脑上执行…（Ctrl+Enter 运行）" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
     <div id="cmdrow">
       <button id="cmdrun">执行</button>
       <button id="cmdclr">清空</button>
       <span id="cmdhint">结果只回显最后 20000 字符</span>
+      <button id="cmdClose" aria-label="关闭命令栏" title="关闭命令栏">✕</button>
     </div>
     <pre id="cmdout"></pre>
   </div>
@@ -865,7 +927,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-27.01';
+  const PA_PAGE_VER = '2026-11-27.04';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1115,6 +1177,9 @@ function setZoomPop(open) {
 if (zoomBtn) {
   zoomBtn.addEventListener('click', (e) => {
     e.stopPropagation();
+    // 2026-11-27：缩放搬进「更多」抽屉后，点它要先把抽屉收起来 ——
+    // 否则弹层（z-index 10001）压在抽屉上，两层浮层打架，关掉一个还剩一个。
+    try { if (window.paCloseSheet) window.paCloseSheet(); } catch (e0) { }
     setZoomPop(!zoomPop.classList.contains('on'));
   });
 }
@@ -7159,6 +7224,9 @@ btnKb.addEventListener('click', () => {
   btnKb.classList.toggle('on', on);
   if (on) {
     cmdbar.classList.remove('on'); btnCmd.classList.remove('on');   // 底栏只留一个
+    // 2026-11-27（命令并进键盘栏后新增）：工具条是 z-index 9001，桌面底栏只有 9/10 ——
+    // 开着工具条去点「执行/清空」会被它压住。打开任一条底栏就先把工具条收起来。
+    try { if (window.__paUiClose) window.__paUiClose(); } catch (eUI) { }
     kbtext.value = ''; kbtext.focus();
     // 2026-11-21：APK 关掉了 setShowSoftInputOnFocus（否则外接键盘一按就弹系统键盘），
     // 软键盘改为在这里显式请壳层打开。
@@ -7224,6 +7292,8 @@ btnCmd.addEventListener('click', () => {
   if (on) {
     // 两个底栏都占满底部，同时开只会互相盖住：开命令面板就收起打字栏
     kbbar.classList.remove('on'); btnKb.classList.remove('on');
+    // 2026-11-27：同键盘栏 —— 先把工具条收起来，否则它会压住「执行/清空」
+    try { if (window.__paUiClose) window.__paUiClose(); } catch (eUI) { }
     setTimeout(() => cmdtext.focus(), 60);
   } else { cmdtext.blur(); }
 });
@@ -10408,14 +10478,39 @@ bindImg(img);
     '出问题时导出诊断': 'about',
     '版本与更新': 'about'
   };
+  // 2026-11-27（用户要求「设置更紧凑、更人性化」）：折叠卡头右侧的一句话摘要。
+  // 收起状态也能看出这张卡里有什么，不用靠「挨个点开找」。
+  // 命中不到就只显示标题（不报错，也不留空位）。
+  const SEC_SUB = {
+    '许可证（可选）': '未激活 / 粘贴激活码',
+    '这台电脑的机器码': '复制给作者、续期用',
+    '连接与画面': '地址 · 实时帧率 · 状态数字',
+    '网页应用': '把电脑上的网页加到手机',
+    '界面': '主题 · 按钮大小 · 手势',
+    '手势说明': '单指 / 双指 / 三指怎么用',
+    '网络连接体检': 'Tailscale · 局域网 · 端口',
+    '剪贴板（手机 ↔ 电脑）': '读电脑剪贴板 / 发送文字',
+    '传文件（手机 ↔ 电脑）': '上传 · 下载 · 最近文件',
+    '串流玩游戏（Moonlight）': '高性能模式 · 配对',
+    '画质与流量': '清晰度 · 帧率 · 码率',
+    '外观（主题 / 光标）': '光标样式 · 设备记忆',
+    '防窥屏': '遮住电脑屏 · 锁本机输入',
+    '定时开关机（这台电脑）': '定时关机 / 唤醒',
+    '没有网络时（离线模式）': '局域网 · 热点 · USB',
+    '出问题时导出诊断': '一键生成报告',
+    '版本与更新': '当前版本 · 检查更新'
+  };
   function setSection(title, inner, tab) {
     const saved = secClosedList();
     // 分页之后每页只剩 3-5 张卡片，默认全展开；用户手动收过的仍然记住
     const closed = (saved === null) ? false : (saved.indexOf(title) >= 0);
     const tabKey = tab || SET_TAB_OF[title] || 'basic';
+    const sub = SEC_SUB[title];
     return '<div class="setSec' + (closed ? ' closed' : '') + '" data-title="' + escHtml(title) + '"'
       + ' data-tab="' + escHtml(tabKey) + '">'
-      + '<div class="secHead"><span class="secTitle">' + escHtml(title) + '</span><span class="secChev">▾</span></div>'
+      + '<div class="secHead"><span class="secTitle">' + escHtml(title) + '</span>'
+      + (sub ? '<span class="secSub">' + escHtml(sub) + '</span>' : '')
+      + '<span class="secChev">▾</span></div>'
       + '<div class="secBody">' + inner + '</div></div>';
   }
   // ---- 网页应用（2026-11-24 新增）------------------------------------------
@@ -15908,11 +16003,88 @@ bindImg(img);
   } catch (e) { }
 })();
 </script>
+<script>
+/* 2026-11-27（用户要求「抽屉合并」，以及右键那一格只在需要时出现）：
+   ① 清晰 / 流畅 合成一个可见的「画质」格子。两个老按钮仍然留在 DOM 里当状态载体，
+      也仍然是唯一的执行入口 —— 这里只做「读状态 + 转发点击」，不复制任何模式切换逻辑。
+      别处那 10 个 btnCrisp / btnSmooth 调用点（:1703 / :5611 / :6337 / :9690 等）继续原样工作。
+   ② 右键语义（按住 / 开关）只在游戏鼠标开启时才有意义：没开的时候那一格收起来。
+   两条都用 MutationObserver 跟 class，不侵入原有 paint 函数，少一处耦合。 */
+(function () {
+  try {
+    var qBtn = document.getElementById('qualityBtn');
+    var qHi = document.getElementById('mCrisp');
+    var qLo = document.getElementById('mSmooth');
+    if (qBtn && qHi && qLo) {
+      var paintQ = function () {
+        var hi = qHi.classList.contains('on');
+        qBtn.textContent = hi ? '画质：清晰' : '画质：流畅';
+        qBtn.classList.toggle('on', hi);
+        try { qBtn.title = hi ? '当前清晰（HEVC 高清）：点一下切到流畅' : '当前流畅（弱网/省流）：点一下切到清晰'; } catch (t0) { }
+      };
+      try { new MutationObserver(paintQ).observe(qHi, { attributes: true, attributeFilter: ['class'] }); } catch (m0) { }
+      try { new MutationObserver(paintQ).observe(qLo, { attributes: true, attributeFilter: ['class'] }); } catch (m1) { }
+      paintQ();
+      qBtn.addEventListener('click', function (e) {
+        try { e.preventDefault(); e.stopPropagation(); } catch (e0) { }
+        try { (qHi.classList.contains('on') ? qLo : qHi).click(); } catch (e1) { }
+        setTimeout(paintQ, 80);
+      });
+    }
+    var gmEl = document.getElementById('gmBtn');
+    var grEl = document.getElementById('gmRightBtn');
+    if (gmEl && grEl) {
+      var paintGr = function () {
+        grEl.style.display = gmEl.classList.contains('on') ? '' : 'none';
+      };
+      try { new MutationObserver(paintGr).observe(gmEl, { attributes: true, attributeFilter: ['class'] }); } catch (m2) { }
+      paintGr();
+    }
+    /* 2026-11-27（用户要求）：命令并进键盘栏。键盘栏 / 命令栏各有一排小页签，
+       点「命令」= 调一次原来那个隐藏按钮 #cmdBtn（它负责关键盘、开命令栏），
+       点「键盘」= 调 #kbBtn。**不复制任何显隐逻辑**，两个栏还是原来那套 .on 状态。
+       ⚠ 只在目标没开时才转发，否则 toggle 会把已经打开的那条关掉。 */
+    var kbBarEl = document.getElementById('kbbar');
+    var cmdBarEl = document.getElementById('cmdbar');
+    var kbToggle = document.getElementById('kbBtn');
+    var cmdToggle = document.getElementById('cmdBtn');
+    var tabBtns = document.querySelectorAll('.paBarTabs button');
+    if (kbBarEl && cmdBarEl && kbToggle && cmdToggle && tabBtns.length) {
+      var paintTabs = function () {
+        var cmdOn = cmdBarEl.classList.contains('on');
+        for (var ti = 0; ti < tabBtns.length; ti++) {
+          tabBtns[ti].classList.toggle('on', tabBtns[ti].getAttribute('data-pa-tab') === (cmdOn ? 'cmd' : 'kb'));
+        }
+      };
+      try { new MutationObserver(paintTabs).observe(kbBarEl, { attributes: true, attributeFilter: ['class'] }); } catch (m5) { }
+      try { new MutationObserver(paintTabs).observe(cmdBarEl, { attributes: true, attributeFilter: ['class'] }); } catch (m6) { }
+      for (var tb = 0; tb < tabBtns.length; tb++) {
+        tabBtns[tb].addEventListener('click', function (ev) {
+          try { ev.preventDefault(); ev.stopPropagation(); } catch (e0) { }
+          var want = this.getAttribute('data-pa-tab');
+          try {
+            if (want === 'cmd') { if (!cmdBarEl.classList.contains('on')) cmdToggle.click(); }
+            else { if (!kbBarEl.classList.contains('on')) kbToggle.click(); }
+          } catch (e1) { }
+          setTimeout(paintTabs, 40);
+        });
+      }
+      paintTabs();
+      var cmdX = document.getElementById('cmdClose');
+      if (cmdX) cmdX.addEventListener('click', function (ev2) {
+        try { ev2.preventDefault(); ev2.stopPropagation(); } catch (e2) { }
+        try { cmdBarEl.classList.remove('on'); cmdToggle.classList.remove('on'); } catch (e3) { }
+        setTimeout(paintTabs, 40);
+      });
+    }
+  } catch (e) { }
+})();
+</script>
 </body></html>`;
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-27.01';
+export const PAGE_VER = '2026-11-27.04';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
