@@ -2816,9 +2816,37 @@ try {
         const _dDropF = Number.isFinite(_prevDropF) ? Math.max(0, _dropNowF - _prevDropF) : 0;
         h264.__fpsDropPrev = _dropNowF;
         const _justRestartF = (Date.now() - (Number(h264.restartAt) || 0) < 15000);
+        // 2026-11-27【F49·真背压实测修正】：一次"不读数据"的背压就让服务端在 15 秒窗口里丢了 199 帧，
+        // 但旧逻辑按"每窗口 +1 次"记 —— 下一窗口没有新丢帧就把计数清零 → 刹车永远踩不下去（实测帧率一直 120）。
+        // 现在：①大突发（≥30 帧/窗口，约 1/3 秒）直接算 2 次；②压力记忆保持 60 秒，安静窗口不清零。
+        // 2026-11-27【F50 人味修正】：帧率自动里码率由用户钉死，**降帧率并不能减少网络占用**（每帧更大），
+        // 只对"设备解不动"有帮助。所以先分侧别：
+        //   · 客户端健康里有"解码帧率明显低于目标 / 解码耗时高" → 设备侧 → 允许降帧率；
+        //   · 只有"到达空档大但解码正常" → 网络侧 → 只停止升档 + 给提示，**不降帧率**（降了更糟）；
+        //   · 没有客户端健康（原始客户端/旧页面）→ 未知 → 只停止升档，不擅自降。
+        let _devSide = false, _netSide = false;
+        try {
+          const _hd = h264.fpsHealthAt && (Date.now() - Number(h264.fpsHealthAt) < 45000) ? h264.fpsHealth : null;
+          if (_hd) {
+            const _tgt = Number(H264_FPS) || 60;
+            const _dec = Number(_hd.decFps) || 0;
+            if (_dec > 0 && _dec < _tgt * 0.85) _devSide = true;
+            if (!_devSide && Number(_hd.arrGapMs) >= 600) _netSide = true;
+          } else { _netSide = true; }
+        } catch { }
         if (!_justRestartF && _dDropF >= 3) {
-          h264.fpsPressN = (Number(h264.fpsPressN) || 0) + 1;
-          try { console.log("h264: [fps] 压力：15 秒丢帧 " + _dDropF + " → 本轮不升帧率（第 " + h264.fpsPressN + "/2 次）"); } catch { }
+          h264.fpsPressUntil = Date.now() + 60000;
+          // 只有设备侧证据才累计"可降"次数；网络侧/未知只算"停止升档"
+          try { h264.fpsBrake = { side: _devSide ? "device" : "network", why: "丢帧 " + _dDropF, at: Date.now() }; } catch { }
+          if (_devSide) h264.fpsPressN = (Number(h264.fpsPressN) || 0) + ((_dDropF >= 30) ? 2 : 1);
+          else {
+            h264.fpsPressN = 0;
+            if (!h264.__fpsNetHintAt || Date.now() - h264.__fpsNetHintAt > 120000) {
+              h264.__fpsNetHintAt = Date.now();
+              try { console.log('h264: [fps] 链路吃紧（丢帧 ' + _dDropF + '）但解码正常 → 不降帧率（降了每帧更大、更堵）；建议改用「码率自动」'); } catch { }
+            }
+          }
+          try { if (_devSide) console.log("h264: [fps] 设备跟不上（15 秒丢帧 " + _dDropF + "，解码帧率低）→ 本轮不升帧率（第 " + h264.fpsPressN + "/2 次）"); } catch { }
           if (h264.fpsPressN >= 2) {
             const _curF = Number(H264_FPS) || 30;
             const _nextF = (_curF > 60) ? 60 : ((_curF > 30) ? 30 : 0);
@@ -2834,7 +2862,8 @@ try {
           }
           return;
         } else if (!_justRestartF && h264.fpsPressN) {
-          h264.fpsPressN = 0;
+          // 2026-11-27【F49】：只有"压力记忆过期"才清零（安静 60 秒），不再一个安静窗口就清。
+          if (Date.now() > (Number(h264.fpsPressUntil) || 0)) h264.fpsPressN = 0;
         }
       } catch { }
       try { if (Date.now() < (Number(h264.__fpsHoldUntil) || 0)) return; } catch { }
@@ -13621,6 +13650,8 @@ async function handler(req, res) {
       let m = {};
       try { m = JSON.parse(_hb || '{}'); } catch { }
       try { h264ClientHealthNote(m.client || (url.searchParams.get('client') || ''), m); } catch { }
+      // 2026-11-27【F50】：给"帧率自动压力刹车"用的健康快照（解码帧率/到达空档）
+      try { if (m && m.stream !== 2) { h264.fpsHealth = { decFps: Number(m.decFps) || 0, arrGapMs: Number(m.arrGapMs) || 0, badSec: Number(m.badSec) || 0, at: Date.now() }; h264.fpsHealthAt = Date.now(); } } catch { }
       // 2026-11-22（D/协议 v2 可观测性）：带延迟分段的客户端每 10 秒打一行，便于和 nvenc [lat]、rtt 对齐。
       try {
         const _pv = [Number(m.arriveMs), Number(m.decMs), Number(m.presentMs)].some((x) => x > 0);
@@ -15083,6 +15114,8 @@ async function handler(req, res) {
             // 2026-11-27【诊断】：手机有没有真的把按维度标记发上来（0=还在跑旧页面）
             autoFlagsSeen: h264.autoFlagsAt ? 1 : 0,
             // 2026-11-27【F39】：标签只看两个维度（不再混用 H264_MODE_AUTO，避免自相矛盾）
+            // 2026-11-27【F51】：帧率自动的刹车状态（页面据此给用户提示）
+            fpsBrake: (function () { try { const b = h264.fpsBrake; if (!b || !b.at || Date.now() - b.at > 120000) return null; return { side: b.side, why: b.why, ageMs: Date.now() - b.at }; } catch (e) { return null; } })(),
             autoDim: (function () {
               const _f = h264FpsAutoNow(), _k = h264KbpsAutoNow();
               return (_f && _k) ? "全自动" : (_f ? "帧率自动" : (_k ? "码率自动" : "全手动"));
