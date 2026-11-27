@@ -1,4 +1,4 @@
-import { PAGE, PAGE_VER } from './page.mjs';
+﻿import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
@@ -7212,108 +7212,75 @@ try {
           try { start264(); } catch (e) { try { console.log('[rtc264] 预热失败：' + ((e && e.message) || e)); } catch { } }
         }
       } catch { }
-      // 2026-11-27【F19 直连回升】：中继期自动档会把宽度压到 1280/1600，升回直连后
-      // `policy.enforced=false`（直连不压档）→ **没有任何东西把宽度抬回去**，画面就一直停在低分辨率。
-      // 现场（10:50-11:10，直连 60ms，设备能力 2560×1600）：300 个采样 width 全是 1280×800，
-      // 页面侧 `paWsCapW2` 记忆也要 30 分钟才抬一档 → 用户看到"直连了画质还是差"。
-      // 这里补一条有界回升：直连 + 自动档 + 有观众 + 没有正在切换 → 每 45 秒往上抬**一档**（逐档，不跳顶）。
+      // 2026-11-27【F22 统一决策：宽度 + 帧率一次算、一次重启】
+      // 原来 F19（宽度）和 F20（帧率）各算各的：先抬宽重启一次、再抬帧率又重启一次；
+      // 而每次重启都是 1~2 秒黑屏（用户视角=闪一下）。这里合成一个决策：
+      //   ① 先定帧率：面板刷新率 / 设备档案 / 解码像素预算，封顶 60；
+      //   ② 再用"目标帧率 + 码率预算"定宽度（预算 = 当前自动档上限 ×1.6，避免与当前分辨率互相锁死）；
+      //   ③ 两者有变化才重启**一次**；抬完 120 秒内 ABR 连续 2 个窗口拥塞 → 两个都退回（一次性）。
       try {
-        if (H264_MODE_AUTO && h264AnyViewer() && H264_W > 0
-          && String(PEER_LINK.kind || '') !== 'relay'
-          && !(Number(h264.switchAt) || 0 && Date.now() - Number(h264.switchAt) < 8000)
-          && (!h264.__upAt || Date.now() - Number(h264.__upAt) > 45000)) {
-          // 2026-11-27【F19 收紧·按"广大用户"的设备和环境】三道闸：
-          //   ①**只在链路干净时抬**：ABR 没有连续拥塞窗口、最近 10 秒没有新丢帧。
-          //     否则弱设备/弱网会被"抬上去→卡→ABR 降下来"来回折腾（用户最烦的那种抖）。
-          //   ②**一次算到位，不要一档一档跳**：从 1280 到 2560 逐档抬要重启 4 次编码器（每次黑 1~2 秒）。
-          //     这里按"当前码率预算 / 0.12bpp"直接算目标像素宽，符合就一次跳过去。
-          //   ③**抬完若仍旧拥塞就退回一档**（一次性，不来回弹）：`h264.upFrom` 记旧宽度，
-          //     120 秒内 ABR 连续 2 个窗口拥塞 → 回退并清掉。
-          let _clean = false;
-          try { _clean = (Number(ABR && ABR.consec) || 0) === 0 && (Date.now() - (Number(ABR && ABR.badLast) || 0) > 10000); } catch { }
+        const _swOnU = !!((Number(h264.switchAt) || 0) && Date.now() - Number(h264.switchAt) < 8000);
+        if (H264_MODE_AUTO && h264AnyViewer() && !_swOnU && String(PEER_LINK.kind || '') !== 'relay') {
+          const _cleanU = (Number(ABR && ABR.consec) || 0) === 0 && (Date.now() - (Number(ABR && ABR.badLast) || 0) > 10000);
           if (h264.upFrom && h264.upAt && Date.now() - Number(h264.upAt) < 120000 && (Number(ABR && ABR.consec) || 0) >= 2) {
-            const _back = Number(h264.upFrom) || 0;
-            try { console.log('h264: [link] 抬宽后仍拥塞 → 退回 ' + _back + '（一次性，不再来回弹）'); } catch { }
-            if (_back > 0 && _back < H264_W) {
-              H264_W = evenDown(_back);
-              H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
-              h264.upFrom = 0;
-              try { h264ForceRestart('direct-up-backoff'); } catch { }
+            const _bw = Number(h264.upFromW) || 0, _bf = Number(h264.upFromF) || 0;
+            h264.upFrom = 0;
+            if ((_bw > 0 && _bw < H264_W) || (_bf > 0 && _bf < H264_FPS)) {
+              try { console.log('h264: [link] 升档后仍拥塞 -> 退回 ' + (_bw || '?') + 'x / ' + (_bf || '?') + 'fps（一次性）'); } catch { }
+              if (_bw > 0) { H264_W = evenDown(_bw); H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W))); }
+              if (_bf > 0) H264_FPS = _bf;
+              try { h264ForceRestart('auto-down-backoff'); } catch { }
             }
-          } else if (_clean) {
-            let _owner = '';
+          } else if (_cleanU && (!h264.__qcAt || Date.now() - Number(h264.__qcAt) > 60000)) {
+            let _owner = ''
             try { for (const w of h264.clients) { if (w && w.__cid && w.__stream !== 2) _owner = String(w.__cid); } } catch { }
-            let _ceilW = Number(CAPTURE_W) || 2560;
-            try { const p = _owner ? devProfCeiling(_owner) : null; if (p && Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); } catch { }
-            // ②按"码率预算"算这个码率能撑多宽（0.12bpp = 我们的视觉无损口径）。
-            // ⚠ 这里**不能用当前 ABR 码率**：ABR 上限本身是按当前像素率算的（1280×800@30 → 3.7M），
-            // 用它会自锁死——预算宽永远等于当前宽，一格都抬不上去（2026-11-27 实测就是这样）。
-            // 改成"在当前上限基础上允许 1.6 倍的成长空间"，每次只跨一档、且只在链路干净时走，
-            // 这样弱网最多多花一轮就停住，好网络 3~4 个干净窗口内爬到设备上限。
-            let _budgetW = _ceilW;
+            let _ceilW = Math.min(2560, Number(CAPTURE_W) || 2560);
+            let _ceilF = Math.min(60, Number(fpsCap) || 120);
+            try {
+              const p = _owner ? devProfCeiling(_owner) : null;
+              if (p) { if (Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); if (Number(p.fps) > 0) _ceilF = Math.min(_ceilF, Number(p.fps)); }
+            } catch { }
+            const _panel2 = Number(h264.panelHz) || 0;
+            if (_panel2 >= 30) _ceilF = Math.min(_ceilF, _panel2);
+            const _decPix2 = Number(h264.clientDecPix) || 0;
+            const _STEPS_F3 = [30, 60, 90, 120];
+            let _tF = 30;
+            for (const s of _STEPS_F3) { if (s <= _ceilF) _tF = s; }
+            // 2026-11-27【顺序修正：清晰度优先】原先把"目标帧率"放进预算公式 → 从 1280@30 起会先升成
+            // 1280@60（帧率吃掉宽度预算）。按产品口径（文字/桌面优先清晰度）改成：
+            //   ① 先按 30fps 的预算定宽度；② 再判断"这个宽度上 60fps 还装不装得下"；装得下才升帧率。
+            let _tW = _ceilW;
+            let _allowU = 0;
             try {
               let _ceilKbps = 0;
               try { _ceilKbps = Number((typeof abrAutoCeiling === 'function') ? abrAutoCeiling() : 0) || 0; } catch { }
-              if (!(_ceilKbps > 0)) _ceilKbps = Math.round(H264_W * H264_H * (Math.max(15, Number(H264_FPS) || 30)) * 0.12 / 1000);
+              if (!(_ceilKbps > 0)) _ceilKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000);
               _ceilKbps = Math.max(2500, _ceilKbps);
-              const _allowKbps = Math.min(_ceilKbps * 1.6, 20000);
-              const _fpsNow = Math.max(15, Number(H264_FPS) || 30);
-              const _px = (_allowKbps * 1000) / (0.12 * _fpsNow);   // 比特 / (bpp×fps) = 像素数（别再除 8）
-              const _wByBudget = Math.floor(Math.sqrt(_px * (CAP_W / CAP_H)));
-              _budgetW = Math.max(1280, Math.min(_ceilW, _wByBudget));
+              _allowU = Math.min(_ceilKbps * 1.6, 20000);
+              const _pxBudget30 = (_allowU * 1000) / (0.12 * 30);
+              const _wByBudget = Math.floor(Math.sqrt(_pxBudget30 / (CAP_H / CAP_W)));
+              _tW = Math.max(1280, Math.min(_ceilW, _wByBudget));
+              // ② 帧率：只有在"目标宽度 × 60fps × 0.09bpp"仍装得进预算时才升 60
+              if (_ceilF >= 60 && _tF >= 60) {
+                const _need60 = Math.round(_tW * (_tW * (CAP_H / CAP_W)) * 60 * 0.09 / 1000);
+                if (_need60 > _allowU) _tF = 30;
+              }
             } catch { }
-            // 从 DEVPROF_W_STEPS 里选"不超过预算宽"的最大标准档
-            let _next = 0;
-            try {
-              for (const sw of DEVPROF_W_STEPS) { if (sw <= _budgetW && sw > _next) _next = sw; }
-            } catch { _next = 0; }
-            if (_next > H264_W) {
-              const _oldW = H264_W;
-              H264_W = evenDown(_next);
+            if (_decPix2 > 0) {
+              const _aspect2 = CAP_H / CAP_W;
+              while (_tF > 30 && Math.round(_tW * (_tW * _aspect2)) * _tF > _decPix2) { _tF = (_tF <= 30) ? 30 : (_tF === 60 ? 30 : Math.floor(_tF / 2)); }
+            }
+            let _sW = 0;
+            try { for (const sw of DEVPROF_W_STEPS) { if (sw <= _tW && sw > _sW) _sW = sw; } } catch { _sW = 0; }
+            if (_sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
+              const _oldW2 = H264_W, _oldF2 = H264_FPS;
+              H264_W = evenDown(_sW);
               H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
-              h264.__upAt = Date.now();
-              h264.upFrom = _oldW; h264.upAt = Date.now();
-              try { console.log('h264: [link] 直连 + 自动档 + 链路干净 → 宽度回升 ' + _oldW + ' → ' + H264_W + 'x' + H264_H + '（设备上限 ' + _ceilW + '，码率预算宽 ' + _budgetW + '）'); } catch { }
-              try { h264LogEvent('链路: 直连回升 ' + _oldW + '→' + H264_W); } catch { }
-              try { h264ForceRestart('direct-up:' + _oldW + '->' + H264_W); } catch { }
-            }
-          }
-        }
-      } catch { }
-      // 2026-11-27【F20 帧率回升（与 F19 对称）】
-      // 中继期 relayAutoCap() 在起流时把 H264_FPS 永久压到 24/30；升直连后没人抬回
-      // -> 60Hz 设备也一直 30fps。这里补有界回升：直连 + 自动档 + 有观众 + 链路干净
-      // + 面板刷新率支持 + 设备解码像素预算允许 -> 每 60 秒升一档（最多 60，先保守）。
-      // 抬完 120 秒内若 ABR 连续 2 个窗口拥塞 -> 退回原帧率（一次性，不来回弹）。
-      try {
-        const _swOnF = !!((Number(h264.switchAt) || 0) && Date.now() - Number(h264.switchAt) < 8000);
-        if (H264_MODE_AUTO && h264AnyViewer() && !_swOnF && String(PEER_LINK.kind || '') !== 'relay') {
-          const _cleanF = (Number(ABR && ABR.consec) || 0) === 0 && (Date.now() - (Number(ABR && ABR.badLast) || 0) > 10000);
-          const _pxF = Math.max(1, (Number(H264_W) || 0) * (Number(H264_H) || 0));
-          const _panelF = Number(h264.panelHz) || 0;
-          const _decPixF = Number(h264.clientDecPix) || 0;
-          if (h264.fpsUpFrom && h264.fpsUpAt && Date.now() - Number(h264.fpsUpAt) < 120000
-            && (Number(ABR && ABR.consec) || 0) >= 2) {
-            const _backF = Number(h264.fpsUpFrom) || 0;
-            if (_backF > 0 && _backF < H264_FPS) {
-              try { console.log('h264: [link] 升帧率后仍拥塞 -> 退回 ' + _backF + 'fps（一次性，不再来回弹）'); } catch { }
-              H264_FPS = _backF; h264.fpsUpFrom = 0;
-              try { h264ForceRestart('fps-up-backoff'); } catch { }
-            }
-          } else if (_cleanF && (!h264.__fpsUpAt || Date.now() - Number(h264.__fpsUpAt) > 60000)) {
-            const STEPS_F2 = [30, 60, 90, 120];
-            let _targetF = 0;
-            const _maxByPanelF = _panelF >= 30 ? _panelF : 60;     // 面板没报就按 60 保守
-            for (const s of STEPS_F2) { if (s <= Math.min(_maxByPanelF, 60, fpsCap)) _targetF = s; }
-            if (_decPixF > 0) {
-              while (_targetF > 0 && _targetF * _pxF > _decPixF) { _targetF = (_targetF <= 30) ? 0 : (_targetF === 60 ? 30 : Math.floor(_targetF / 2)); }
-            }
-            if (_targetF > H264_FPS) {
-              const _oldF = H264_FPS;
-              H264_FPS = _targetF; h264.__fpsUpAt = Date.now(); h264.fpsUpFrom = _oldF; h264.fpsUpAt = Date.now();
-              try { console.log('h264: [link] 直连 + 自动档 + 链路干净 -> 帧率回升 ' + _oldF + ' -> ' + H264_FPS + 'fps（面板 ' + (_panelF || '?') + 'Hz，解码预算 ' + (_decPixF || '?') + '）'); } catch { }
-              try { h264LogEvent('链路: 直连帧率回升 ' + _oldF + '→' + H264_FPS); } catch { }
-              try { h264ForceRestart('fps-up:' + _oldF + '->' + H264_FPS); } catch { }
+              H264_FPS = _tF;
+              h264.__qcAt = Date.now(); h264.upFrom = 1; h264.upFromW = _oldW2; h264.upFromF = _oldF2; h264.upAt = Date.now();
+              try { console.log('h264: [link] 直连+自动档+干净 -> ' + _oldW2 + 'x@' + _oldF2 + ' -> ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '（预算宽 ' + _tW + '，设备上限 ' + _ceilW + 'x@' + _ceilF + '）'); } catch { }
+              try { h264LogEvent('链路: 直连自动档 ' + _oldW2 + '@' + _oldF2 + '→' + H264_W + '@' + H264_FPS); } catch { }
+              try { h264ForceRestart('auto-up:' + _oldW2 + 'x@' + _oldF2 + '->' + H264_W + 'x@' + H264_FPS); } catch { }
             }
           }
         }
