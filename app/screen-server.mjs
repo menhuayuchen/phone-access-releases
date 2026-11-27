@@ -13292,14 +13292,11 @@ function diagSaveBundle(done) {
       catch (e) { return '(无法读取)'; }
     };
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 15);
-    const desk = (function () {
-      try {
-        const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"], { timeout: 5000, windowsHide: true, encoding: 'utf8' });
-        const p2 = String(out || '').trim();
-        if (p2 && existsSync(p2)) return p2;
-      } catch (e) { }
-      return process.env.USERPROFILE ? join(process.env.USERPROFILE, 'Desktop') : HERE;
-    })();
+    // 2026-11-27[F54] 修我自己造成的事故：这里原来同步 execFileSync(powershell) 解析桌面路径，
+    // 冷启动把事件循环堵了 2520ms（[lag] 阶段=encoder:stop，音频/推流跟着停）
+    // -> 正是铁律禁止的"实时服务里同步跑子进程"。改用启动时异步解析好的 DESKTOP_DIR。
+    // 2026-11-27[F54b]: 用项目本来就有的 desktopDir()（/browse 也在用，带缓存）—— 我自造的 DESKTOP_DIR 缓存实测没生效。
+    const desk = desktopDir();
     let dir = join(desk, '轻屏诊断-' + stamp);
     try { mkdirSync(dir, { recursive: true }); } catch (e) { dir = join(HERE, '轻屏诊断-' + stamp); try { mkdirSync(dir, { recursive: true }); } catch (e2) { } }
     const files = [];
@@ -13321,6 +13318,8 @@ function diagSaveBundle(done) {
       try {
         execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { timeout: 30000, windowsHide: true }, function (err) {
           const out = { ok: true, dir: dir, zip: '', files: files.length };
+          // 2026-11-27[F54]: 打包成功后删掉中间文件夹（桌面同时出现文件夹+zip 就是这个原因）
+          try { if (!err && fileExists(zipPath)) { rmSync(dir, { recursive: true, force: true }); } } catch (e2) { }
           try { if (!err && fileExists(zipPath)) out.zip = zipPath; } catch (e) { }
           try { done(out); } catch (e) { }
         });
