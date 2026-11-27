@@ -7191,23 +7191,61 @@ try {
           && String(PEER_LINK.kind || '') !== 'relay'
           && !(Number(h264.switchAt) || 0 && Date.now() - Number(h264.switchAt) < 8000)
           && (!h264.__upAt || Date.now() - Number(h264.__upAt) > 45000)) {
-          let _owner = '';
-          try { for (const w of h264.clients) { if (w && w.__cid && w.__stream !== 2) _owner = String(w.__cid); } } catch { }
-          let _ceilW = Number(CAPTURE_W) || 2560;
-          try { const p = _owner ? devProfCeiling(_owner) : null; if (p && Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); } catch { }
-          // 往上找"比当前宽"的最小一档（DEVPROF_W_STEPS 是从高到低）
-          let _next = 0;
-          try {
-            for (const sw of DEVPROF_W_STEPS) { if (sw > H264_W && sw <= _ceilW) { if (!_next || sw < _next) _next = sw; } }
-          } catch { _next = 0; }
-          if (_next > H264_W) {
-            const _oldW = H264_W;
-            H264_W = evenDown(_next);
-            H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
-            h264.__upAt = Date.now();
-            try { console.log('h264: [link] 直连 + 自动档 → 宽度回升 ' + _oldW + ' → ' + H264_W + 'x' + H264_H + '（设备上限 ' + _ceilW + '）'); } catch { }
-            try { h264LogEvent('链路: 直连回升 ' + _oldW + '→' + H264_W); } catch { }
-            try { h264ForceRestart('direct-up:' + _oldW + '->' + H264_W); } catch { }
+          // 2026-11-27【F19 收紧·按"广大用户"的设备和环境】三道闸：
+          //   ①**只在链路干净时抬**：ABR 没有连续拥塞窗口、最近 10 秒没有新丢帧。
+          //     否则弱设备/弱网会被"抬上去→卡→ABR 降下来"来回折腾（用户最烦的那种抖）。
+          //   ②**一次算到位，不要一档一档跳**：从 1280 到 2560 逐档抬要重启 4 次编码器（每次黑 1~2 秒）。
+          //     这里按"当前码率预算 / 0.12bpp"直接算目标像素宽，符合就一次跳过去。
+          //   ③**抬完若仍旧拥塞就退回一档**（一次性，不来回弹）：`h264.upFrom` 记旧宽度，
+          //     120 秒内 ABR 连续 2 个窗口拥塞 → 回退并清掉。
+          let _clean = false;
+          try { _clean = (Number(ABR && ABR.consec) || 0) === 0 && (Date.now() - (Number(ABR && ABR.badLast) || 0) > 10000); } catch { }
+          if (h264.upFrom && h264.upAt && Date.now() - Number(h264.upAt) < 120000 && (Number(ABR && ABR.consec) || 0) >= 2) {
+            const _back = Number(h264.upFrom) || 0;
+            try { console.log('h264: [link] 抬宽后仍拥塞 → 退回 ' + _back + '（一次性，不再来回弹）'); } catch { }
+            if (_back > 0 && _back < H264_W) {
+              H264_W = evenDown(_back);
+              H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+              h264.upFrom = 0;
+              try { h264ForceRestart('direct-up-backoff'); } catch { }
+            }
+          } else if (_clean) {
+            let _owner = '';
+            try { for (const w of h264.clients) { if (w && w.__cid && w.__stream !== 2) _owner = String(w.__cid); } } catch { }
+            let _ceilW = Number(CAPTURE_W) || 2560;
+            try { const p = _owner ? devProfCeiling(_owner) : null; if (p && Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); } catch { }
+            // ②按"码率预算"算这个码率能撑多宽（0.12bpp = 我们的视觉无损口径）。
+            // ⚠ 这里**不能用当前 ABR 码率**：ABR 上限本身是按当前像素率算的（1280×800@30 → 3.7M），
+            // 用它会自锁死——预算宽永远等于当前宽，一格都抬不上去（2026-11-27 实测就是这样）。
+            // 改成"在当前上限基础上允许 1.6 倍的成长空间"，每次只跨一档、且只在链路干净时走，
+            // 这样弱网最多多花一轮就停住，好网络 3~4 个干净窗口内爬到设备上限。
+            let _budgetW = _ceilW;
+            try {
+              let _ceilKbps = 0;
+              try { _ceilKbps = Number((typeof abrAutoCeiling === 'function') ? abrAutoCeiling() : 0) || 0; } catch { }
+              if (!(_ceilKbps > 0)) _ceilKbps = Math.round(H264_W * H264_H * (Math.max(15, Number(H264_FPS) || 30)) * 0.12 / 1000);
+              _ceilKbps = Math.max(2500, _ceilKbps);
+              const _allowKbps = Math.min(_ceilKbps * 1.6, 20000);
+              const _fpsNow = Math.max(15, Number(H264_FPS) || 30);
+              const _px = (_allowKbps * 1000 / 8) / (0.12 * _fpsNow);
+              const _wByBudget = Math.floor(Math.sqrt(_px * (CAP_W / CAP_H)));
+              _budgetW = Math.max(1280, Math.min(_ceilW, _wByBudget));
+            } catch { }
+            // 从 DEVPROF_W_STEPS 里选"不超过预算宽"的最大标准档
+            let _next = 0;
+            try {
+              for (const sw of DEVPROF_W_STEPS) { if (sw <= _budgetW && sw > _next) _next = sw; }
+            } catch { _next = 0; }
+            if (_next > H264_W) {
+              const _oldW = H264_W;
+              H264_W = evenDown(_next);
+              H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+              h264.__upAt = Date.now();
+              h264.upFrom = _oldW; h264.upAt = Date.now();
+              try { console.log('h264: [link] 直连 + 自动档 + 链路干净 → 宽度回升 ' + _oldW + ' → ' + H264_W + 'x' + H264_H + '（设备上限 ' + _ceilW + '，码率预算宽 ' + _budgetW + '）'); } catch { }
+              try { h264LogEvent('链路: 直连回升 ' + _oldW + '→' + H264_W); } catch { }
+              try { h264ForceRestart('direct-up:' + _oldW + '->' + H264_W); } catch { }
+            }
           }
         }
       } catch { }
