@@ -625,6 +625,10 @@ body.ha-right #paHandle {
          点=左键、长按=右键、两指=滚轮；这条路径**不使用**页面自绘的虚拟光标。 -->
     <button id="gmBtn" title="游戏鼠标：拖动=转视角（真光标相对位移），点=左键，长按=右键">游戏鼠标</button>
     <button id="gmRightBtn" title="游戏鼠标的右键语义：按住=松开就结束（默认）；开关=点一下保持，适合边瞄准边开火">右键：按住</button>
+    <!-- 2026-11-27（用户要求）：虚拟触控板 —— 像笔记本触摸板一样用"相对位移"控制电脑光标。
+         面板内滑动=移光标（不再"手指挡着目标"）、轻点=左键、两指上下滑=滚轮、两指轻点=右键、
+         长按后拖动=按住左键拖拽；浮窗可拖顶部横条自由移动、拖右下角改大小，白色半透明。 -->
+    <button id="padBtn" title="虚拟触控板：面板内滑动=相对移动电脑光标，轻点=左键，两指滑动=滚轮，两指轻点=右键，长按后拖动=拖拽。浮窗可拖动/改大小">触控板</button>
     <!-- 2026-11-11：全屏常驻入口。真机实测：全屏**不会**提高刷新率（raf 仍 60），
          但能去掉浏览器工具栏、多出显示面积、锁横屏 —— 对远控观看本身就是体验提升。 -->
     <button id="fsBtn" title="全屏观看（隐藏浏览器工具栏，多一点画面面积）">全屏</button>
@@ -685,6 +689,63 @@ body.ha-right #paHandle {
     #zoomCtl button { font-size: calc(14px * var(--uis)); }
     #note { font-size: calc(13px * var(--uis)); }
   </style>
+  <!-- 2026-11-27：虚拟触控板浮窗（白色半透明）。
+       用户原话："让人看到舒服的白色透明" —— 所以不是纯白色块，是越看越软的毛玻璃：
+       白底 58% + 背景模糊 + 一圈白色描边（高光）+ 一层很淡的点阵，暗画面上一眼就能看清边界，
+       又不至于抢走画面的注意力。JS 只负责显隐和几何，外观全在这里，改样子不用碰逻辑。 -->
+  <style>
+    #paPad { position: fixed; left: 0; top: 0; z-index: 9990; display: none; box-sizing: border-box;
+             border-radius: calc(20px * var(--uis)); overflow: hidden; color: #2a3441;
+             /* 2026-11-27 真机外观第一版返工：原来只写 rgba(255,255,255,.58)，
+                压在黑色画面上实测是"灰板子"（58% 白 + 黑 = 中灰），一点不白。
+                改成本身就带白色的渐变（上亮下柔），暗画面/亮画面都不会变脏、也不刺眼。 */
+             background: linear-gradient(170deg, rgba(255,255,255,.72) 0%, rgba(250,252,255,.60) 58%, rgba(245,249,255,.54) 100%);
+             -webkit-backdrop-filter: blur(20px) saturate(1.8); backdrop-filter: blur(20px) saturate(1.8);
+             border: 1px solid rgba(255,255,255,.92);
+             box-shadow: 0 calc(10px * var(--uis)) calc(26px * var(--uis)) rgba(6,10,18,.32),
+                         inset 0 1px 0 rgba(255,255,255,.78);
+             font: 500 calc(12px * var(--uis))/1.3 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+             touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+    #paPad.on { display: block; }
+    /* 老 WebView / 不支持 backdrop-filter 时退化成更实的白，保证"仍看得清边界"而不是变成透明玻璃渣 */
+    @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+      #paPad { background: rgba(255,255,255,.92); }
+    }
+    #paPad.pad-drag { background: linear-gradient(170deg, rgba(255,255,255,.93) 0%, rgba(250,252,255,.84) 100%); }
+    #paPadGrab { position: absolute; left: 0; right: 0; top: 0; height: calc(24px * var(--uis));
+                 display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
+    #paPadGrab::after { content: ''; width: calc(40px * var(--uis)); height: calc(5px * var(--uis));
+                        border-radius: 99px; background: rgba(58,70,86,.20); }
+    #paPadX, #paPadR { position: absolute; top: 0; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
+                       padding: 0; border: 0; background: transparent; cursor: pointer;
+                       color: rgba(38,52,68,.62); font-size: calc(14px * var(--uis)); line-height: 1;
+                       -webkit-tap-highlight-color: transparent; }
+    #paPadR { right: calc(26px * var(--uis)); }
+    #paPadX { right: calc(2px * var(--uis)); }
+    #paPadX:active, #paPadR:active { color: rgba(20,30,42,.95); }
+    #paPadBody { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
+                 touch-action: none; }
+    /* 极淡的点阵：暗示"这里是一块可滑动的触摸面"，同时不干扰看画面 */
+    #paPadBody::before { content: ''; position: absolute; inset: 0; opacity: .5;
+                         background-image: radial-gradient(rgba(46,60,78,.13) 1px, transparent 1px);
+                         background-size: calc(18px * var(--uis)) calc(18px * var(--uis));
+                         background-position: center; }
+    #paPadHint { position: absolute; left: calc(8px * var(--uis)); right: calc(8px * var(--uis));
+                 bottom: calc(7px * var(--uis)); text-align: center; white-space: nowrap; overflow: hidden;
+                 color: rgba(44,58,74,.44); font-size: calc(10.5px * var(--uis)); letter-spacing: 0;
+                 pointer-events: none; transition: opacity .45s; }
+    #paPadRipple { position: absolute; left: 0; top: 0; width: 0; height: 0; border-radius: 50%;
+                   border: 2px solid rgba(56,110,196,.50); transform: translate(-50%, -50%);
+                   opacity: 0; pointer-events: none; }
+    #paPadRipple.go { animation: paPadRip .34s ease-out; }
+    @keyframes paPadRip { from { width: 6px; height: 6px; opacity: .8; } to { width: calc(72px * var(--uis)); height: calc(72px * var(--uis)); opacity: 0; } }
+    #paPadCorner { position: absolute; right: 0; bottom: 0; width: calc(32px * var(--uis)); height: calc(32px * var(--uis));
+                   cursor: nwse-resize; touch-action: none; }
+    #paPadCorner::after { content: ''; position: absolute; right: calc(7px * var(--uis)); bottom: calc(7px * var(--uis));
+                          width: calc(11px * var(--uis)); height: calc(11px * var(--uis));
+                          border-right: 2px solid rgba(46,60,78,.34); border-bottom: 2px solid rgba(46,60,78,.34);
+                          border-bottom-right-radius: calc(6px * var(--uis)); }
+  </style>
   <div id="blk"></div>
   <div id="overlay"></div>
   <button id="viewReset" title="恢复画面原始大小">恢复原大小</button>
@@ -729,7 +790,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-26.02';
+  const PA_PAGE_VER = '2026-11-27.01';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -7278,14 +7339,16 @@ try {
     _ltObs.observe({ entryTypes: ['longtask'] });
   }
 } catch (e0) { }
-function paQueueRel(rawDx, rawDy) {
+// 2026-11-27：第三参数 kOverride —— 虚拟触控板要自己一套灵敏度（游戏鼠标 1.6 是"甩视角"调出来的，
+// 触控板是"推指针"，两者不该共用一个数）。不传 = 老行为（paGameSens）。
+function paQueueRel(rawDx, rawDy, kOverride) {
   try {
     if (!isFinite(rawDx) || !isFinite(rawDy)) return;
     const st = window.__paMmStat;
     const rawMax = Math.max(Math.abs(rawDx), Math.abs(rawDy));
     if (rawMax > st.maxRaw) st.maxRaw = rawMax;
     if (rawMax > 2500) { st.dropped++; return; }   // 只丢浏览器给的假跳变
-    const k = paGameSens();
+    const k = (typeof kOverride === 'number' && kOverride > 0) ? kOverride : paGameSens();
     _paMmAcc.dx += rawDx * k;
     _paMmAcc.dy += rawDy * k;
     st.n++;
@@ -7315,6 +7378,391 @@ window.__paMouseDelta = function (dx, dy) {
     paQueueRel(dx, dy);
   } catch (e) { }
 };
+
+// ============================================================================
+// 2026-11-27（用户要求）：虚拟触控板 —— 像笔记本触摸板那样"相对移动电脑光标"。
+// ----------------------------------------------------------------------------
+// 为什么是单独一块浮窗，而不是再改 overlay 的手势：
+//   overlay 是**绝对**语义（手指点哪、光标到哪），手指一定挡住要看的东西；
+//   触控板是**相对**语义（手指挪多少、光标挪多少），可以看着目标推指针 ——
+//   点小按钮、拖窗口、悬停看提示、细调位置都靠它，这也是笔记本触摸板存在的理由。
+// 三条必须守住的（都是本仓踩过的坑）：
+//   ① 位移走**已有**的 mm 通路（paQueueRel -> queue({t:'mm'})）：1ms 合并、小数尾数跨帧
+//      累积、±2048 夹取、WS 不通自动回落 /input —— 全都复用，不另写一套（另写必出偏差）；
+//   ② 事件必须停在自己身上（stopPropagation + preventDefault）：漏一条就等于
+//      "在触控板上摸一下、电脑上的画面也跟着点一下"；
+//   ③ 相对位移**看不见电脑光标等于瞎推** —— 面板开着期间强制走"电脑真实光标"
+//      （#expCursor，坐标由 /ws-exp 推），收起时再交还用户原本的选择（黄点/真光标）。
+// 手势语义（对齐笔记本触摸板，不是对齐 overlay）：
+//   单指滑动 = 移动光标；轻点 = 左键；两指上下滑 = 滚轮；两指轻点 = 右键；
+//   长按(340ms)后拖动 = 按住左键拖拽（窗口/选框），松手即结束。
+// ============================================================================
+(function paPadInit() {
+  try {
+    var KEY_RECT = 'paPadRect', KEY_ON = 'paPadOn', KEY_SENS = 'paPadSens';
+    var S = window.__paPad = {
+      on: false, sens: 1.6, el: null, body: null, rip: null, hint: null,
+      rect: null, ptrs: {}, order: [], mode: 'idle',
+      lastX: 0, lastY: 0, startAt: 0, moveDist: 0,
+      holdTimer: 0, holding: false,
+      twoAt: 0, twoMoved: 0, twoLastY: 0, wheelAcc: 0,
+      lastTapAt: 0, prevReal: null, hintTimer: 0,
+      stat: { mm: 0, wheel: 0, click: 0, right: 0, hold: 0, dup: 0 }
+    };
+    // 灵敏度：默认 1.6（和游戏鼠标同一个起点）。现场想调：localStorage.paPadSens = 2.2 再刷新。
+    try {
+      var _sv = Number(localStorage.getItem(KEY_SENS));
+      if (_sv >= 0.3 && _sv <= 4) S.sens = _sv;
+    } catch (eSens) { }
+
+    // ---- 几何：位置/大小记在 localStorage，认不出来就回默认 --------------------
+    function vw() { return window.innerWidth || 0; }
+    function vh() { return window.innerHeight || 0; }
+    function defaultRect() {
+      var W = vw() || 800, H = vh() || 480;
+      var w = Math.round(Math.min(Math.max(210, W * 0.62), 460));
+      var h = Math.round(Math.min(Math.max(140, H * 0.44), 300));
+      if (w > W - 20) w = Math.max(160, W - 20);
+      if (h > H - 150) h = Math.max(110, H - 150);
+      // 默认落在左下、底部工具条上方：单手够得着，又不压住画面中央的焦点
+      return { x: 10, y: Math.max(52, H - h - 104), w: w, h: h };
+    }
+    function clampRect(r) {
+      var W = vw(), H = vh();
+      if (!W || !H) return r;
+      r.w = Math.round(Math.min(Math.max(150, r.w), Math.max(150, W - 6)));
+      r.h = Math.round(Math.min(Math.max(100, r.h), Math.max(100, H - 6)));
+      // 至少要留 58px 在屏幕里：拖到边外也还能抓回来（别做成"拖丢就再也找不回"）
+      r.x = Math.round(Math.min(Math.max(-r.w + 58, r.x), W - 58));
+      r.y = Math.round(Math.min(Math.max(0, r.y), H - 44));
+      return r;
+    }
+    function rectLoad() {
+      var r = null;
+      try { var raw = localStorage.getItem(KEY_RECT); if (raw) r = JSON.parse(raw); } catch (eR) { r = null; }
+      if (!r || !isFinite(r.x) || !isFinite(r.y) || !isFinite(r.w) || !isFinite(r.h)) r = defaultRect();
+      return clampRect(r);
+    }
+    function rectSave() { try { localStorage.setItem(KEY_RECT, JSON.stringify(S.rect)); } catch (eR2) { } }
+    function applyRect() {
+      if (!S.el || !S.rect) return;
+      S.el.style.left = S.rect.x + 'px';
+      S.el.style.top = S.rect.y + 'px';
+      S.el.style.width = S.rect.w + 'px';
+      S.el.style.height = S.rect.h + 'px';
+    }
+
+    function padNote(msg, ms) { try { setNote(msg, ms || 2200); } catch (eN) { } }
+    function padRipple(cx, cy) {
+      try {
+        if (!S.rip || !S.body) return;
+        var r = S.body.getBoundingClientRect();
+        S.rip.style.left = Math.round(cx - r.left) + 'px';
+        S.rip.style.top = Math.round(cy - r.top) + 'px';
+        S.rip.classList.remove('go');
+        void S.rip.offsetWidth;              // 强制回流，让同一个动画能重放
+        S.rip.classList.add('go');
+      } catch (eP) { }
+    }
+    // 任何异常收尾（切后台/来电话/全屏切换吞掉 pointerup）都必须把按下的键抬起来，
+    // 否则电脑上会一直按着左键 —— 用户看到的是"什么都点不动了"。
+    function padReleaseAll() {
+      try {
+        if (S.holdTimer) { clearTimeout(S.holdTimer); S.holdTimer = 0; }
+        if (S.holding) { S.holding = false; try { queue({ t: 'up', b: 0 }); } catch (e0) { } }
+        if (S.el) { try { S.el.classList.remove('pad-drag'); } catch (e1) { } }
+        S.ptrs = {}; S.order = []; S.mode = 'idle'; S.wheelAcc = 0; S.twoMoved = 0;
+      } catch (e2) { }
+    }
+
+    // ---- 光标归属：相对位移必须有"看得见的电脑光标" ----------------------------
+    function padCursorTake() {
+      try {
+        if (S.prevReal === null) S.prevReal = !!(window.__paExp && window.__paExp.real);
+        if (window.__paExp) window.__paExp.real = true;
+        document.body.classList.add('mouse-real', 'expNoDot');
+      } catch (eC) { }
+    }
+    function padCursorGive() {
+      try {
+        if (window.__paExp && S.prevReal !== null) window.__paExp.real = !!S.prevReal;
+        S.prevReal = null;
+        // 交还给用户原本的选择：走统一出口重算（黄点 / 真光标 / 游戏模式都由它决定，
+        // 这里绝不自己加减那三个类，否则会留下"两个光标"或"一个都没有"的残留）
+        if (window.__paApplyCursorUI) window.__paApplyCursorUI();
+      } catch (eC2) { }
+    }
+
+    // ---- DOM（懒创建：没用过这个功能的人，页面上不多一个节点）------------------
+    function build() {
+      if (S.el) return S.el;
+      var el = document.createElement('div');
+      el.id = 'paPad';
+      el.setAttribute('role', 'group');
+      el.setAttribute('aria-label', '虚拟触控板');
+      var grab = document.createElement('div');
+      grab.id = 'paPadGrab';
+      grab.title = '按住拖动，移动整块面板';
+      el.appendChild(grab);
+      var rr = document.createElement('button');
+      rr.id = 'paPadR'; rr.type = 'button'; rr.textContent = '⟲';
+      rr.title = '恢复默认大小和位置';
+      el.appendChild(rr);
+      var xx = document.createElement('button');
+      xx.id = 'paPadX'; xx.type = 'button'; xx.textContent = '✕';
+      xx.title = '收起触控板';
+      el.appendChild(xx);
+      var body = document.createElement('div');
+      body.id = 'paPadBody';
+      el.appendChild(body);
+      var hint = document.createElement('div');
+      hint.id = 'paPadHint';
+      hint.textContent = '滑动移光标 · 轻点=左键 · 两指滑=滚轮 · 两指轻点=右键';
+      body.appendChild(hint);
+      var rip = document.createElement('div');
+      rip.id = 'paPadRipple';
+      body.appendChild(rip);
+      var corner = document.createElement('div');
+      corner.id = 'paPadCorner';
+      corner.title = '按住拖动，改大小';
+      el.appendChild(corner);
+      document.body.appendChild(el);
+      S.el = el; S.body = body; S.rip = rip; S.hint = hint;
+
+      xx.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+      xx.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); padClose(); });
+      rr.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+      rr.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        S.rect = defaultRect(); applyRect(); rectSave();
+        padNote('触控板已恢复默认大小和位置', 1600);
+      });
+
+      // ---- 拖动移动 / 右下角改大小（走 pointer capture，手指滑出面板也跟得住）----
+      function geom(e, kind) {
+        e.preventDefault(); e.stopPropagation();
+        var tgt = (kind === 'move') ? grab : corner;
+        var g = { kind: kind, id: e.pointerId, x: e.clientX, y: e.clientY,
+                  x0: S.rect.x, y0: S.rect.y, w0: S.rect.w, h0: S.rect.h };
+        try { tgt.setPointerCapture(e.pointerId); } catch (eG0) { }
+        var mv = function (ev) {
+          if (ev.pointerId !== g.id) return;
+          ev.preventDefault(); ev.stopPropagation();
+          var dx = ev.clientX - g.x, dy = ev.clientY - g.y;
+          if (g.kind === 'move') { S.rect.x = g.x0 + dx; S.rect.y = g.y0 + dy; }
+          else { S.rect.w = Math.max(150, g.w0 + dx); S.rect.h = Math.max(100, g.h0 + dy); }
+          clampRect(S.rect); applyRect();
+        };
+        var up = function (ev) {
+          if (ev && ev.pointerId !== g.id) return;
+          try { tgt.removeEventListener('pointermove', mv); } catch (eG1) { }
+          try { tgt.removeEventListener('pointerup', up); } catch (eG2) { }
+          try { tgt.removeEventListener('pointercancel', up); } catch (eG3) { }
+          try { tgt.releasePointerCapture(g.id); } catch (eG4) { }
+          rectSave();
+        };
+        tgt.addEventListener('pointermove', mv);
+        tgt.addEventListener('pointerup', up);
+        tgt.addEventListener('pointercancel', up);
+      }
+      grab.addEventListener('pointerdown', function (e) { geom(e, 'move'); });
+      corner.addEventListener('pointerdown', function (e) { geom(e, 'resize'); });
+
+      // ---- 触摸面：这一块才是"触控板" ------------------------------------------
+      body.addEventListener('pointerdown', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        if (!state.control) { padNote('控制已关闭：先点工具条的「控制」再操作', 2000); return; }
+        padCursorTake();                        // 每次手势起点都重新确认光标归属（被别处改回来也能自愈）
+        var id = e.pointerId;
+        if (!S.ptrs[id]) {
+          // 2026-11-27：WebView 对**一次**触摸会派发两套完整的 pointerdown/up（见 __tapDbg 那段）。
+          // 若第二套换了 pointerId，这里会被误判成"两指落下"→ 一次轻点变成右键。
+          // 判据：距第一个手指按下 <60ms 且位置差 <=6px —— 真人两根手指不可能贴得这么近。
+          var lastId = S.order.length ? S.order[S.order.length - 1] : 0;
+          var lp = lastId ? S.ptrs[lastId] : null;
+          if (lp && (Date.now() - S.startAt) < 60
+              && Math.abs(e.clientX - lp.x) <= 6 && Math.abs(e.clientY - lp.y) <= 6) {
+            S.stat.dup++;
+            return;
+          }
+          S.ptrs[id] = { x: e.clientX, y: e.clientY };
+          S.order.push(id);
+        }
+        try { body.setPointerCapture(id); } catch (eP0) { }
+        var n = S.order.length;
+        if (n === 1) {
+          S.mode = 'one';
+          S.lastX = e.clientX; S.lastY = e.clientY;
+          S.startAt = Date.now(); S.moveDist = 0; S.holding = false;
+          if (S.hint) S.hint.style.opacity = '0';   // 用过一次就把提示让开，别一直挡着
+          S.holdTimer = setTimeout(function () {
+            S.holdTimer = 0;
+            if (S.mode !== 'one' || S.holding || S.moveDist > 6) return;
+            // 长按不动 = 按下左键：接下来移动就是拖拽（窗口、选框、滑块）
+            S.holding = true; S.stat.hold++;
+            queue({ t: 'down', b: 0 });
+            try { buzz(18); } catch (eB) { }
+            try { el.classList.add('pad-drag'); } catch (eB2) { }
+          }, 340);
+        } else if (n === 2) {
+          if (S.holdTimer) { clearTimeout(S.holdTimer); S.holdTimer = 0; }
+          // 正在拖拽时第二根手指进来：先把左键松开，别出现"一边滚一边还按着"
+          if (S.holding) {
+            S.holding = false;
+            try { queue({ t: 'up', b: 0 }); } catch (eU0) { }
+            try { el.classList.remove('pad-drag'); } catch (eU1) { }
+          }
+          S.mode = 'two';
+          S.twoAt = Date.now(); S.twoMoved = 0; S.wheelAcc = 0;
+          S.twoLastY = (S.ptrs[S.order[0]].y + S.ptrs[S.order[1]].y) / 2;
+        }
+      }, { passive: false });
+
+      body.addEventListener('pointermove', function (e) {
+        var p = S.ptrs[e.pointerId];
+        if (!p) return;
+        e.preventDefault(); e.stopPropagation();
+        if (S.mode === 'two' && S.order.length >= 2) {
+          p.x = e.clientX; p.y = e.clientY;
+          var avg = (S.ptrs[S.order[0]].y + S.ptrs[S.order[1]].y) / 2;
+          var dy0 = avg - S.twoLastY;
+          S.twoLastY = avg;
+          S.twoMoved += Math.abs(dy0);
+          if (S.twoMoved > 8) {
+            S.wheelAcc += -dy0;                 // 手指上滑 = 往上滚（与画面双指滚动同一套符号）
+            var stp = Math.trunc(S.wheelAcc / 18);
+            if (stp) { S.wheelAcc -= stp * 18; queue({ t: 'wheel', d: stp }); S.stat.wheel++; }
+          }
+          return;
+        }
+        if (S.mode !== 'one' || S.order[0] !== e.pointerId) return;
+        var dx = e.clientX - S.lastX, dy = e.clientY - S.lastY;
+        S.lastX = e.clientX; S.lastY = e.clientY;
+        if (!dx && !dy) return;
+        S.moveDist += Math.abs(dx) + Math.abs(dy);
+        if (S.moveDist > 6 && S.holdTimer) { clearTimeout(S.holdTimer); S.holdTimer = 0; }
+        paQueueRel(dx, dy, S.sens);
+        S.stat.mm++;
+      }, { passive: false });
+
+      function padEnd(e, cancelled) {
+        // 认不出的 pointerId = WebView 重复派发的第二套抬起：直接忽略，
+        // 否则同一根手指会被算两次点击（电脑上就是"点一下变双击"）。
+        if (!S.ptrs[e.pointerId]) return;
+        var wasTwo = (S.mode === 'two');
+        var wasOne = (S.mode === 'one');
+        delete S.ptrs[e.pointerId];
+        var k = S.order.indexOf(e.pointerId);
+        if (k >= 0) S.order.splice(k, 1);
+        if (S.holdTimer) { clearTimeout(S.holdTimer); S.holdTimer = 0; }
+        if (cancelled) { padReleaseAll(); return; }
+        if (wasTwo) {
+          if (S.order.length === 0) {
+            var dur = Date.now() - S.twoAt;
+            if (S.twoMoved <= 8 && dur < 420) {
+              queue({ t: 'click', b: 1, n: 1 });     // 两指轻点 = 右键（笔记本触摸板的通用语义）
+              S.stat.right++;
+              try { buzz(12); } catch (eR) { }
+              padRipple(e.clientX, e.clientY);
+            }
+            S.mode = 'idle'; S.wheelAcc = 0; S.twoMoved = 0;
+          }
+          return;
+        }
+        if (!wasOne) return;
+        S.mode = 'idle';
+        if (S.holding) {
+          S.holding = false;
+          try { queue({ t: 'up', b: 0 }); } catch (eU2) { }
+          try { el.classList.remove('pad-drag'); } catch (eU3) { }
+          S.lastTapAt = 0;
+          return;
+        }
+        if (S.moveDist > 6) return;                  // 滑过头了：这是在移光标，不是点击
+        var now = Date.now();
+        var dbl = (now - S.lastTapAt) < 320;
+        S.lastTapAt = dbl ? 0 : now;
+        queue({ t: 'click', b: 0, n: dbl ? 2 : 1 }); // 快速两次轻点 = 双击（系统不用自己去猜）
+        S.stat.click++;
+        try { buzz(10); } catch (eB3) { }
+        padRipple(e.clientX, e.clientY);
+      }
+      body.addEventListener('pointerup', function (e) { e.stopPropagation(); padEnd(e, false); });
+      body.addEventListener('pointercancel', function (e) { e.stopPropagation(); padEnd(e, true); });
+
+      try {
+        window.addEventListener('blur', padReleaseAll);
+        document.addEventListener('visibilitychange', function () { if (document.hidden) padReleaseAll(); });
+      } catch (eW) { }
+      return el;
+    }
+
+    // ---- 开 / 关 --------------------------------------------------------------
+    var btn = null;
+    try { btn = document.getElementById('padBtn'); } catch (eBtn) { }
+    function paintBtn() {
+      try {
+        if (!btn) return;
+        btn.classList.toggle('on', !!S.on);
+        btn.textContent = S.on ? '触控板 ✓' : '触控板';
+      } catch (ePB) { }
+    }
+    function padOpen() {
+      build();
+      S.rect = rectLoad();
+      applyRect();
+      S.el.classList.add('on');
+      S.on = true;
+      try { localStorage.setItem(KEY_ON, '1'); } catch (eO0) { }
+      padCursorTake();
+      padReleaseAll();
+      paintBtn();
+      try {
+        if (S.hint) {
+          S.hint.style.opacity = '1';
+          if (S.hintTimer) clearTimeout(S.hintTimer);
+          S.hintTimer = setTimeout(function () { if (S.hint) S.hint.style.opacity = '0'; }, 3200);
+        }
+      } catch (eO1) { }
+    }
+    function padClose() {
+      padReleaseAll();
+      if (S.el) { try { S.el.classList.remove('on'); } catch (eX0) { } }
+      S.on = false;
+      try { localStorage.setItem(KEY_ON, '0'); } catch (eX1) { }
+      padCursorGive();
+      paintBtn();
+    }
+    function padToggle() { if (S.on) padClose(); else padOpen(); }
+    window.paPadOpen = padOpen;
+    window.paPadClose = padClose;
+    window.paPadToggle = padToggle;
+
+    if (btn) {
+      if (IS_DESKTOP) { try { btn.style.display = 'none'; } catch (eD0) { } }   // 电脑有真鼠标，不需要它
+      btn.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        padToggle();
+        if (S.on) padNote('触控板已打开：面板内滑动＝移光标，两指滑＝滚轮，两指轻点＝右键（拖顶部横条移动、拖右下角改大小）', 4200);
+      });
+    }
+    // 旋转/改窗口大小：把面板夹回可见区域（别让它跑到屏幕外）
+    try {
+      var _onResize = function () { if (!S.on) return; clampRect(S.rect); applyRect(); };
+      window.addEventListener('resize', _onResize);
+      window.addEventListener('orientationchange', _onResize);
+    } catch (eRz) { }
+    // 上次开着就自动恢复（记住用户的选择）。延后 1.2 秒：等 expInit 把真光标那条链挂上，
+    // 否则刚打开会有一小会儿"没光标可看"。
+    try {
+      if (!IS_DESKTOP && localStorage.getItem(KEY_ON) === '1') {
+        setTimeout(function () { try { if (!S.on) padOpen(); } catch (eA) { } }, 1200);
+      }
+    } catch (eA2) { }
+  } catch (eAll) {
+    try { console.warn('paPad:', eAll); } catch (eL) { }
+  }
+})();
 
 // ---- 输入：坐标换算 --------------------------------------------------------
 const media = () => (state.mode === 'h264' && h264.canvas) ? h264.canvas : (isVideoMode() ? vid : img);
@@ -14453,7 +14901,7 @@ bindImg(img);
       try {
         if (!e || e.pointerType !== 'mouse') return;
         var t = e.target;
-        var inStage = !!(t && t.closest && t.closest('#stage'));
+        var inStage = !!(t && t.closest && (t.closest('#stage') || t.closest('#paPad')));
         var b = document.body;
         if (inStage) {
           if (b.classList.contains('outside-stage')) {
@@ -14602,6 +15050,8 @@ bindImg(img);
       try {
         var closed = false;
         try { if (window.paCloseSheet && window.paCloseSheet()) closed = true; } catch (e) { }
+        // 2026-11-27：虚拟触控板开着时，返回键先收它（它是一块常驻浮窗，比抽屉更该先关）
+        try { if (window.__paPad && window.__paPad.on && window.paPadClose) { window.paPadClose(); closed = true; } } catch (e0) { }
         var ids = ["srcSheet", "zoomPop", "kbbar", "cmdbar"];
         for (var i = 0; i < ids.length; i++) {
           var el = document.getElementById(ids[i]);
@@ -15147,7 +15597,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-26.02';
+export const PAGE_VER = '2026-11-27.01';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
