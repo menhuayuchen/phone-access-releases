@@ -2805,6 +2805,39 @@ try {
     try {
       if (H264_MODE_AUTO || !h264FpsAutoNow() || !h264AnyViewer() || !h264.proc) return;
       if (String(PEER_LINK.kind || '') === 'relay') return;
+      // 2026-11-27【F47 帧率自动的压力刹车】：这个模式里码率被用户钉死（ABR 不跑）、宽度也由用户定，
+      // 一旦链路/设备吃不下就只剩"丢帧"一条路（实测会一直丢）。这里用服务端丢帧做判据：
+      //   · 最近 15 秒丢帧 ≥3 → **不升帧率**；
+      //   · 连续 2 次压力 → 降一档帧率（热切换，不动宽度/码率），并暂停升档 90 秒；
+      //   · 压力消失 → 计数清零。
+      try {
+        const _dropNowF = Number(h264WsDropCount) || 0;
+        const _prevDropF = Number(h264.__fpsDropPrev);
+        const _dDropF = Number.isFinite(_prevDropF) ? Math.max(0, _dropNowF - _prevDropF) : 0;
+        h264.__fpsDropPrev = _dropNowF;
+        const _justRestartF = (Date.now() - (Number(h264.restartAt) || 0) < 15000);
+        if (!_justRestartF && _dDropF >= 3) {
+          h264.fpsPressN = (Number(h264.fpsPressN) || 0) + 1;
+          try { console.log("h264: [fps] 压力：15 秒丢帧 " + _dDropF + " → 本轮不升帧率（第 " + h264.fpsPressN + "/2 次）"); } catch { }
+          if (h264.fpsPressN >= 2) {
+            const _curF = Number(H264_FPS) || 30;
+            const _nextF = (_curF > 60) ? 60 : ((_curF > 30) ? 30 : 0);
+            if (_nextF > 0 && _nextF < _curF) {
+              const _oldFp = _curF;
+              H264_FPS = _nextF;
+              try { h264.proc.stdin.write(JSON.stringify({ kbps: Number(H264_KBPS) || 0, fps: H264_FPS }) + "\n"); } catch { }
+              try { console.log("h264: [fps] 连续 2 次压力 → 帧率降一档 " + _oldFp + " → " + H264_FPS + "fps（热切换，宽度/码率不动，90 秒内不再升）"); } catch { }
+              try { h264LogEvent("帧率自动: 压力降帧率 " + _oldFp + "→" + H264_FPS); } catch { }
+              h264.__fpsHoldUntil = Date.now() + 90000;
+            }
+            h264.fpsPressN = 0;
+          }
+          return;
+        } else if (!_justRestartF && h264.fpsPressN) {
+          h264.fpsPressN = 0;
+        }
+      } catch { }
+      try { if (Date.now() < (Number(h264.__fpsHoldUntil) || 0)) return; } catch { }
       const _freshM = h264.motionAt && (Date.now() - Number(h264.motionAt)) < 5000;
       const _mo = _freshM ? (Number(h264.motionScore) || 0) : null;
       if (!(_mo !== null && _mo >= 0.01)) return;            // 只有动态内容才升
