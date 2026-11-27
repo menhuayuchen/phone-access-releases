@@ -7147,6 +7147,22 @@ try {
           if (_removed > 0) { try { console.log('h264: [gc] ' + name + ' 清理 ' + _removed + ' 条（剩余 ' + Object.keys(obj).length + '）'); } catch { } }
         }
       } catch { }
+      // 2026-11-27【预热侧车（用户拍板做）】
+      // 为什么：Windows 上 spawn() 是同步 CreateProcess，冷启动拉起 15.7MB 的 rtc-h264.exe 时
+      // Defender 扫一遍会卡主线程 ~2 秒（S4 慢跑实测 2024ms，把编码器看门狗都带崩过一次）。
+      // 做法：服务起来后**空闲窗口**里主动把它拉起来，把成本移到没人看的时候；只在
+      // ①配置开了 rtc264 ②侧车还没起 ③当前没有任何观众 ④起来超过 20 秒 时尝试，
+      // 最多 3 次、每次间隔 30 秒 —— 不会在有人看的时候卡画面，也不会无限重启。
+      try {
+        if (CFG264 && CFG264.enabled && typeof start264 === 'function' && !side264 && !h264AnyViewer()
+          && process.uptime() > 20 && (Number(h264.sidecarWarmTries) || 0) < 3
+          && (!h264.sidecarWarmAt || Date.now() - Number(h264.sidecarWarmAt) > 30000)) {
+          h264.sidecarWarmAt = Date.now();
+          h264.sidecarWarmTries = (Number(h264.sidecarWarmTries) || 0) + 1;
+          try { console.log('[rtc264] 预热侧车（空闲期，第 ' + h264.sidecarWarmTries + '/3 次）→ 首次连接就不会再为 CreateProcess 卡 2 秒'); } catch { }
+          try { start264(); } catch (e) { try { console.log('[rtc264] 预热失败：' + ((e && e.message) || e)); } catch { } }
+        }
+      } catch { }
       // 2026-11-27【审计 F14：H.264 降级的自动回升（有界）】
       // 现状：主路被"只收 H.264 的观众"切成 H.264 后（temporary），只要还有人在看，
       // 运行中的编码器就**不会**自己回到 HEVC —— 恢复只发生在下次 h264Start（按当前真实需求重算）
