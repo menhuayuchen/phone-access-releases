@@ -1,4 +1,4 @@
-﻿import { PAGE, PAGE_VER } from './page.mjs';
+import { PAGE, PAGE_VER } from './page.mjs';
 import { decide as policyDecide, nextTier, relayStartTier, RELAY_AUTO_LADDER, MANUAL_LINK_HINT, frameBudgetBytes, pickLinkPeer } from './policy.mjs';
 import os from 'node:os';
 import { initWebApps, startStatusLoop, listWebApps, addWebApp, removeWebApp, setWebAppEnabled, findWebApp, probeWebApp, proxyHttp, proxyUpgrade, appIdFromUrl, scanLocalWebApps, upsertWebApp } from './webapps.mjs';
@@ -14734,7 +14734,22 @@ async function handler(req, res) {
       viewers: h264.clients.size,
       // 2026-11-22 深夜（陈旧帧保护）：有观众却 3 秒没有新帧 → stale=1（页面据此提示"画面已停更"）。
       stale: (function () { try { const a = Date.now() - (Number(h264.lastFrameAt) || 0); if (!(h264.clients.size > 0)) return 0; if (a > 3000) { const now = Date.now(); if (!globalThis.__paStaleLogAt || now - globalThis.__paStaleLogAt > 30000) { globalThis.__paStaleLogAt = now; console.log("[stale] 有观众但 " + Math.round(a / 1000) + "s 没有新帧（画面是旧的）"); } return 1; } return 0; } catch (e) { return 0; } })(),
-      frameAgeMs: (function () { try { return Math.max(0, Date.now() - (Number(h264.lastFrameAt) || 0)); } catch (e) { return 0; } })(),
+      // 2026-11-27【诊断口径】：没有出过帧时 lastFrameAt=0，原来直接 now-0 → 客户诊断包里出现
+      // `frameAgeMs=1795757433237`（56 年），体检页显示"最后帧 1.79e12ms 前"，误导排查。
+      // 现在：从未出帧 / 无观众时返回 null（页面 `Number(x)||0` 会显示"无数据"）；
+      // 观众在且有帧时照常返回毫秒数。
+      frameAgeMs: (function () {
+        try {
+          const _at = Number(h264.lastFrameAt) || 0;
+          if (!_at) return null;
+          const _age = Date.now() - _at;
+          if (!(_age >= 0)) return null;
+          const _viewers = (h264.clients && h264.clients.size) ? h264.clients.size : 0;
+          if (!_viewers) return null;
+          // 观众在、但帧龄超过 10 分钟：说明编码器早停了，这个值本身没意义，别再报天文数字
+          return Math.min(_age, 10 * 60 * 1000);
+        } catch (e) { return null; }
+      })(),
       // 2026-11-17（阶段 2）：原生编码器是否生效 —— 页面据此强制走 WS 通道
       nativeEncoder: h264NativeWanted(),
       // 2026-11-21（混合显卡）：HEVC 有没有自研 WS 后端（nvenc 或 mf）。页面据此把 HEVC 走 WS，
