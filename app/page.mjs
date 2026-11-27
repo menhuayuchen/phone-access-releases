@@ -14308,14 +14308,28 @@ bindImg(img);
       const dm = box.querySelector('#diagMsg');
       diagBtn.disabled = true;
       try {
-        const r = await fetch('/diagnose?k=' + encodeURIComponent(KEY), { cache: 'no-store' });
-        const t = await r.text();
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([t], { type: 'text/plain;charset=utf-8' }));
-        a.download = 'phoneaccess-diagnose.txt';
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(function () { try { URL.revokeObjectURL(a.href); } catch (e) { } }, 5000);
-        if (dm) dm.textContent = '已导出（' + Math.round(t.length / 1024) + 'KB）';
+        // 2026-11-27【F52】：安卓 WebView 不支持 Blob + <a download>，点了没反应。
+        // 现在让**电脑端**把诊断包写到桌面，手机上只显示路径（可一键复制）。
+        const rs = await fetch("/diagnose?k=" + encodeURIComponent(KEY) + "&save=1", { cache: "no-store" });
+        const jo = await rs.json();
+        if (jo && jo.ok) {
+          const _path = jo.zip || jo.dir || "";
+          if (dm) dm.textContent = "已保存到电脑：" + _path;
+          try {
+            if (navigator.clipboard && _path) { await navigator.clipboard.writeText(_path); if (dm) dm.textContent += "（路径已复制）"; }
+          } catch (eC) { }
+          try { setNote("诊断包已生成在电脑上：" + _path, 9000); } catch (eN) { }
+        } else {
+          // 兜底：桌面浏览器仍走下载
+          const r2 = await fetch("/diagnose?k=" + encodeURIComponent(KEY), { cache: "no-store" });
+          const t2 = await r2.text();
+          const a2 = document.createElement("a");
+          a2.href = URL.createObjectURL(new Blob([t2], { type: "text/plain;charset=utf-8" }));
+          a2.download = "phoneaccess-diagnose.txt";
+          document.body.appendChild(a2); a2.click(); a2.remove();
+          setTimeout(function () { try { URL.revokeObjectURL(a2.href); } catch (e) { } }, 5000);
+          if (dm) dm.textContent = "已导出文本（" + Math.round(t2.length / 1024) + "KB）" + ((jo && jo.error) ? ("；电脑端保存失败：" + jo.error) : "");
+        }
       } catch (e) {
         if (dm) dm.textContent = '导出失败：' + (e && e.message);
       }

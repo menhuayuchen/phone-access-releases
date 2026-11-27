@@ -13249,7 +13249,49 @@ async function handler(req, res) {
     return;
   }
   // ---- 诊断导出：把状态和最近日志打包成一份 txt（密钥已打码），给卖家排查 ----
+// 2026-11-27【F52】：手机 WebView 不支持 Blob + <a download>，"导出诊断报告"点了没反应。
+// 这里改成由**电脑端**把诊断包写到桌面（文件夹 + zip），页面只显示路径。
+function diagSaveBundle(done) {
+  try {
+    const scrub = (s) => String(s || '').split(KEY).join('***');
+    const tailOf = (p, n) => {
+      try { const a = readFileSync(p, 'utf8').split(/\r?\n/); return scrub(a.slice(-n).join('\n')); } catch (e) { return '(无法读取)'; }
+    };
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 15);
+    const desk = process.env.USERPROFILE ? join(process.env.USERPROFILE, 'Desktop') : HERE;
+    let dir = join(desk, '轻屏诊断-' + stamp);
+    try { mkdirSync(dir, { recursive: true }); } catch (e) { dir = join(HERE, '轻屏诊断-' + stamp); try { mkdirSync(dir, { recursive: true }); } catch (e2) { } }
+    const files = [];
+    const put = (n, s) => { try { writeFileSync(join(dir, n), scrub(s), 'utf8'); files.push(n); } catch (e) { } };
+    put('h264-status.json', JSON.stringify({
+      width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
+      encoder: H264_ENCODER, codec: H264_CODEC, nativeEncoder: h264NativeWanted(),
+      wsDrops: h264WsDropCount, viewers: (h264 && h264.clients) ? h264.clients.size : 0
+    }, null, 2));
+    put('log-screen-server.log', tailOf(join(HERE, 'screen-server.log'), 2000));
+    put('log-supervisor.log', tailOf(join(HERE, 'supervisor.log'), 2000));
+    put('log-autostart.log', tailOf(join(HERE, 'autostart.log'), 1000));
+    try { put('product.config.json', readFileSync(join(HERE, 'product.config.json'), 'utf8')); } catch (e) { }
+    put('说明.txt', '轻屏诊断 ' + new Date().toLocaleString() + '\n文件：' + files.join('、') + '\n访问密钥已打码，可直接发。\n');
+    const zipPath = dir + '.zip';
+    const psCmd = 'Compress-Archive -Path "' + join(dir, '*') + '" -DestinationPath "' + zipPath + '" -Force';
+    execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { timeout: 30000, windowsHide: true }, function (err) {
+      const out = { ok: true, dir: dir, zip: '', files: files.length };
+      try { if (!err && fileExists(zipPath)) out.zip = zipPath; } catch (e) { }
+      try { done(out); } catch (e) { }
+    });
+  } catch (e) {
+    try { done({ ok: false, error: String((e && e.message) || e) }); } catch (e2) { }
+  }
+}
   if (url.pathname === '/diagnose') {
+    // 2026-11-27【F52】：?save=1 → 电脑端落盘（桌面文件夹 + zip），页面显示路径
+    if (url.searchParams.get('save') === '1') {
+      diagSaveBundle(function (o) {
+        try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(o)); } catch (e) { }
+      });
+      return;
+    }
     const scrub = (s) => String(s || '').split(KEY).join('***');
     const tail = (p, n) => {
       try { const lines = readFileSync(p, 'utf8').split(/\r?\n/); return scrub(lines.slice(-n).join('\n')); } catch (e) { return '(无法读取: ' + (e && e.message) + ')'; }
