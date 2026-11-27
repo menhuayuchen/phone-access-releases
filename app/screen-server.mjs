@@ -4187,7 +4187,11 @@ function h264DualApplyPending(why) {
   } catch { }
 }
 
-function h264AttachNative(proc) {  const isCurrent = () => h264.proc === proc;
+function h264AttachNative(proc) {
+  // 2026-11-27【F53】：同一进程被 attach 两次时 stderr 监听会挂两遍 → 日志每行重复两次
+  // （实测诊断包 2023 行里只有 422 行唯一，重复率 79%，几乎没法读）。
+  try { if (proc.__encLogAttached) return; proc.__encLogAttached = 1; } catch (e) { }
+  const isCurrent = () => h264.proc === proc;
   // 2026-11-20：日志前缀按进程类型区分（nvenc → [native]，mf-dual → [mf]）；
   // 解析逻辑完全共用，只是把"这是哪只进程"打进日志，排障时一眼能看出后端。
   const __tag = proc.__mf ? 'mf' : 'native';
@@ -13271,45 +13275,74 @@ try {
   }, 1500).unref?.();
 } catch (e) { }
 function diagSaveBundle(done) {
+  // 2026-11-27【F53】：诊断包要能替代"我远程问一句" —— 完整 status/health + 去重日志。
+  // 顺序：先写本地文件 → 再异步取 /h264-status、/health → 都到齐后才写说明并打包（避免竞态）。
   try {
     const scrub = (s) => String(s || '').split(KEY).join('***');
+    const dedupe = (s) => {
+      const out = [];
+      for (const ln of String(s || '').split(/\r?\n/)) {
+        if (out.length && out[out.length - 1] === ln) continue;   // 去掉连续重复行
+        out.push(ln);
+      }
+      return out.join('\n');
+    };
     const tailOf = (p, n) => {
-      try { const a = readFileSync(p, 'utf8').split(/\r?\n/); return scrub(a.slice(-n).join('\n')); } catch (e) { return '(无法读取)'; }
+      try { const a = readFileSync(p, 'utf8').split(/\r?\n/); return dedupe(scrub(a.slice(-n).join('\n'))); }
+      catch (e) { return '(无法读取)'; }
     };
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 15);
-    // 2026-11-27【F52b】：桌面可能被重定向（本机真实桌面是 D:\新建文件夹，而 USERPROFILE\Desktop 是另一个目录）。
-    // 启动时异步问一次 shell（缓存在 DESKTOP_DIR），请求路径里直接用缓存，避免阻塞事件循环。
-    // 2026-11-27【F52c】：桌面可能被重定向（本机真实桌面 D:\新建文件夹），前面的异步缓存版本实测没生效。
-    // 这里改为"点击时同步问一次 shell"（一次性 ~100ms，不在推流路径上；诊断导出是低频人工操作）。
     const desk = (function () {
       try {
-        const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"], { timeout: 5000, windowsHide: true, encoding: "utf8" });
-        const p2 = String(out || "").trim();
+        const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"], { timeout: 5000, windowsHide: true, encoding: 'utf8' });
+        const p2 = String(out || '').trim();
         if (p2 && existsSync(p2)) return p2;
       } catch (e) { }
-      return DESKTOP_DIR;
+      return process.env.USERPROFILE ? join(process.env.USERPROFILE, 'Desktop') : HERE;
     })();
     let dir = join(desk, '轻屏诊断-' + stamp);
     try { mkdirSync(dir, { recursive: true }); } catch (e) { dir = join(HERE, '轻屏诊断-' + stamp); try { mkdirSync(dir, { recursive: true }); } catch (e2) { } }
     const files = [];
     const put = (n, s) => { try { writeFileSync(join(dir, n), scrub(s), 'utf8'); files.push(n); } catch (e) { } };
-    put('h264-status.json', JSON.stringify({
-      width: H264_W, height: H264_H, fps: H264_FPS, kbps: H264_KBPS,
-      encoder: H264_ENCODER, codec: H264_CODEC, nativeEncoder: h264NativeWanted(),
-      wsDrops: h264WsDropCount, viewers: (h264 && h264.clients) ? h264.clients.size : 0
-    }, null, 2));
-    put('log-screen-server.log', tailOf(join(HERE, 'screen-server.log'), 2000));
+
+    put('log-screen-server.log', tailOf(join(HERE, 'screen-server.log'), 3000));
     put('log-supervisor.log', tailOf(join(HERE, 'supervisor.log'), 2000));
     put('log-autostart.log', tailOf(join(HERE, 'autostart.log'), 1000));
     try { put('product.config.json', readFileSync(join(HERE, 'product.config.json'), 'utf8')); } catch (e) { }
-    put('说明.txt', '轻屏诊断 ' + new Date().toLocaleString() + '\n文件：' + files.join('、') + '\n访问密钥已打码，可直接发。\n');
-    const zipPath = dir + '.zip';
-    const psCmd = 'Compress-Archive -Path "' + join(dir, '*') + '" -DestinationPath "' + zipPath + '" -Force';
-    execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { timeout: 30000, windowsHide: true }, function (err) {
-      const out = { ok: true, dir: dir, zip: '', files: files.length };
-      try { if (!err && fileExists(zipPath)) out.zip = zipPath; } catch (e) { }
-      try { done(out); } catch (e) { }
-    });
+
+    let pending = 2;
+    let doneOnce = false;
+    const finish = function () {
+      if (doneOnce) return;
+      doneOnce = true;
+      put('说明.txt', '轻屏诊断 ' + new Date().toLocaleString() + '\n文件：' + files.join('、') + '\n访问密钥已打码，可直接发。\n');
+      const zipPath = dir + '.zip';
+      const psCmd = 'Compress-Archive -Path "' + join(dir, '*') + '" -DestinationPath "' + zipPath + '" -Force';
+      try {
+        execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { timeout: 30000, windowsHide: true }, function (err) {
+          const out = { ok: true, dir: dir, zip: '', files: files.length };
+          try { if (!err && fileExists(zipPath)) out.zip = zipPath; } catch (e) { }
+          try { done(out); } catch (e) { }
+        });
+      } catch (e) {
+        try { done({ ok: true, dir: dir, zip: '', files: files.length }); } catch (e2) { }
+      }
+    };
+    const one = function () { try { if (--pending <= 0) finish(); } catch (e) { } };
+    const httpGet = function (p, cb) {
+      let served = false;
+      try {
+        http.get({ host: '127.0.0.1', port: port, path: p, timeout: 5000 }, function (r2) {
+          let buf2 = '';
+          r2.setEncoding('utf8');
+          r2.on('data', function (c2) { buf2 += c2; if (buf2.length > 4 * 1024 * 1024) r2.destroy(); });
+          r2.on('end', function () { if (served) return; served = true; try { cb(buf2); } catch (e) { } });
+        }).on('error', function () { if (served) return; served = true; try { cb(''); } catch (e) { } });
+      } catch (e) { if (!served) { served = true; try { cb(''); } catch (e2) { } } }
+    };
+    httpGet('/h264-status?k=' + encodeURIComponent(KEY), function (txt) { put('h264-status.json', txt || '(取不到 /h264-status)'); one(); });
+    httpGet('/health?k=' + encodeURIComponent(KEY), function (txt) { put('health.txt', txt || '(取不到 /health)'); one(); });
+    setTimeout(function () { try { finish(); } catch (e) { } }, 8000).unref?.();
   } catch (e) {
     try { done({ ok: false, error: String((e && e.message) || e) }); } catch (e2) { }
   }
