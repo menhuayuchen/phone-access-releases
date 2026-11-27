@@ -698,8 +698,11 @@ body.ha-right #paHandle {
              border-radius: calc(20px * var(--uis)); overflow: hidden; color: #2a3441;
              /* 2026-11-27 真机外观第一版返工：原来只写 rgba(255,255,255,.58)，
                 压在黑色画面上实测是"灰板子"（58% 白 + 黑 = 中灰），一点不白。
-                改成本身就带白色的渐变（上亮下柔），暗画面/亮画面都不会变脏、也不刺眼。 */
-             background: linear-gradient(170deg, rgba(255,255,255,.72) 0%, rgba(250,252,255,.60) 58%, rgba(245,249,255,.54) 100%);
+                改成本身就带白色的渐变（上亮下柔），暗画面/亮画面都不会变脏、也不刺眼。
+                2026-11-27 下午：三档透明度抽成 CSS 变量（--padA1/2/3），面板里的「透明度」按钮改它
+                （用户要求可调：不同画面上"舒服的白色"不是一个数）。 */
+             --padA1: .72; --padA2: .60; --padA3: .54;
+             background: linear-gradient(170deg, rgba(255,255,255,var(--padA1)) 0%, rgba(250,252,255,var(--padA2)) 58%, rgba(245,249,255,var(--padA3)) 100%);
              -webkit-backdrop-filter: blur(20px) saturate(1.8); backdrop-filter: blur(20px) saturate(1.8);
              border: 1px solid rgba(255,255,255,.92);
              box-shadow: 0 calc(10px * var(--uis)) calc(26px * var(--uis)) rgba(6,10,18,.32),
@@ -711,18 +714,43 @@ body.ha-right #paHandle {
     @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
       #paPad { background: rgba(255,255,255,.92); }
     }
-    #paPad.pad-drag { background: linear-gradient(170deg, rgba(255,255,255,.93) 0%, rgba(250,252,255,.84) 100%); }
+    /* 拖拽中只加"被按住"的观感（描边+内阴影），不再改底色 —— 否则会和用户设的透明度抢 */
+    #paPad.pad-drag { border-color: rgba(255,255,255,1);
+                       box-shadow: 0 calc(10px * var(--uis)) calc(26px * var(--uis)) rgba(6,10,18,.38),
+                                   inset 0 1px 0 rgba(255,255,255,.9); }
     #paPadGrab { position: absolute; left: 0; right: 0; top: 0; height: calc(24px * var(--uis));
                  display: flex; align-items: center; justify-content: center; cursor: grab; touch-action: none; }
     #paPadGrab::after { content: ''; width: calc(40px * var(--uis)); height: calc(5px * var(--uis));
                         border-radius: 99px; background: rgba(58,70,86,.20); }
-    #paPadX, #paPadR { position: absolute; top: 0; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
+    #paPadX, #paPadS { position: absolute; top: 0; width: calc(30px * var(--uis)); height: calc(24px * var(--uis));
                        padding: 0; border: 0; background: transparent; cursor: pointer;
                        color: rgba(38,52,68,.62); font-size: calc(14px * var(--uis)); line-height: 1;
                        -webkit-tap-highlight-color: transparent; }
-    #paPadR { right: calc(26px * var(--uis)); }
+    #paPadS { right: calc(28px * var(--uis)); font-size: calc(13px * var(--uis)); }
     #paPadX { right: calc(2px * var(--uis)); }
-    #paPadX:active, #paPadR:active { color: rgba(20,30,42,.95); }
+    #paPadX:active, #paPadS:active, #paPadS.on { color: rgba(20,30,42,.95); }
+    /* 设置页：盖住触摸面（不是 #paPadBody 的子节点，所以调参数时不会顺手推光标） */
+    #paPadSet { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
+                display: none; padding: calc(8px * var(--uis)) calc(11px * var(--uis)); box-sizing: border-box; }
+    #paPadSet.on { display: block; }
+    .padRow { display: flex; align-items: center; gap: calc(7px * var(--uis));
+              height: calc(34px * var(--uis)); }
+    .padLbl { flex: 1 1 auto; font-size: calc(12.5px * var(--uis)); color: rgba(38,52,68,.74); }
+    .padStep { width: calc(32px * var(--uis)); height: calc(27px * var(--uis)); padding: 0;
+               border-radius: calc(9px * var(--uis)); border: 1px solid rgba(58,74,94,.18);
+               background: rgba(255,255,255,.62); color: #243040; cursor: pointer;
+               font-size: calc(15px * var(--uis)); line-height: 1;
+               -webkit-tap-highlight-color: transparent; }
+    .padStep:active { background: rgba(255,255,255,.95); }
+    .padVal { min-width: calc(56px * var(--uis)); text-align: center; font-weight: 600;
+              font-size: calc(12.5px * var(--uis)); color: #1f2b3a; }
+    .padSetNote { margin-top: calc(6px * var(--uis)); font-size: calc(10.5px * var(--uis));
+                  line-height: 1.5; color: rgba(44,58,74,.50); }
+    .padReset { margin-top: calc(7px * var(--uis)); width: 100%; height: calc(30px * var(--uis));
+                border-radius: calc(10px * var(--uis)); border: 1px solid rgba(58,74,94,.16);
+                background: rgba(255,255,255,.55); color: rgba(38,52,68,.86); cursor: pointer;
+                font-size: calc(11.5px * var(--uis)); -webkit-tap-highlight-color: transparent; }
+    .padReset:active { background: rgba(255,255,255,.95); }
     #paPadBody { position: absolute; left: 0; right: 0; top: calc(24px * var(--uis)); bottom: 0;
                  touch-action: none; }
     /* 极淡的点阵：暗示"这里是一块可滑动的触摸面"，同时不干扰看画面 */
@@ -7399,9 +7427,10 @@ window.__paMouseDelta = function (dx, dy) {
 // ============================================================================
 (function paPadInit() {
   try {
-    var KEY_RECT = 'paPadRect', KEY_ON = 'paPadOn', KEY_SENS = 'paPadSens';
+    var KEY_RECT = 'paPadRect', KEY_ON = 'paPadOn', KEY_SENS = 'paPadSens', KEY_ALPHA = 'paPadAlpha';
     var S = window.__paPad = {
-      on: false, sens: 1.6, el: null, body: null, rip: null, hint: null,
+      on: false, sens: 1.6, alpha: 0.72, el: null, body: null, rip: null, hint: null,
+      set: null, gear: null, rowSens: null, rowAlpha: null,
       rect: null, ptrs: {}, order: [], mode: 'idle',
       lastX: 0, lastY: 0, startAt: 0, moveDist: 0,
       holdTimer: 0, holding: false,
@@ -7409,10 +7438,13 @@ window.__paMouseDelta = function (dx, dy) {
       lastTapAt: 0, prevReal: null, hintTimer: 0,
       stat: { mm: 0, wheel: 0, click: 0, right: 0, hold: 0, dup: 0 }
     };
-    // 灵敏度：默认 1.6（和游戏鼠标同一个起点）。现场想调：localStorage.paPadSens = 2.2 再刷新。
+    // 灵敏度 1.6 是起点（和游戏鼠标同一个数）；透明度 0.72 是外观定稿值。
+    // 两个都能在面板里的「⚙」里直接调（用户 2026-11-27：不同画面上"舒服的白色"不是一个数）。
     try {
       var _sv = Number(localStorage.getItem(KEY_SENS));
-      if (_sv >= 0.3 && _sv <= 4) S.sens = _sv;
+      if (_sv >= 0.6 && _sv <= 3) S.sens = _sv;
+      var _av = Number(localStorage.getItem(KEY_ALPHA));
+      if (_av >= 0.40 && _av <= 0.94) S.alpha = _av;
     } catch (eSens) { }
 
     // ---- 几何：位置/大小记在 localStorage，认不出来就回默认 --------------------
@@ -7444,6 +7476,16 @@ window.__paMouseDelta = function (dx, dy) {
       return clampRect(r);
     }
     function rectSave() { try { localStorage.setItem(KEY_RECT, JSON.stringify(S.rect)); } catch (eR2) { } }
+    // 透明度：CSS 里三档白分上/中/下，这里只改三个变量（保持"上亮下柔"的关系，不会因为调透明度变成一块死白）
+    function padApplyAlpha() {
+      if (!S.el) return;
+      var a = S.alpha;
+      try {
+        S.el.style.setProperty('--padA1', Math.max(0.34, a).toFixed(2));
+        S.el.style.setProperty('--padA2', Math.max(0.28, a - 0.12).toFixed(2));
+        S.el.style.setProperty('--padA3', Math.max(0.24, a - 0.18).toFixed(2));
+      } catch (eA) { }
+    }
     function applyRect() {
       if (!S.el || !S.rect) return;
       S.el.style.left = S.rect.x + 'px';
@@ -7504,10 +7546,10 @@ window.__paMouseDelta = function (dx, dy) {
       grab.id = 'paPadGrab';
       grab.title = '按住拖动，移动整块面板';
       el.appendChild(grab);
-      var rr = document.createElement('button');
-      rr.id = 'paPadR'; rr.type = 'button'; rr.textContent = '⟲';
-      rr.title = '恢复默认大小和位置';
-      el.appendChild(rr);
+      var gear = document.createElement('button');
+      gear.id = 'paPadS'; gear.type = 'button'; gear.textContent = '⚙';
+      gear.title = '触控板设置：灵敏度 / 透明度 / 恢复默认';
+      el.appendChild(gear);
       var xx = document.createElement('button');
       xx.id = 'paPadX'; xx.type = 'button'; xx.textContent = '✕';
       xx.title = '收起触控板';
@@ -7526,16 +7568,87 @@ window.__paMouseDelta = function (dx, dy) {
       corner.id = 'paPadCorner';
       corner.title = '按住拖动，改大小';
       el.appendChild(corner);
+      // 设置页：盖在触摸面上（#paPadSet 不是 #paPadBody 的子节点 → 调参数时不会顺手推光标）
+      var set = document.createElement('div');
+      set.id = 'paPadSet';
+      el.appendChild(set);
       document.body.appendChild(el);
-      S.el = el; S.body = body; S.rip = rip; S.hint = hint;
+      S.el = el; S.body = body; S.rip = rip; S.hint = hint; S.set = set; S.gear = gear;
+
+      function makeRow(label) {
+        var r = document.createElement('div');
+        r.className = 'padRow';
+        var lb = document.createElement('span');
+        lb.className = 'padLbl'; lb.textContent = label;
+        var mi = document.createElement('button');
+        mi.type = 'button'; mi.className = 'padStep'; mi.textContent = '−'; mi.title = '减少';
+        var va = document.createElement('span');
+        va.className = 'padVal';
+        var pl = document.createElement('button');
+        pl.type = 'button'; pl.className = 'padStep'; pl.textContent = '＋'; pl.title = '增加';
+        r.appendChild(lb); r.appendChild(mi); r.appendChild(va); r.appendChild(pl);
+        set.appendChild(r);
+        return { minus: mi, plus: pl, val: va };
+      }
+      S.rowSens = makeRow('灵敏度');
+      S.rowAlpha = makeRow('透明度');
+      var setNote = document.createElement('div');
+      setNote.className = 'padSetNote';
+      setNote.textContent = '灵敏度越大，同样的手指位移推得越远（和 Windows 的“提高指针精确度”叠加）。'
+        + '透明度是这块白玻璃的不透明程度，压暗画面时调高一点更清爽。';
+      set.appendChild(setNote);
+      var reset = document.createElement('button');
+      reset.type = 'button'; reset.className = 'padReset';
+      reset.textContent = '恢复默认（大小 / 位置 / 灵敏度 / 透明度）';
+      set.appendChild(reset);
+
+      function paintSettings() {
+        try {
+          if (S.rowSens) S.rowSens.val.textContent = S.sens.toFixed(1) + '×';
+          if (S.rowAlpha) S.rowAlpha.val.textContent = Math.round(S.alpha * 100) + '%';
+        } catch (ePS) { }
+      }
+      S.paintSettings = paintSettings;
+      S.setSettings = function (on) {
+        try {
+          if (set) set.classList.toggle('on', !!on);
+          if (gear) gear.classList.toggle('on', !!on);
+          if (on) { paintSettings(); if (S.hint) S.hint.style.opacity = '0'; }
+        } catch (eSS) { }
+      };
 
       xx.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
       xx.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); padClose(); });
-      rr.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
-      rr.addEventListener('click', function (e) {
+      gear.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+      gear.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        S.setSettings(!set.classList.contains('on'));
+      });
+      // 步进按钮：每次一小格，边界钳住并立即落盘（下次进页面还是这个手感）
+      function stepSens(d) {
+        var v = Math.round((S.sens + d) * 10) / 10;
+        S.sens = Math.max(0.6, Math.min(3, v));
+        try { localStorage.setItem(KEY_SENS, String(S.sens)); } catch (e1) { }
+        paintSettings();
+      }
+      function stepAlpha(d) {
+        var v = Math.round((S.alpha + d) * 100) / 100;
+        S.alpha = Math.max(0.40, Math.min(0.94, v));
+        try { localStorage.setItem(KEY_ALPHA, String(S.alpha)); } catch (e2) { }
+        padApplyAlpha(); paintSettings();
+      }
+      S.rowSens.minus.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); stepSens(-0.2); });
+      S.rowSens.plus.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); stepSens(0.2); });
+      S.rowAlpha.minus.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); stepAlpha(-0.06); });
+      S.rowAlpha.plus.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); stepAlpha(0.06); });
+      reset.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+      reset.addEventListener('click', function (e) {
         e.preventDefault(); e.stopPropagation();
         S.rect = defaultRect(); applyRect(); rectSave();
-        padNote('触控板已恢复默认大小和位置', 1600);
+        S.sens = 1.6; S.alpha = 0.72;
+        try { localStorage.setItem(KEY_SENS, '1.6'); localStorage.setItem(KEY_ALPHA, '0.72'); } catch (e3) { }
+        padApplyAlpha(); paintSettings();
+        padNote('触控板已恢复默认（大小/位置/灵敏度/透明度）', 1800);
       });
 
       // ---- 拖动移动 / 右下角改大小（走 pointer capture，手指滑出面板也跟得住）----
@@ -7711,6 +7824,8 @@ window.__paMouseDelta = function (dx, dy) {
       build();
       S.rect = rectLoad();
       applyRect();
+      padApplyAlpha();                     // 用户上次调的透明度
+      if (S.setSettings) S.setSettings(false);   // 每次打开都先给"触摸面"，不要停在设置页
       S.el.classList.add('on');
       S.on = true;
       try { localStorage.setItem(KEY_ON, '1'); } catch (eO0) { }
@@ -7727,6 +7842,7 @@ window.__paMouseDelta = function (dx, dy) {
     }
     function padClose() {
       padReleaseAll();
+      if (S.setSettings) S.setSettings(false);
       if (S.el) { try { S.el.classList.remove('on'); } catch (eX0) { } }
       S.on = false;
       try { localStorage.setItem(KEY_ON, '0'); } catch (eX1) { }
