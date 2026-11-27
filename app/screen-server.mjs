@@ -7270,13 +7270,26 @@ try {
             let _owner = ''
             try { for (const w of h264.clients) { if (w && w.__cid && w.__stream !== 2) _owner = String(w.__cid); } } catch { }
             let _ceilW = Math.min(2560, Number(CAPTURE_W) || 2560);
-            let _ceilF = Math.min(60, Number(fpsCap) || 120);
+            // 2026-11-27【按设备自报能力放开帧率】：原来硬封 60，且拿"当前面板刷新率"当上限 ——
+            // 但自适应刷新面板（LTPO）在静态时会报低值（用户机器实测 hz=52，设备自报 @120），
+            // 于是 120Hz 设备被锁在 30fps。现在：
+            //   · 历史档位（devProfCeiling.fps）只作下限参考，至少给 60；
+            //   · 本次自报能力 lastCap.fps（5 分钟内有效）如果是 90/120，就允许到那个值；
+            //   · 面板测量值 <60 时不再当上限（那是自适应降频的结果），≥60 才采信。
+            let _ceilF = Math.min(120, Number(fpsCap) || 120);
             try {
               const p = _owner ? devProfCeiling(_owner) : null;
-              if (p) { if (Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); if (Number(p.fps) > 0) _ceilF = Math.min(_ceilF, Number(p.fps)); }
+              if (p) { if (Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); if (Number(p.fps) > 0) _ceilF = Math.min(_ceilF, Math.max(60, Number(p.fps))); }
+            } catch { }
+            try {
+              const _e = _owner ? DEVPROF[String(_owner).slice(0, 40)] : null;
+              const _lc = _e && _e.lastCap ? _e.lastCap : null;
+              if (_lc && (Date.now() - (Number(_lc.at) || 0) < 300000) && Number(_lc.fps) >= 90) {
+                _ceilF = Math.max(_ceilF, Math.min(120, Number(_lc.fps)));
+              }
             } catch { }
             const _panel2 = Number(h264.panelHz) || 0;
-            if (_panel2 >= 30) _ceilF = Math.min(_ceilF, _panel2);
+            if (_panel2 >= 60) _ceilF = Math.min(_ceilF, _panel2);
             const _decPix2 = Number(h264.clientDecPix) || 0;
             const _STEPS_F3 = [30, 60, 90, 120];
             let _tF = 30;
@@ -7287,23 +7300,43 @@ try {
             let _tW = _ceilW;
             let _allowU = 0;
             try {
+              // 2026-11-27【修 30↔120 振荡】：预算基准必须**与当前帧率无关**。
+              // 原来用 abrAutoCeiling()（= 像素×**当前fps**×bpp）→ 切到 120fps 时上限虚高到 44M，
+              // 下一轮 ABR 实测只有 10M → 又退回 30fps → 每 60 秒来回跳一次（真机实测）。
+              // 改成：基准 = 当前像素在 **30fps** 下的视觉无损需求，且不超过 ABR 实测码率。
               let _ceilKbps = 0;
-              try { _ceilKbps = Number((typeof abrAutoCeiling === 'function') ? abrAutoCeiling() : 0) || 0; } catch { }
-              if (!(_ceilKbps > 0)) _ceilKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000);
+              try { _ceilKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000); } catch { }
               _ceilKbps = Math.max(2500, _ceilKbps);
+              try {
+                const _obs = Number((ABR && ABR.kbps) || 0) || 0;
+                if (_obs > 0) _ceilKbps = Math.min(_ceilKbps, _obs);
+              } catch { }
               // 2026-11-27【F23 按实测码率估容量】原来用"当前上限 ×1.6"：上限本身是按当前像素算的（循环），
               // 12:0x 实测就是这样 —— 从 2048 一步爬到 2560（乐观），实际链路只撑 ~7M → 拥塞 → 退回 1728，
               // 每 2 分钟一次 1~2 秒闪。改成 max(ABR 实际码率, 2500) × 1.3 作为容量估计，更接近现场。
               let _capKbps = Number((ABR && ABR.kbps) || 0) || 0;
               if (_capKbps > 0) _ceilKbps = Math.min(_ceilKbps, _capKbps);
-              _allowU = Math.min(Math.max(_ceilKbps, 2500) * 1.6, 20000);
+              // 2026-11-27：低 RTT（<40ms，通常同网/直连近端）时把预算上限放宽到 24M ——
+              // 高刷（60~120fps）需要更大预算；是否真的用得上仍由 ABR 实测决定。
+              let _rttNow2 = 0;
+              try { _rttNow2 = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0; } catch { }
+              const _allowCap = (_rttNow2 > 0 && _rttNow2 < 40) ? 24000 : 20000;
+              _allowU = Math.min(Math.max(_ceilKbps, 2500) * 1.6, _allowCap);
               const _pxBudget30 = (_allowU * 1000) / (0.12 * 30);
               const _wByBudget = Math.floor(Math.sqrt(_pxBudget30 / (CAP_H / CAP_W)));
               _tW = Math.max(1280, Math.min(_ceilW, _wByBudget));
               // ② 帧率：只有在"目标宽度 × 60fps × 0.09bpp"仍装得进预算时才升 60
-              if (_ceilF >= 60 && _tF >= 60) {
-                const _need60 = Math.round(_tW * (_tW * (CAP_H / CAP_W)) * 60 * 0.09 / 1000);
-                if (_need60 > _allowU) _tF = 30;
+              // ② 帧率：**逐档校验**，取"装得进预算"的最高档（原来只校验了 60，选中的 120 根本没验）
+              if (_tF > 30) {
+                const _stepsDown = [120, 90, 60, 30];
+                let _fit = 30;
+                for (const _s of _stepsDown) {
+                  if (_s > _ceilF) continue;
+                  const _bppS = (_s > 30) ? 0.09 : 0.12;
+                  const _needS = Math.round(_tW * (_tW * (CAP_H / CAP_W)) * _s * _bppS / 1000);
+                  if (_needS <= _allowU) { _fit = _s; break; }
+                }
+                _tF = _fit;
               }
             } catch { }
             if (_decPix2 > 0) {
