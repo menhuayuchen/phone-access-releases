@@ -2036,6 +2036,17 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown
   // mode 只是内部状态：只有"两项都自动"才叫 auto；把 autoFps=true + autoKbps=false
   // 误标成 auto 会让"固定"逻辑把它当成全自动（实测踩过：勾了固定却被自动取消）。
   HQMODE.mode = (HQMODE.autoFps && HQMODE.autoKbps) ? 'auto' : ((HQMODE.autoFps || HQMODE.autoKbps) ? 'mixed' : 'manual');
+  // 2026-11-27【F44「固定」真正生效】：原来只有"勾选固定"那一刻才写 hqAutoFps/hqAutoKbps，
+  // 之后再点模式（比如从全自动切帧率自动）不写回 → 下次打开又变回全自动（用户看到的就是"固定不生效"）。
+  // 现在：只要处于固定状态，每次模式变化都同步写回，并记住这次选的帧率/码率。
+  try {
+    if (HQMODE.pin) {
+      localStorage.setItem('hqAutoFps', HQMODE.autoFps ? '1' : '0');
+      localStorage.setItem('hqAutoKbps', HQMODE.autoKbps ? '1' : '0');
+      if (Number(fps) > 0) localStorage.setItem('hqFps', String(Math.round(Number(fps))));
+      if (Number(kbps) > 0) localStorage.setItem('hqKbps', String(Math.round(Number(kbps))));
+    }
+  } catch (ePin) { }
   var j = await hqGet();
   var jc = (j && j.caps) || {}, jcc = jc.caps || {};
   // 2026-11-18（用户反馈：自动档太小）：自动档的**目标**以配置文件为准（j.target），

@@ -7473,6 +7473,34 @@ try {
                 while (_tW > 1280 && Math.round(_tW * (_tW * _aspect2)) * 30 > _decPix2) { _tW = evenDown(Math.max(1280, Math.round(_tW * 0.9))); }
               }
             }
+            // 2026-11-27【F45 清晰度保护】：链路码率有限时，硬撑高分辨率只会让画面发糊（bpp 掉到 0.06）。
+            // 按 AGENTS 的结论「极弱链路的正解是降分辨率」：当前 bpp 连续两次明显低于目标（<75%）→ 降一档宽度。
+            // 目标 bpp：30fps 用 0.12、>30fps 用 0.09（与 abrAutoCeiling 同口径）。
+            try {
+              const _pxN = (Number(H264_W) || 0) * (Number(H264_H) || 0);
+              const _avN = Number((ABR && ABR.kbps) || 0);
+              const _fN = Math.max(15, Number(H264_FPS) || 30);
+              const _bppN = (_pxN > 0 && _avN > 0) ? ((_avN * 1000) / (_pxN * _fN)) : 0;
+              const _bppT = (_fN > 30) ? 0.09 : 0.12;
+              if (_bppN > 0 && _bppN < _bppT * 0.75) {
+                h264.clarityN = (Number(h264.clarityN) || 0) + 1;
+                if (h264.clarityN >= 2) {
+                  let _dw = 0;
+                  try { for (const sw of DEVPROF_W_STEPS) { if (sw < H264_W && sw > _dw) _dw = sw; } } catch { _dw = 0; }
+                  if (_dw >= 1280) {
+                    const _capW2 = evenDown(_dw);
+                    if (_tW > _capW2) _tW = _capW2;
+                    if (!h264.__clarityLogAt || Date.now() - Number(h264.__clarityLogAt) > 60000) {
+                      h264.__clarityLogAt = Date.now();
+                      try { console.log('h264: [清晰度] 当前 ' + Math.round(_bppN * 1000) / 1000 + 'bpp 低于目标 ' + _bppT + '（' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' / ' + _avN + 'kbps）→ 目标宽度压到 ' + _capW2); } catch { }
+                    }
+                  }
+                  h264.clarityN = 0;
+                }
+              } else {
+                h264.clarityN = 0;
+              }
+            } catch { }
             // 2026-11-27【F23】：10 分钟内学到的"撑不住的宽度"要压住目标 —— 允许继续往上爬，
             // 但**不许越过它**（失败在 2560，就最多爬到 2048），避免每 2 分钟闪一次。
             try {
