@@ -3238,6 +3238,18 @@ try {
       fetch('/h264-status?k=' + encodeURIComponent(KEY), { cache: 'no-store' })
         .then(function (r) { return r.json(); })
         .then(function (st) {
+          // 2026-11-27【F51】：帧率自动时链路吃紧，服务端无法自动降码率（码率是用户固定的）——
+          // 与其让用户"莫名其妙越来越卡"，不如明确提示改用「码率自动」。2 分钟最多提示一次。
+          try {
+            var _fb = st && st.policy && st.policy.fpsBrake;
+            if (_fb && _fb.side === "network") {
+              var _nowFb = Date.now();
+              if (!window.__paFbHintAt || _nowFb - window.__paFbHintAt > 120000) {
+                window.__paFbHintAt = _nowFb;
+                setNote("链路有点吃紧（" + (_fb.why || "") + "）：当前是「帧率自动」，码率由你固定，系统不能自己降码率 —— 想更顺可以切到「码率自动」", 9000);
+              }
+            }
+          } catch (eFb) { }
           if (!st || !Number(st.stale)) return;
           var now = Date.now();
           if (now - __paStaleAt < 30000) return;
