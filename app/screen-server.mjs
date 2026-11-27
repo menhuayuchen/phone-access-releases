@@ -2376,7 +2376,10 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       //    所以把比例**封顶在 4000**：小上限照旧按 ×0.1 自适应，大上限不再把地板拖高。
       //    **注意：只动了"能降到多低"，ceiling（上限）一个数字都没动** ——
       //    好链路上照样能冲满用户设的码率，这条不构成任何画质上限。
-      const floor = Math.max(2000, Math.min(4000, Math.round(ceiling * 0.1)));
+      // 2026-11-27【F33】：地板原来只有上限的 10%（1280@30 时会掉到 2000kbps = 0.06bpp，字都糊）。
+      // 抬到 55%（仍有 4000 的封顶，避免大上限把地板拖高）：弱链路上宁可少降一点码率、多留清晰度，
+      // 真的拥塞时由"硬信号"（丢帧 ≥30/窗口）继续往下压，不靠这个地板。
+      const floor = Math.max(2000, Math.min(4000, Math.round(ceiling * 0.55)));
       const apply = (next, why) => {
         const v = Math.max(floor, Math.min(ceiling, Math.round(next)));
         if (v === ABR.kbps) return;
@@ -2462,7 +2465,11 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       const dDrops = Math.max(0, h264WsDropCount - (ABR.drops0 | 0));
       const dAudio = Math.max(0, audioDropChunks - (ABR.audioDrops0 | 0));
       ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
-      const cli = h264ClientHealthState();
+      // 2026-11-27【F32】：重建编码器后的头 12 秒，客户端上报里的"最大空档 / 连续卡顿秒数"其实是
+      // **我们自己重启造成的断流**（与 F24/F29 同一类假信号）。这段窗口按"无客户端信号"处理，
+      // 否则每次重建都会把码率白砍一刀（实测重建后 12617 → 2000）。
+      const _justRestartedAbr = (Date.now() - (Number(h264.restartAt) || 0) < 12000);
+      const cli = _justRestartedAbr ? { gap: 0, badSec: 0, jank: 0, level: 0, cid: "" } : h264ClientHealthState();
       const hardBad = dDrops >= 30 || dAudio >= 20;
       const softBad = dDrops > 0 || dAudio > 0;
       const effGap = Math.max(dGap, cli.level, hardBad ? 2 : (softBad ? 1 : 0));
@@ -5133,7 +5140,15 @@ function h264Stop() {
   }
   h264.initInfo = null;
   h264.pending = Buffer.alloc(0);
-  try { if (typeof h264AbrReset === 'function') h264AbrReset(); } catch { }   // 重启后 ABR 从新目标重新开始
+  // 2026-11-27【F31】：重启后**不再**从"上限 ×0.7"重新起算 —— 记住重启前的实际码率，
+  // 下次 init 走 keepFresh 分支沿用。实测：每次重建编码器都会冲一次再被砍（12617 → 2000，
+  // 1280 宽都被砍到 0.06bpp 糊掉）。
+  try {
+    if (typeof h264AbrReset === "function") {
+      if (Number(ABR.kbps) > 0) { abrKeepKbps = Number(ABR.kbps); abrKeepAt = Date.now(); }
+      h264AbrReset();
+    }
+  } catch { }
   console.log('h264: stopped' + (proc ? '（等进程退出）' : ''));
 }
 
@@ -7462,6 +7477,7 @@ try {
             }
             if (_applyOk && _sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
               const _oldW2 = H264_W, _oldF2 = H264_FPS;
+              const _fpsOnly = (_sW === _oldW2) && (_tF !== _oldF2);
               H264_W = evenDown(_sW);
               H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
               H264_FPS = _tF;
@@ -7469,7 +7485,15 @@ try {
 
               try { console.log('h264: [link] 直连+自动档+干净 -> ' + _oldW2 + 'x@' + _oldF2 + ' -> ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '（预算宽 ' + _tW + '，设备上限 ' + _ceilW + 'x@' + _ceilF + '）'); } catch { }
               try { h264LogEvent('链路: 直连自动档 ' + _oldW2 + '@' + _oldF2 + '→' + H264_W + '@' + H264_FPS); } catch { }
+              if (_fpsOnly) {
+                // 2026-11-27【F34】：只改帧率时不重建编码器 —— nvenc/mf 都支持 stdin 热更新 {kbps,fps}，
+                // 而重建要黑 1~2 秒（用户最烦"看着看着黑一下"）。帧率变化本来也不需要重建。
+                try { h264.proc.stdin.write(JSON.stringify({ kbps: Number((ABR && ABR.kbps) || H264_KBPS), fps: H264_FPS }) + "\n"); } catch { }
+                try { console.log('h264: [fps] 热切换 ' + _oldF2 + ' → ' + H264_FPS + 'fps（不重建编码器）'); } catch { }
+                h264.__fpsUpAt = Date.now(); h264.fpsUpFrom = _oldF2; h264.fpsUpAt = Date.now();
+              } else {
               try { h264ForceRestart('auto-up:' + _oldW2 + 'x@' + _oldF2 + '->' + H264_W + 'x@' + H264_FPS); } catch { }
+              }
               }
             }
           }
@@ -13783,7 +13807,19 @@ async function handler(req, res) {
             // 静止时由 h264AutoFpsTick 夹到 30，有变化再回到这个基准（不跟客户端打架）。
             try { if (H264_MODE_AUTO && Number(m.fps) > 0) h264.autoFpsBase = Number(m.fps); } catch { }
             // 2026-11-27【F20 需要】：记住面板刷新率与解码像素预算，供"帧率回升"判据用
-            try { if (H264_MODE_AUTO && Number(m.maxFps) >= 30) h264.panelHz = Number(m.maxFps); } catch { }
+            // 2026-11-27【F35 面板刷新率平滑】：自适应刷新面板（LTPO）会在"跟着内容降频"和"满血"之间跳
+            // （实测同一台手机 52Hz / 113Hz 交替上报）。直接用瞬时值会让帧率档在 30↔90 之间抖，
+            // 而每次改帧率虽然已走热切换（F34），但会白改。这里取最近 6 次上报的**最大值**，
+            // 只降不升（面板真降频时，由"设备压力"那套（F29）来收，不靠这个值）。
+            try {
+              if (H264_MODE_AUTO && Number(m.maxFps) >= 30) {
+                const _hz = Number(m.maxFps);
+                if (!Array.isArray(h264.panelHist)) h264.panelHist = [];
+                h264.panelHist.push(_hz);
+                while (h264.panelHist.length > 6) h264.panelHist.shift();
+                h264.panelHz = Math.max.apply(null, h264.panelHist);
+              }
+            } catch { }
             try { if (H264_MODE_AUTO && Number(m.decPix) > 0) h264.clientDecPix = Number(m.decPix); } catch { }
             try { if (H264_MODE_AUTO && h264.autoFpsCap > 0) m.fps = Math.min(m.fps, h264.autoFpsCap); } catch { }
           }
