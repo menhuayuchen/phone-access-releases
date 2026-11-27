@@ -2331,6 +2331,23 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
       }
       if (!h264.proc || !h264.proc.__native) return;
       const now = Date.now();
+      // 2026-11-27【F24：重启后的"假拥塞"不能算账】
+      // 每次重建编码器（F22 自动抬档、切 codec、看门狗）都会产生一次 1~5 秒的断帧，
+      // ABR 会把它当成"5 秒内 2 次跟不上"→ 立刻 ×0.7/×0.9 砍码率（实测：抬到 2560 后
+      // 10.3M 被砍到 9.3M，白砍）。重建后 6 秒内的窗口直接跳过，并把基线对齐到当前计数器。
+      try {
+        if (h264.restartAt && now - Number(h264.restartAt) < 6000) {
+          ABR.gaps0 = Number(h264WsGap1) || 0;
+          ABR.drops0 = Number(h264WsDropCount) || 0;
+          ABR.audioDrops0 = Number(audioDropChunks) || 0;
+          ABR.at = now; ABR.calm = 0; ABR.consec = 0;
+          if (!h264.__postRestartNotedAt || now - h264.__postRestartNotedAt > 20000) {
+            h264.__postRestartNotedAt = now;
+            try { console.log('h264: [abr] 刚重建编码器（' + (h264.restartWhy || '?') + '）→ 本轮跳过，不把断帧当拥塞'); } catch { }
+          }
+          return;
+        }
+      } catch { }
       // 2026-11-21：**天花板分两种**（用户定的策略）：
       //   · 全自动档 → 视觉无损上限（bpp），避免"冲到 50M 再大跌 30% x2 → 17M"的来回横跳；
       //   · 手动档   → 完全按配置值（用户在设置里选的就是权威，不做任何暗改）。
@@ -2395,6 +2412,8 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         // 2026-11-21：丢帧/丢音频块的基线也要在这里起算（见下面 dDrops/dAudio 的注释）
         ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
         ABR.kbps = ceiling;                       // 先记目标值，好让 apply 判断"确实要改"
+        // 2026-11-27【F24】：刚连上/刚重建的头两个窗口一定含断帧，跳过，别当拥塞
+        ABR.skipUntil = now + 8000;
         ABR.startedAt = now; ABR.peak = 0; ABR.sessCid = ''; ABR.maxSess = 0; ABR.cleanPeak = 0;   // 2026-11-20：带宽维度会话统计从这里开始（11-26 加 cleanPeak）
         // 2026-11-18（用户批准"按你的"）：**缓启动** —— 起步只用 70%，稳定后靠向上自适应爬满。
         // 为什么：自动档现在按配置值起（比如 50M），弱设备/弱网第一次连上就吃紧，
@@ -2407,6 +2426,17 @@ function h264ClientHealthWorstGap() { return h264ClientHealthState().gap; }
         return;
       }
       if (now - ABR.at < 5000) return;
+      // 2026-11-27【F24】重建/重连后的头几个窗口：断帧是"我们重启"造成的，不是链路拥塞。
+      // 直接跳过并对齐基线（原来会把 5000ms 的断档算成拥塞 → 白砍 10%）。
+      if (now < (Number(ABR.skipUntil) || 0)) {
+        ABR.at = now; ABR.gaps0 = h264WsGap1; ABR.drops0 = h264WsDropCount; ABR.audioDrops0 = audioDropChunks;
+        ABR.calm = 0; ABR.consec = 0;
+        if (!h264.__skipNotedAt || now - h264.__skipNotedAt > 20000) {
+          h264.__skipNotedAt = now;
+          try { console.log('h264: [abr] 重建/重连后的观察窗 → 本轮跳过（断帧不算拥塞）'); } catch { }
+        }
+        return;
+      }
       const dGap = h264WsGap1 - ABR.gaps0;
       ABR.at = now; ABR.gaps0 = h264WsGap1;
       // 2026-11-26【实测吞吐】本窗口实际发出多少 kbps（指数平滑）。用途：
@@ -6656,6 +6686,7 @@ function s2ProcessBuffer() {
 
 // 强制重建主编码器（档位变化、需要换第二路参数时用）
 function h264ForceRestart(why) {
+  try { ABR.skipUntil = Date.now() + 8000; } catch { }
   console.log('h264: 重建编码器（' + why + '）');
   // 2026-11-17（②计量）：记下重建起点，首帧回来时打 [switch] 中断时长
   try { h264.restartAt = Date.now(); h264.restartWhy = String(why || ''); } catch { }
@@ -7226,12 +7257,16 @@ try {
             const _bw = Number(h264.upFromW) || 0, _bf = Number(h264.upFromF) || 0;
             h264.upFrom = 0;
             if ((_bw > 0 && _bw < H264_W) || (_bf > 0 && _bf < H264_FPS)) {
-              try { console.log('h264: [link] 升档后仍拥塞 -> 退回 ' + (_bw || '?') + 'x / ' + (_bf || '?') + 'fps（一次性）'); } catch { }
+              // 2026-11-27【F23】：记住"这个宽度撑不住"，10 分钟内不再往它上面爬（避免每 2 分钟闪一次）
+              const _badW = Number(H264_W) || 0;
+              if (_badW > 0) { h264.upBadW = _badW; h264.upBadAt = Date.now(); }
+              try { console.log('h264: [link] 升档后仍拥塞 -> 退回 ' + (_bw || '?') + 'x / ' + (_bf || '?') + 'fps（一次性；记住 ' + _badW + ' 撑不住，10 分钟内不再往上爬）'); } catch { }
               if (_bw > 0) { H264_W = evenDown(_bw); H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W))); }
               if (_bf > 0) H264_FPS = _bf;
               try { h264ForceRestart('auto-down-backoff'); } catch { }
             }
           } else if (_cleanU && (!h264.__qcAt || Date.now() - Number(h264.__qcAt) > 60000)) {
+
             let _owner = ''
             try { for (const w of h264.clients) { if (w && w.__cid && w.__stream !== 2) _owner = String(w.__cid); } } catch { }
             let _ceilW = Math.min(2560, Number(CAPTURE_W) || 2560);
@@ -7256,7 +7291,12 @@ try {
               try { _ceilKbps = Number((typeof abrAutoCeiling === 'function') ? abrAutoCeiling() : 0) || 0; } catch { }
               if (!(_ceilKbps > 0)) _ceilKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000);
               _ceilKbps = Math.max(2500, _ceilKbps);
-              _allowU = Math.min(_ceilKbps * 1.6, 20000);
+              // 2026-11-27【F23 按实测码率估容量】原来用"当前上限 ×1.6"：上限本身是按当前像素算的（循环），
+              // 12:0x 实测就是这样 —— 从 2048 一步爬到 2560（乐观），实际链路只撑 ~7M → 拥塞 → 退回 1728，
+              // 每 2 分钟一次 1~2 秒闪。改成 max(ABR 实际码率, 2500) × 1.3 作为容量估计，更接近现场。
+              let _capKbps = Number((ABR && ABR.kbps) || 0) || 0;
+              if (_capKbps > 0) _ceilKbps = Math.min(_ceilKbps, _capKbps);
+              _allowU = Math.min(Math.max(_ceilKbps, 2500) * 1.6, 20000);
               const _pxBudget30 = (_allowU * 1000) / (0.12 * 30);
               const _wByBudget = Math.floor(Math.sqrt(_pxBudget30 / (CAP_H / CAP_W)));
               _tW = Math.max(1280, Math.min(_ceilW, _wByBudget));
@@ -7270,6 +7310,15 @@ try {
               const _aspect2 = CAP_H / CAP_W;
               while (_tF > 30 && Math.round(_tW * (_tW * _aspect2)) * _tF > _decPix2) { _tF = (_tF <= 30) ? 30 : (_tF === 60 ? 30 : Math.floor(_tF / 2)); }
             }
+            // 2026-11-27【F23】：10 分钟内学到的"撑不住的宽度"要压住目标 —— 允许继续往上爬，
+            // 但**不许越过它**（失败在 2560，就最多爬到 2048），避免每 2 分钟闪一次。
+            try {
+              const _badW0 = Number(h264.upBadW) || 0;
+              if (_badW0 > 0 && Date.now() - (Number(h264.upBadAt) || 0) < 10 * 60 * 1000) {
+                const _capW = evenDown(Math.max(1280, Math.round(_badW0 * 0.88)));
+                if (_tW > _capW) _tW = _capW;
+              }
+            } catch { }
             let _sW = 0;
             try { for (const sw of DEVPROF_W_STEPS) { if (sw <= _tW && sw > _sW) _sW = sw; } } catch { _sW = 0; }
             if (_sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
@@ -7277,7 +7326,8 @@ try {
               H264_W = evenDown(_sW);
               H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
               H264_FPS = _tF;
-              h264.__qcAt = Date.now(); h264.upFrom = 1; h264.upFromW = _oldW2; h264.upFromF = _oldF2; h264.upAt = Date.now();
+              h264.__qcAt = Date.now(); h264.upFrom = 1; h264.upFromW = _oldW2; h264.upFromF = _oldF2; h264.upAt = Date.now();              try { h264.upBadW = 0; } catch { }
+
               try { console.log('h264: [link] 直连+自动档+干净 -> ' + _oldW2 + 'x@' + _oldF2 + ' -> ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '（预算宽 ' + _tW + '，设备上限 ' + _ceilW + 'x@' + _ceilF + '）'); } catch { }
               try { h264LogEvent('链路: 直连自动档 ' + _oldW2 + '@' + _oldF2 + '→' + H264_W + '@' + H264_FPS); } catch { }
               try { h264ForceRestart('auto-up:' + _oldW2 + 'x@' + _oldF2 + '->' + H264_W + 'x@' + H264_FPS); } catch { }
