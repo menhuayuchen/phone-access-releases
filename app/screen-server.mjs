@@ -7333,6 +7333,18 @@ try {
               if (!(_baseKbps > 0)) {
                 try { _baseKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000); } catch { }
               }
+              // 2026-11-27【F30 防抖】：ABR 在同一链路上会 ±10% 抖动（实测 10322→11380→9632），
+              // 拿瞬时值当容量会让分辨率每 60 秒换一次档（2560↔2368↔2048，每次都重建编码器）。
+              // 改成"最近 3 分钟（最多 18 个 10 秒样本）的中位数"，抖动被吃掉。
+              try {
+                if (!Array.isArray(h264.capHist)) h264.capHist = [];
+                if (_baseKbps > 0) {
+                  h264.capHist.push(Math.round(_baseKbps));
+                  while (h264.capHist.length > 18) h264.capHist.shift();
+                }
+                const _med = h264.capHist.slice().sort(function (a, b) { return a - b; });
+                if (_med.length >= 5) _baseKbps = Number(_med[Math.floor(_med.length / 2)]) || _baseKbps;
+              } catch { }
               _baseKbps = Math.max(2500, _baseKbps);
               let _rttNow2 = 0;
               try { _rttNow2 = (Date.now() - (Number(h264.clientRttAt) || 0) < 60000) ? (Number(h264.clientRtt) || 0) : 0; } catch { }
@@ -7385,7 +7397,70 @@ try {
             } catch { }
             let _sW = 0;
             try { for (const sw of DEVPROF_W_STEPS) { if (sw <= _tW && sw > _sW) _sW = sw; } } catch { _sW = 0; }
+            // 2026-11-27【F29 设备压力刹车·真机现场】14:21-14:31 干净复测：宽度 1280↔2560 来回跳、
+            // wsDrops 10 分钟 +199（约 20/分钟）。原因：F26 只按网络容量（ABR）决定宽度，**没读客户端健康**
+            // —— 爬到 2560 后这台手机解不动/画不出来，服务端只能丢帧，然后又被降回来，往复。
+            // 规则（复用现成的 CLIENT_HEALTH，页面每 5 秒上报一次）：
+            //   · 客户端自报"上屏帧率 < 目标的 90%" 或 "丢帧 > 2/秒" → 视为设备压力：**不许再往上爬**；
+            //   · 连续 2 次决策（≈2 分钟）都压力 → 主动降一档宽度，并把该宽度记为"撑不住"（10 分钟内不再爬回去）；
+            //   · 压力消失 → 计数清零。
+            // 这与 AGENTS 的职责分工一致：**分辨率只按设备压力变**，码率才按网络变。
+            let _devPress = false, _devWhy = '';
+            try {
+              const _h = _owner ? CLIENT_HEALTH.get(String(_owner).slice(0, 40)) : null;
+              const _fresh = _h && (Date.now() - Number(_h.at || 0)) < 45000;
+              // 2026-11-27【F29 修正·后台假信号】：最初用"客户端上屏帧率 < 目标 90%"当压力，
+              // 结果手机页面切到后台时 rAF 被浏览器限流 → presentFps 假性降到 17~21 → 一路把宽度降到 1280（实测）。
+              // 改成**不看上屏帧率**，只看"真实消费不动/真实卡顿"的证据：
+              //   ① 服务端最近 10 秒丢帧数 ≥3（队列被顶住 = 这台设备/这条链路真吃不下）；
+              //   ② 客户端自报连续卡顿秒数 ≥3 或单次空档 ≥600ms。
+              // 后台页面仍然照常收帧 → 不会丢帧 → 不会误降（这是关键区别）。
+              const _dropNow = Number(h264WsDropCount) || 0;
+              const _prevDrop = Number(h264.__devDropPrev);
+              const _dropDelta = Number.isFinite(_prevDrop) ? Math.max(0, _dropNow - _prevDrop) : 0;
+              h264.__devDropPrev = _dropNow;
+              // 2026-11-27【F29 补充】：刚重建编码器/刚连上时，客户端那一次上报里的"最大空档 5000ms /
+              // 连续卡 5 秒"其实是**我们自己重启造成的断流**（与 F24 同一类假信号）。重启后 15 秒内不采信。
+              const _justRestarted = (Date.now() - (Number(h264.restartAt) || 0) < 15000);
+              if (_fresh && Number(_h.upSec) >= 12 && !_justRestarted) {
+                if (_dropDelta >= 3) { _devPress = true; _devWhy = '服务端 10 秒丢帧 ' + _dropDelta; }
+                else if (Number(_h.badSec) >= 3) { _devPress = true; _devWhy = '客户端连续卡 ' + Number(_h.badSec) + ' 秒'; }
+                else if (Number(_h.arrGapMs) >= 600) { _devPress = true; _devWhy = '客户端最大空档 ' + Math.round(Number(_h.arrGapMs)) + 'ms'; }
+              }
+            } catch { }
+            if (_devPress) {
+              h264.devPressN = (Number(h264.devPressN) || 0) + 1;
+              try { console.log('h264: [dev] 设备跟不上（' + _devWhy + '）→ 本轮不抬档（第 ' + h264.devPressN + '/2 次）'); } catch { }
+              if (h264.devPressN >= 2) {
+                let _downW = 0;
+                try { for (const sw of DEVPROF_W_STEPS) { if (sw < H264_W && sw > _downW) _downW = sw; } } catch { _downW = 0; }
+                if (_downW >= 1280) {
+                  const _wasW = H264_W;
+                  H264_W = evenDown(_downW);
+                  H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+                  h264.__qcAt = Date.now(); h264.upBadW = _wasW; h264.upBadAt = Date.now(); h264.upFrom = 0; h264.devPressN = 0;
+                  try { console.log('h264: [dev] 连续 2 次设备压力 → 宽度降一档 ' + _wasW + ' → ' + H264_W + '（该宽度记为撑不住，10 分钟内不再爬）'); } catch { }
+                  try { h264LogEvent('设备压力: 宽度 ' + _wasW + '→' + H264_W); } catch { }
+                  try { h264ForceRestart('dev-down:' + _wasW + '->' + H264_W); } catch { }
+                } else { h264.devPressN = 0; }
+              }
+            } else {
+              if (h264.devPressN) h264.devPressN = 0;
+              // 2026-11-27【F30 防抖】：候选目标档必须**连续两次决策一致**才真正切换，
+            // 避免 ABR 抖动把 2368/2560/2048 每分钟来回切（每次切换=一次编码器重建=1~2 秒黑）。
+            let _applyOk = true;
             if (_sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
+              const _pw = Number(h264.pendW) || 0;
+              const _pf = Number(h264.pendF) || 0;
+              if (_pw === _sW && _pf === _tF) {
+                h264.pendW = 0; h264.pendF = 0;
+              } else {
+                h264.pendW = _sW; h264.pendF = _tF;
+                _applyOk = false;
+                try { console.log('h264: [link] 候选档 ' + _sW + '@' + _tF + '（下次决策再确认，防抖）'); } catch { }
+              }
+            }
+            if (_applyOk && _sW > 0 && (_sW !== H264_W || _tF !== H264_FPS)) {
               const _oldW2 = H264_W, _oldF2 = H264_FPS;
               H264_W = evenDown(_sW);
               H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
@@ -7395,6 +7470,7 @@ try {
               try { console.log('h264: [link] 直连+自动档+干净 -> ' + _oldW2 + 'x@' + _oldF2 + ' -> ' + H264_W + 'x' + H264_H + '@' + H264_FPS + '（预算宽 ' + _tW + '，设备上限 ' + _ceilW + 'x@' + _ceilF + '）'); } catch { }
               try { h264LogEvent('链路: 直连自动档 ' + _oldW2 + '@' + _oldF2 + '→' + H264_W + '@' + H264_FPS); } catch { }
               try { h264ForceRestart('auto-up:' + _oldW2 + 'x@' + _oldF2 + '->' + H264_W + 'x@' + H264_FPS); } catch { }
+              }
             }
           }
         }
