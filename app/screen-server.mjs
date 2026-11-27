@@ -485,8 +485,14 @@ function abrAutoCeiling() {
   try {
     const px = Math.max(1, Number(H264_W) || 0) * Math.max(1, Number(H264_H) || 0);
     const fps = Math.max(1, Number(H264_FPS) || 0);
-    const cap = Math.round(px * fps * 0.12 / 1000);
-    let out = Math.max(6000, Math.min(40000, cap));
+    // 2026-11-27【口径修正 P1-4 / P2-6】：
+    //  ① fps>30 时用 0.09 bpp —— 60fps 要 2 倍码率，但观感收益远小于 2 倍
+    //     （2560x1600@60 按 0.12 要 29.5M，中继/蜂窝根本给不了）；
+    //  ② 下限不再写死 6000：1280x800@20 只需 2.5M，写死 6M 等于让自动档在小分辨率上白占带宽。
+    const _bpp = (fps > 30) ? 0.09 : 0.12;
+    const cap = Math.round(px * fps * _bpp / 1000);
+    const _floor = Math.max(2500, Math.min(6000, Math.round(px * fps * 0.08 / 1000)));
+    let out = Math.max(_floor, Math.min(40000, cap));
     // 2026-11-24：走中继时进一步压到 8M（全自动档；手动档 relayAutoCap 返回 null）
     try { const rc = relayAutoCap(); if (rc && rc.kbps < out) out = rc.kbps; } catch { }
     return out;
@@ -1007,7 +1013,11 @@ function devProfCeiling(cid) {
   }
   if (pl[1] > 0) fps = Math.min(fps, pl[1]);
   // 2026-11-18（同 devProfCapFromDevCap）：以配置 kbps 为准，公式只作兜底。
-  const kbps = Math.max(8000, Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : Math.round(w * fps * 0.12));
+  // 2026-11-27【P2-5】：原来恒等于配置 kbps（45563），表达不了"这个分辨率该给多少码率"。
+  // 现在取 min(配置, 0.12bpp 应需)，下限 4000 —— 页面据此请求的码率才跟分辨率相关。
+  const _cfgKbps2 = Number(cfgH264.kbps) > 0 ? Number(cfgH264.kbps) : 0;
+  const _needKbps2 = Math.round(w * fps * 0.12);
+  const kbps = Math.max(4000, Math.min(_cfgKbps2 > 0 ? _cfgKbps2 : _needKbps2, _needKbps2));
   // 2026-11-20（带宽维度 · 用户要求"能上也能下、绝对不能影响体验"）：
   // **只在"当前没有任何观众"时**才把带宽上限压进来 —— 因此这条永远不可能在会话中途改宽度
   // （改宽度=重建编码器=黑屏高发区）。运行中的会话行为与改动前完全一致。
@@ -2672,7 +2682,8 @@ function h264AutoFpsApply(why) {
     const want = h264.autoFpsCap > 0 ? Math.min(Number(h264.autoFpsBase) || H264_FPS, 30) : (Number(h264.autoFpsBase) || H264_FPS);
     if (!(want > 0)) return;
     if (want === H264_FPS) return;
-    if (h264.autoFpsCap > 0) h264.autoFpsBase = H264_FPS;      // 记住降之前是多少，恢复时回到它
+    // 2026-11-27【P2-7】：取 max —— 原来直接用当前值；若当时已被中继压到 30，就永远回不到 60
+    if (h264.autoFpsCap > 0) h264.autoFpsBase = Math.max(Number(h264.autoFpsBase) || 0, Number(H264_FPS) || 0);
     H264_FPS = Math.round(want);
     try { h264.proc.stdin.write(JSON.stringify({ kbps: Number((typeof ABR !== 'undefined' && ABR.kbps) || H264_KBPS), fps: H264_FPS }) + '\n'); } catch { }
     try { console.log('h264: [auto-fps] ' + why + ' → 帧率 ' + H264_FPS + 'fps（自动档，手动档不受影响）'); } catch { }
@@ -7245,6 +7256,44 @@ try {
               try { console.log('h264: [link] 直连 + 自动档 + 链路干净 → 宽度回升 ' + _oldW + ' → ' + H264_W + 'x' + H264_H + '（设备上限 ' + _ceilW + '，码率预算宽 ' + _budgetW + '）'); } catch { }
               try { h264LogEvent('链路: 直连回升 ' + _oldW + '→' + H264_W); } catch { }
               try { h264ForceRestart('direct-up:' + _oldW + '->' + H264_W); } catch { }
+            }
+          }
+        }
+      } catch { }
+      // 2026-11-27【F20 帧率回升（与 F19 对称）】
+      // 中继期 relayAutoCap() 在起流时把 H264_FPS 永久压到 24/30；升直连后没人抬回
+      // -> 60Hz 设备也一直 30fps。这里补有界回升：直连 + 自动档 + 有观众 + 链路干净
+      // + 面板刷新率支持 + 设备解码像素预算允许 -> 每 60 秒升一档（最多 60，先保守）。
+      // 抬完 120 秒内若 ABR 连续 2 个窗口拥塞 -> 退回原帧率（一次性，不来回弹）。
+      try {
+        const _swOnF = !!((Number(h264.switchAt) || 0) && Date.now() - Number(h264.switchAt) < 8000);
+        if (H264_MODE_AUTO && h264AnyViewer() && !_swOnF && String(PEER_LINK.kind || '') !== 'relay') {
+          const _cleanF = (Number(ABR && ABR.consec) || 0) === 0 && (Date.now() - (Number(ABR && ABR.badLast) || 0) > 10000);
+          const _pxF = Math.max(1, (Number(H264_W) || 0) * (Number(H264_H) || 0));
+          const _panelF = Number(h264.panelHz) || 0;
+          const _decPixF = Number(h264.clientDecPix) || 0;
+          if (h264.fpsUpFrom && h264.fpsUpAt && Date.now() - Number(h264.fpsUpAt) < 120000
+            && (Number(ABR && ABR.consec) || 0) >= 2) {
+            const _backF = Number(h264.fpsUpFrom) || 0;
+            if (_backF > 0 && _backF < H264_FPS) {
+              try { console.log('h264: [link] 升帧率后仍拥塞 -> 退回 ' + _backF + 'fps（一次性，不再来回弹）'); } catch { }
+              H264_FPS = _backF; h264.fpsUpFrom = 0;
+              try { h264ForceRestart('fps-up-backoff'); } catch { }
+            }
+          } else if (_cleanF && (!h264.__fpsUpAt || Date.now() - Number(h264.__fpsUpAt) > 60000)) {
+            const STEPS_F2 = [30, 60, 90, 120];
+            let _targetF = 0;
+            const _maxByPanelF = _panelF >= 30 ? _panelF : 60;     // 面板没报就按 60 保守
+            for (const s of STEPS_F2) { if (s <= Math.min(_maxByPanelF, 60, fpsCap)) _targetF = s; }
+            if (_decPixF > 0) {
+              while (_targetF > 0 && _targetF * _pxF > _decPixF) { _targetF = (_targetF <= 30) ? 0 : (_targetF === 60 ? 30 : Math.floor(_targetF / 2)); }
+            }
+            if (_targetF > H264_FPS) {
+              const _oldF = H264_FPS;
+              H264_FPS = _targetF; h264.__fpsUpAt = Date.now(); h264.fpsUpFrom = _oldF; h264.fpsUpAt = Date.now();
+              try { console.log('h264: [link] 直连 + 自动档 + 链路干净 -> 帧率回升 ' + _oldF + ' -> ' + H264_FPS + 'fps（面板 ' + (_panelF || '?') + 'Hz，解码预算 ' + (_decPixF || '?') + '）'); } catch { }
+              try { h264LogEvent('链路: 直连帧率回升 ' + _oldF + '→' + H264_FPS); } catch { }
+              try { h264ForceRestart('fps-up:' + _oldF + '->' + H264_FPS); } catch { }
             }
           }
         }
@@ -13556,6 +13605,9 @@ async function handler(req, res) {
             // 2026-11-26【自动档按内容调帧率】：客户端每 8 秒会把帧率写回自己的请求 —— 这里把它记成"基准"，
             // 静止时由 h264AutoFpsTick 夹到 30，有变化再回到这个基准（不跟客户端打架）。
             try { if (H264_MODE_AUTO && Number(m.fps) > 0) h264.autoFpsBase = Number(m.fps); } catch { }
+            // 2026-11-27【F20 需要】：记住面板刷新率与解码像素预算，供"帧率回升"判据用
+            try { if (H264_MODE_AUTO && Number(m.maxFps) >= 30) h264.panelHz = Number(m.maxFps); } catch { }
+            try { if (H264_MODE_AUTO && Number(m.decPix) > 0) h264.clientDecPix = Number(m.decPix); } catch { }
             try { if (H264_MODE_AUTO && h264.autoFpsCap > 0) m.fps = Math.min(m.fps, h264.autoFpsCap); } catch { }
           }
         } catch { }
