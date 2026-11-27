@@ -7181,6 +7181,36 @@ try {
           try { start264(); } catch (e) { try { console.log('[rtc264] 预热失败：' + ((e && e.message) || e)); } catch { } }
         }
       } catch { }
+      // 2026-11-27【F19 直连回升】：中继期自动档会把宽度压到 1280/1600，升回直连后
+      // `policy.enforced=false`（直连不压档）→ **没有任何东西把宽度抬回去**，画面就一直停在低分辨率。
+      // 现场（10:50-11:10，直连 60ms，设备能力 2560×1600）：300 个采样 width 全是 1280×800，
+      // 页面侧 `paWsCapW2` 记忆也要 30 分钟才抬一档 → 用户看到"直连了画质还是差"。
+      // 这里补一条有界回升：直连 + 自动档 + 有观众 + 没有正在切换 → 每 45 秒往上抬**一档**（逐档，不跳顶）。
+      try {
+        if (H264_MODE_AUTO && h264AnyViewer() && H264_W > 0
+          && String(PEER_LINK.kind || '') !== 'relay'
+          && !(Number(h264.switchAt) || 0 && Date.now() - Number(h264.switchAt) < 8000)
+          && (!h264.__upAt || Date.now() - Number(h264.__upAt) > 45000)) {
+          let _owner = '';
+          try { for (const w of h264.clients) { if (w && w.__cid && w.__stream !== 2) _owner = String(w.__cid); } } catch { }
+          let _ceilW = Number(CAPTURE_W) || 2560;
+          try { const p = _owner ? devProfCeiling(_owner) : null; if (p && Number(p.w) > 0) _ceilW = Math.min(_ceilW, Number(p.w)); } catch { }
+          // 往上找"比当前宽"的最小一档（DEVPROF_W_STEPS 是从高到低）
+          let _next = 0;
+          try {
+            for (const sw of DEVPROF_W_STEPS) { if (sw > H264_W && sw <= _ceilW) { if (!_next || sw < _next) _next = sw; } }
+          } catch { _next = 0; }
+          if (_next > H264_W) {
+            const _oldW = H264_W;
+            H264_W = evenDown(_next);
+            H264_H = evenDown(Math.max(360, Math.round(H264_W * CAP_H / CAP_W)));
+            h264.__upAt = Date.now();
+            try { console.log('h264: [link] 直连 + 自动档 → 宽度回升 ' + _oldW + ' → ' + H264_W + 'x' + H264_H + '（设备上限 ' + _ceilW + '）'); } catch { }
+            try { h264LogEvent('链路: 直连回升 ' + _oldW + '→' + H264_W); } catch { }
+            try { h264ForceRestart('direct-up:' + _oldW + '->' + H264_W); } catch { }
+          }
+        }
+      } catch { }
       // 2026-11-27【审计 F14：H.264 降级的自动回升（有界）】
       // 现状：主路被"只收 H.264 的观众"切成 H.264 后（temporary），只要还有人在看，
       // 运行中的编码器就**不会**自己回到 HEVC —— 恢复只发生在下次 h264Start（按当前真实需求重算）
