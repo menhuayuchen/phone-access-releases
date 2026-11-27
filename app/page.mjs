@@ -927,7 +927,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-27.04';
+  const PA_PAGE_VER = '2026-11-27.05';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -12070,9 +12070,10 @@ bindImg(img);
           + '<button type="button" data-copy="' + t + '" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;'
           + 'border-radius:7px;padding:4px 10px;font-size:12px;cursor:pointer">复制</button></div>';
       };
-      const scene = (title, ip, color) => {
-        return '<div style="margin-top:10px;color:' + color + ';font-size:12.5px;font-weight:600">' + title + '</div>'
-          + '<div style="color:#aeb3bb;font-size:12px;margin-top:4px">① 手机装 Moonlight → 点「Add Host / 添加电脑」→ 填这个（<b style="color:#c9ccd1">只填 IP，不要加 https:// 和端口</b>）</div>'
+      const scene = (title, note, ip, color) => {
+        return '<div style="margin-top:12px;color:' + color + ';font-size:12.5px;font-weight:600">' + title + '</div>'
+          + (note ? ('<div style="color:#aeb3bb;font-size:12px;margin-top:5px;line-height:1.75">' + note + '</div>') : '')
+          + '<div style="color:#aeb3bb;font-size:12px;margin-top:6px">① 手机装 Moonlight → 点「Add Host / 添加电脑」→ 填下面这个（<b style="color:#c9ccd1">只填 IP，不要加 https:// 和端口</b>）</div>'
           + chip(ip, color)
           + '<div style="color:#aeb3bb;font-size:12px;margin-top:6px">② 在 Moonlight 里点这台电脑 → 它会显示 4 位数字 → <b style="color:#c9ccd1">回到本页下面，在「4 位 PIN」里输入 → 点「完成配对」</b></div>';
       };
@@ -12081,10 +12082,22 @@ bindImg(img);
       // 由手机这边实际去连一次（http://<局域网IP>:47989，Sunshine 的 HTTP 端口，0.0.0.0 监听），
       // 连不上就在下面直接给出原因和替代方案，避免用户拿一个死地址反复试。
       h += '<div id="lanProbe" style="margin-top:6px;font-size:12px;color:#868c96">正在从手机这边测试局域网地址能不能连…</div>';
-      if (lan.length) h += scene('在家里 / 连同一个 Wi-Fi（推荐，最顺）', lan[0].ip, '#8CE58C');
+      // 2026-11-27（用户要求「文案讲清楚」）：**默认能用的是 Tailscale 那个**。
+      // 局域网直连是产品决策里默认关着的（AGENTS §1），所以原来把同 Wi-Fi 地址标成
+      // 「推荐，最顺」会把用户直接推到一条连不上的死地址上。现在顺序也调过来：
+      // 先给默认可用的，再给「要先去上面开开关」的那条。
       if (ts) {
-        h += scene('在外面 / 用手机流量', ts.ip, '#8fb6ff');
-        h += '<div style="color:#6b7078;font-size:11.5px;margin-top:4px;line-height:1.7">在外面用的时候，手机也要装 Tailscale 并登录同一个账号，否则连不上（不装也能在家用）。<br>如果连同一个 Wi-Fi 也连不上：① 点上面的「允许同一 Wi-Fi 串流」（只放行 Sunshine 端口，弹一次管理员授权）；② 还是不行，多半是路由器禁止设备互访——用上面「在外面」这个地址，或者用电脑开热点给手机连。</div>';
+        h += scene('默认用这个 · Tailscale 地址（不用开任何开关）',
+          '手机装上 Tailscale 并登录同一个账号就能连，<b style="color:#c9ccd1">在家、在外面都能用</b>。'
+          + '没装 Tailscale 的话先装上再回来复制这个地址；不装只能走下面那条局域网地址（要先开启）。',
+          ts.ip, '#8fb6ff');
+      }
+      if (lan.length) {
+        h += scene('同一个 Wi-Fi 直连（<b style="color:#ffb454">默认关着，要先开启才能用</b>）',
+          '<b style="color:#ffb454">一般只有上面那个地址能用</b>：局域网直连默认是不开的（不同路由器/校园网普遍禁止设备互访）。'
+          + '要用这个地址，先在本页<b style="color:#c9ccd1">上面「同一 Wi-Fi 串流」里点「允许同一 Wi-Fi 串流」</b>（会弹一次管理员授权），开完再回来试。'
+          + '开了的好处是同网段时更省流量、延迟更低；不想开就继续用上面那个。',
+          lan[0].ip, '#8CE58C');
       }
       if (!lan.length && !ts) h += '<div style="margin-top:8px;color:#ffb454;font-size:12px">暂时没取到地址，先连上网络再刷新一次。</div>';
       h += '<div style="margin-top:10px;padding-top:9px;border-top:1px solid #23252c;color:#6b7078;font-size:11.5px;line-height:1.8">'
@@ -12102,13 +12115,14 @@ bindImg(img);
         const ok = await paProbeLan(firstLan, 2500);
         if (!el) return;
         if (ok) {
-          el.textContent = '✓ 手机这边能连到 ' + firstLan + '（同一个 Wi-Fi 可以用）';
+          el.textContent = '✓ 手机这边能连到 ' + firstLan + '（说明「同一 Wi-Fi 串流」已经开着，这个地址可用）';
           el.style.color = '#8CE58C';
         } else {
           el.innerHTML = '<div style="background:#2a1d10;border:1px solid #5a3a12;border-radius:9px;padding:9px 10px;line-height:1.75">'
-            + '<b style="color:#ffb454">手机这边连不上 ' + escHtml(firstLan) + '</b><br>'
-            + '常见原因：校园网 / 公共 Wi-Fi / 公司网<b>禁止设备互访</b>（设备隔离），或者手机没连同一个 Wi-Fi、不在同一网段。<br>'
-            + '解决办法：用下面「在外面 / 用手机流量」那个 <b>Tailscale 地址</b>（已可用）；或者让电脑开热点，手机连电脑的热点。'
+            + '<b style="color:#ffb454">手机这边连不上 ' + escHtml(firstLan) + '（这是正常的，它默认就是关的）</b><br>'
+            + '要用这条局域网地址：先在本节<b style="color:#c9ccd1">上面「同一 Wi-Fi 串流」点「允许同一 Wi-Fi 串流」</b>；'
+            + '开了还连不上，多半是校园网 / 公共 Wi-Fi / 公司网<b>禁止设备互访</b>，或者手机不在同一个 Wi-Fi。<br>'
+            + '不想开：直接用上面那个 <b>Tailscale 地址</b>（本来就能用），或者让电脑开热点、手机连电脑热点。'
             + '</div>';
           el.style.color = '#ffb454';
         }
@@ -12359,7 +12373,6 @@ bindImg(img);
         h = setPill(true, '已就绪', '')
           + '<div style="display:flex;gap:8px;margin:10px 0 4px;flex-wrap:wrap">'
           + '<a id="ssOpen" href="' + moonDeepLink() + '" style="background:#2f6feb;color:#fff;border-radius:9px;padding:9px 15px;font-size:13px;text-decoration:none">🎮 用 Moonlight 打开</a>'
-          + '<button id="ssCopyHost" style="background:#2a2d36;color:#e8eaee;border:1px solid #3a3e4a;border-radius:9px;padding:9px 13px;font-size:12.5px;cursor:pointer">复制电脑地址</button>'
           + '<a href="https://github.com/moonlight-stream/moonlight-android/releases" target="_blank" rel="noopener noreferrer" style="color:#8fb6ff;font-size:12.5px;align-self:center">Moonlight 下载</a>'
           + '</div>'
           + step(1, '手机装 <b>Moonlight</b>（安卓点上面的「Moonlight 下载」；iPhone 在 App Store 搜 Moonlight）')
@@ -12412,14 +12425,8 @@ bindImg(img);
           poll();
         }, 2500);
       });
-      // 游戏模式的快捷入口：复制电脑地址 / 管理页（自动带出账号密码并复制密码）
-      const copyHost = bodyEl.querySelector('#ssCopyHost');
-      if (copyHost) copyHost.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(location.hostname);
-          copyHost.textContent = '已复制：' + location.hostname;
-        } catch (e) { setMsg('复制失败，请手动记：' + location.hostname, '#ffb454'); }
-      });
+      // 2026-11-27（用户要求）：去掉「复制电脑地址」——它复制的是"当前页面用的那个 hostname"，
+      // 和下面两条地址各自的「复制」按钮重复，而且在局域网模式下会复制出一个连不上的地址。
       const adminLink = bodyEl.querySelector('#ssAdmin');
       if (adminLink) adminLink.addEventListener('click', async (ev) => {
         ev.preventDefault();
@@ -16084,7 +16091,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-27.04';
+export const PAGE_VER = '2026-11-27.05';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
