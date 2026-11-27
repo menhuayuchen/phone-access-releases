@@ -13251,6 +13251,25 @@ async function handler(req, res) {
   // ---- 诊断导出：把状态和最近日志打包成一份 txt（密钥已打码），给卖家排查 ----
 // 2026-11-27【F52】：手机 WebView 不支持 Blob + <a download>，"导出诊断报告"点了没反应。
 // 这里改成由**电脑端**把诊断包写到桌面（文件夹 + zip），页面只显示路径。
+// 2026-11-27【F52b】：真实桌面路径（shell 解析，可能是重定向目录）。启动后异步解析一次并缓存。
+let DESKTOP_DIR = process.env.USERPROFILE ? join(process.env.USERPROFILE, 'Desktop') : HERE;
+try {
+  setTimeout(function () {
+    try {
+      // 2026-11-27【F52b】：子进程 PowerShell 默认输出 GBK，Node 按 UTF-8 解码会变乱码 → 强制 UTF-8 输出。
+      execFile("powershell.exe", ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"], { timeout: 8000, windowsHide: true }, function (err, stdout) {
+        try {
+          const p2 = String(stdout || '').trim();
+          // 2026-11-27【F52b】：目录判断必须用 existsSync（fileExists 只认真文件，重定向的桌面是目录 → 永远更新不到）
+          if (!err && p2 && existsSync(p2)) {
+            if (p2 !== DESKTOP_DIR) { try { console.log('[diag] 桌面路径已解析为 ' + p2); } catch (e2) { } }
+            DESKTOP_DIR = p2;
+          }
+        } catch (e3) { }
+      });
+    } catch (e) { }
+  }, 1500).unref?.();
+} catch (e) { }
 function diagSaveBundle(done) {
   try {
     const scrub = (s) => String(s || '').split(KEY).join('***');
@@ -13258,7 +13277,18 @@ function diagSaveBundle(done) {
       try { const a = readFileSync(p, 'utf8').split(/\r?\n/); return scrub(a.slice(-n).join('\n')); } catch (e) { return '(无法读取)'; }
     };
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 15);
-    const desk = process.env.USERPROFILE ? join(process.env.USERPROFILE, 'Desktop') : HERE;
+    // 2026-11-27【F52b】：桌面可能被重定向（本机真实桌面是 D:\新建文件夹，而 USERPROFILE\Desktop 是另一个目录）。
+    // 启动时异步问一次 shell（缓存在 DESKTOP_DIR），请求路径里直接用缓存，避免阻塞事件循环。
+    // 2026-11-27【F52c】：桌面可能被重定向（本机真实桌面 D:\新建文件夹），前面的异步缓存版本实测没生效。
+    // 这里改为"点击时同步问一次 shell"（一次性 ~100ms，不在推流路径上；诊断导出是低频人工操作）。
+    const desk = (function () {
+      try {
+        const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Environment]::GetFolderPath('Desktop')"], { timeout: 5000, windowsHide: true, encoding: "utf8" });
+        const p2 = String(out || "").trim();
+        if (p2 && existsSync(p2)) return p2;
+      } catch (e) { }
+      return DESKTOP_DIR;
+    })();
     let dir = join(desk, '轻屏诊断-' + stamp);
     try { mkdirSync(dir, { recursive: true }); } catch (e) { dir = join(HERE, '轻屏诊断-' + stamp); try { mkdirSync(dir, { recursive: true }); } catch (e2) { } }
     const files = [];
