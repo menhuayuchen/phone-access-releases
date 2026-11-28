@@ -34,7 +34,7 @@
       <a href="#faq">问题</a>
       <a href="../android/">安卓</a>
     </nav>
-    <span class="nav__stat"><i class="dot" aria-hidden="true"></i>v1.0.27 · 89.8 MB</span>
+    <span class="nav__stat"><i class="dot" aria-hidden="true"></i>v1.0.28 · 94.3 MB</span>
   </div>
   <div class="nav__prog" data-progress></div>
 </header>
@@ -50,7 +50,7 @@
       <a class="btn btn--main" href="#download">下载 Windows 版</a>
       <a class="btn btn--line" href="#free">为什么免费</a>
     </div>
-    <p class="phero__spec mono">v1.0.27 · 94,171,903 B · WINDOWS 10 / 11 · 完全免费</p>
+    <p class="phero__spec mono">v1.0.28 · 98,916,598 B · WINDOWS 10 / 11 · 完全免费</p>
 
     <div class="shots">
       <figure class="slot slot--phone">
@@ -154,7 +154,7 @@
         <div><h3>完全免费</h3><p>没有专业版、没有免费额度、不要账号。源码在明处，改动随意，商业用途需要先谈。</p></div>
       </div>
     </div>
-    <p class="note">v1.0.27 这版把<b>画质怎么出、码率怎么调、哪台设备用哪个档</b>整套重做了一遍：默认用上自研零拷贝硬件编码器（静止桌面 CPU 0.02 核）；自动档改成按"屏幕真实能显示多大"出流，手机横屏 2560→1728 宽、41.5→11.65 Mbps、丢帧 13.9%→2.5%；码率自适应改双向（卡了能自己升回来）；能解高清的设备不再被塞进低画质备用通道；音频改独立线程并修掉爆音。</p>
+    <p class="note">v1.0.28 这版把<b>看得清、点得准、连得稳</b>三件事收口：全自动档按"屏幕能显示多大 + 内容动没动"自适应（静止自动降帧省电、弱网先降清晰度再降分辨率、恢复后自己升回来），修掉「白字发黄/高光过曝」，降档会告诉你原因；中继判定按 Tailscale 真实语义重写；触控/缩放/光标/鼠标/游戏/键盘全链路修完；手机界面按钮按常用顺序重排（播放来源上工具条、命令并入键盘栏、设置更紧凑），并新增一键「定位问题」。</p>
   </div>
 </section>
 
@@ -229,17 +229,17 @@
     <div class="sec-head">
       <div class="fig"><span>FIG.07</span><span class="fig__line"></span><span>下载</span></div>
       <h2>下载</h2>
-      <p class="sub">轻屏 v1.0.27 · Windows 10 / 11 · 89.8 MB</p>
+      <p class="sub">轻屏 v1.0.28 · Windows 10 / 11 · 94.3 MB</p>
     </div>
 
     <div class="dl">
-      <a class="dl__row dl__row--main" href="https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.27/LightScreen-Setup-v1.0.27-release.exe">
+      <a class="dl__row dl__row--main" href="https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.28/PhoneAccess-Setup-v1.0.28-release.exe">
         <span class="dl__tag">国内 · 推荐</span>
         <span class="dl__name">Gitee 直链</span>
         <span class="dl__note">国内速度稳定，不用翻墙</span>
         <span class="dl__go">下载 ↓</span>
       </a>
-      <a class="dl__row" href="https://github.com/menhuayuchen/phone-access-releases/releases/download/v1.0.27/LightScreen-Setup-v1.0.27-release.exe">
+      <a class="dl__row" href="https://github.com/menhuayuchen/phone-access-releases/releases/download/v1.0.28/PhoneAccess-Setup-v1.0.28-release.exe">
         <span class="dl__tag">备用</span>
         <span class="dl__name">GitHub</span>
         <span class="dl__note">海外 / 国内都能用，但国内有时连不上或很慢</span>
@@ -251,7 +251,7 @@
         <span class="dl__note">本站托管、不过期；下载得到的就是安装包（Gitee 那份会变 .zip，不推荐）</span>
         <span class="dl__go">下载 ↓</span>
       </a>
-      <a class="dl__row" href="https://github.com/menhuayuchen/phone-access-releases/releases/download/v1.0.27/LightScreen-Android-v2.3.apk">
+      <a class="dl__row" href="https://github.com/menhuayuchen/phone-access-releases/releases/download/v1.0.28/LightScreen-Android-v2.4.apk">
         <span class="dl__tag">安卓</span>
         <span class="dl__name">安卓 App（小窗 / 画中画）</span>
         <span class="dl__note">手机端可缩成悬浮小窗。若从 Gitee 下载后文件名变成 .apk.zip，把后缀改回 .apk 再点安装</span>
@@ -260,21 +260,21 @@
     </div>
     <p class="note">APK 签名说明：本版安卓包用<b>正式签名</b>（CN=LightScreen）。如果之前装过测试版，系统会提示"签名不一致 / 应用未安装"——先卸载旧版再装本版（卸载会清掉本机保存的电脑地址，重装后填一次即可）。</p>
     <p class="note" style="margin-top:12px">安卓端<b>必须先装一次 Tailscale</b>（同一 Wi-Fi 也要）：<a href="https://tailscale.com/download/android" target="_blank" rel="noreferrer">官方下载</a> · <a href="https://wwatu.lanzouv.com/b01i5yx5ng" target="_blank" rel="noreferrer">蓝奏云镜像</a>（密码 <b>dcvr</b>）。装完登录和电脑<b>同一个账号</b>。</p>
-    <p class="dl__alt">打不开就去发布页：<a href="https://gitee.com/menhuayuchen/phone-access-download/releases/tag/v1.0.27" target="_blank" rel="noreferrer">GITEE</a> · <a href="https://github.com/menhuayuchen/phone-access-releases/releases/tag/v1.0.25" target="_blank" rel="noreferrer">GITHUB</a></p>
+    <p class="dl__alt">打不开就去发布页：<a href="https://gitee.com/menhuayuchen/phone-access-download/releases/tag/v1.0.28" target="_blank" rel="noreferrer">GITEE</a> · <a href="https://github.com/menhuayuchen/phone-access-releases/releases/tag/v1.0.25" target="_blank" rel="noreferrer">GITHUB</a></p>
 
     <div class="manifest">
       <p class="manifest__h">文件核对 / MANIFEST</p>
       <table class="table">
-        <tr><th>版本</th><td>v1.0.27（轻屏，完全免费）</td></tr>
-        <tr><th>文件名</th><td>LightScreen-Setup-v1.0.27-release.exe</td></tr>
-        <tr><th>大小</th><td>94,171,903 字节（约 89.8 MB）</td></tr>
-        <tr><th>SHA256</th><td class="hash">7446D5C4419841F7FB1060CA7CE75035DFFBB77965FE13180A873B9185626555</td></tr>
-        <tr><th>安卓 APK</th><td>LightScreen-Android-v2.3.apk（95,186 字节，SHA256 <span class="hash">105A9FA4DEA3EB1EFFBD28A6233062D575275511EE18701C1B5F577E4CE18275</span>）</td></tr>
-        <tr><th>安卓安装</th><td>下载后应为 <b>LightScreen-Android-v2.3.apk</b>（不是 .zip）。若被手机浏览器加了 .zip 后缀，改名删掉 .zip 再安装；或在「设置 → 安全」里允许安装未知应用</td></tr>
+        <tr><th>版本</th><td>v1.0.28（轻屏，完全免费）</td></tr>
+        <tr><th>文件名</th><td>PhoneAccess-Setup-v1.0.28-release.exe</td></tr>
+        <tr><th>大小</th><td>98,916,598 字节（约 94.3 MB）</td></tr>
+        <tr><th>SHA256</th><td class="hash">1CBEB44C903004985C1355B29331C481D430223D3A2B6AA5E520C6753D3CB272</td></tr>
+        <tr><th>安卓 APK</th><td>LightScreen-Android-v2.4.apk（152,530 字节，SHA256 <span class="hash">5E2738DEB29E285D270ACEC3C560EF31ABEC71C0DFDEC76F686331371411E23E</span>）</td></tr>
+        <tr><th>安卓安装</th><td>下载后应为 <b>LightScreen-Android-v2.4.apk</b>（不是 .zip）。若被手机浏览器加了 .zip 后缀，改名删掉 .zip 再安装；或在「设置 → 安全」里允许安装未知应用</td></tr>
         <tr><th>系统要求</th><td>Windows 10 / 11（64 位）；约 10 GB 可用空间</td></tr>
       </table>
       <p class="note">下载后可以核对哈希（Windows 自带命令）：<code>certutil -hashfile 文件名 SHA256</code>。对不上就别装，重新下一次。</p>
-      <p class="note">安装包约 89.3 MB，双击后按提示走，大约 5 分钟（装 Tailscale 那一步看网速）。首次运行 Windows 可能弹「未知发布者」，点「更多信息 → 仍要运行」。</p>
+      <p class="note">安装包约 94.3 MB，双击后按提示走，大约 5 分钟（装 Tailscale 那一步看网速）。首次运行 Windows 可能弹「未知发布者」，点「更多信息 → 仍要运行」。</p>
     </div>
   </div>
 </section>

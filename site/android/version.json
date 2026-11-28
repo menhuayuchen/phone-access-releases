@@ -1,8 +1,8 @@
 {
   "versionCode": 400,
   "versionName": "2.4",
-  "size": 148434,
-  "sha256": "1E7445F507DD30277C90D9EFDFCB56B351287CE71C5691FF5F43842456A9E550",
+  "size": 152530,
+  "sha256": "5E2738DEB29E285D270ACEC3C560EF31ABEC71C0DFDEC76F686331371411E23E",
   "url": "https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.28/lightscreen-v2.4.apk",
-  "notes": "原生播放器：画质档位选择器与网页版对齐、修手选档位被自动档顶回；缩放重做（上限 5x、锚点钉手心、系统缩放=Ctrl+滚轮）；外接鼠标点击/右键修复；画面永远 contain（去掉铺满）。默认仍用网页版播放器。"
+  "notes": "触控/光标/键盘/游戏全链路收口；画质自适应按屏幕与内容重做（静止自动降帧、弱网双向恢复、降档说明原因）；修白字发黄与高光过曝；中继判定重写；界面重排（播放来源上工具条、命令并入键盘栏、设置更紧凑、网页版恢复键盘与触控板）；新增「定位问题」一键诊断；剪贴板自动同步（默认关，仅 App）。"
 }

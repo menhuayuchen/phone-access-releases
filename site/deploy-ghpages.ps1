@@ -31,7 +31,12 @@ Write-Host "[i] 准备 gh-pages 工作区：$tmp" -ForegroundColor Cyan
 Push-Location $root
 try {
   # 远端已有该分支就检出，没有就新建孤儿分支
-  git fetch $Remote $Branch 2>$null | Out-Null
+  # 2026-11-28：PS 5.1 在 Stop 模式下会把 git 的原生 stderr（"From https://…"）当成终止错误，
+  # 于是 fetch 永远"失败"、整个部署直接中断。临时切 Continue（和 build-release 里 go tool nm 同一个坑）。
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { git fetch $Remote $Branch 2>$null | Out-Null } catch { }
+  $ErrorActionPreference = $prevEap
   $hasRemote = $LASTEXITCODE -eq 0
   if ($hasRemote) {
     git worktree add --force $tmp "$Remote/$Branch" | Out-Null
@@ -67,8 +72,12 @@ try {
     git -c user.name='qingqi-site' -c user.email='qingqi@local' commit -q -m $msg
     Write-Host "[✓] 已提交：$msg" -ForegroundColor Green
     if ($Push) {
-      git push $Remote "HEAD:$Branch"
-      if ($LASTEXITCODE -ne 0) { throw ('git push 失败：' + $Remote + '/' + $Branch + '（检查远端名与凭据）') }
+      $prevEap2 = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try { git push $Remote "HEAD:$Branch" } catch { }
+      $pushCode = $LASTEXITCODE
+      $ErrorActionPreference = $prevEap2
+      if ($pushCode -ne 0) { throw ('git push 失败：' + $Remote + '/' + $Branch + '（检查远端名与凭据）') }
       Write-Host "[✓] 已推送到 $Remote/$Branch（GitHub Pages 会在 1-2 分钟内更新）" -ForegroundColor Green
       Write-Host "    站点：https://menhuayuchen.github.io/phone-access-releases/" -ForegroundColor Cyan
     } else {
