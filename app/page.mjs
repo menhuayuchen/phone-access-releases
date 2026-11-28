@@ -660,11 +660,6 @@ body.ha-right #paHandle {
     <button id="mCrisp" style="display:none">清晰</button>
     <button id="mSmooth" style="display:none">流畅</button>
     <button id="deskBtn" title="最小化所有窗口，露出桌面">桌面</button>
-    <!-- 2026-11-27（用户反馈：网页版按钮变少了）：电脑浏览器里「键盘」按钮是隐藏的
-         （有物理键盘，见 IS_DESKTOP 那段），而命令面板这一版住进了键盘栏 →
-         电脑上就再也点不到命令了。这里给电脑浏览器补一个抽屉入口，
-         只在 #kbBtn 被隐藏时显示（见文件尾部的 cmdEntry 那段）。 -->
-    <button id="cmdEntry" style="display:none" title="在这台电脑上执行 PowerShell 命令">命令</button>
     <!-- 2026-11-27（用户要求「命令并进键盘，键盘为主、命令为辅」）：命令不再占抽屉一格，
          入口改成键盘栏里的一个小页签（见 #kbbar 顶部）。这里保留按钮本身但隐藏 ——
          JS 里 btnCmd.classList.toggle('on') 等语句直接引用它，摘掉会报错。 -->
@@ -932,7 +927,7 @@ body.ha-right #paHandle {
 const KEY = "__KEY__";
   // 2026-11-07：页面版本。Service Worker 会把页面外壳缓存起来，切网/断网时会回落到缓存，
   // 结果是"修复前的旧页面又跑起来了"。这个标记会显示在「关于」面板里，一眼就能判断是不是旧缓存。
-  const PA_PAGE_VER = '2026-11-28.01';
+  const PA_PAGE_VER = '2026-11-28.02';
   const SID = Math.random().toString(36).slice(2, 10);   // 本页会话 id：服务端按它统计丢帧，互不干扰
 const stage = document.getElementById('stage');
 let img = document.getElementById('img');
@@ -1328,7 +1323,11 @@ function hintText() {
     ? '鼠标：点=左键 · 拖动=拖拽 · 双击=双击 · 右键=右键 · 滚轮=滚动 · Ctrl+滚轮=缩放'
     : '点哪指哪：黄点跟着手指走 · 单击=左键 · 拖动=拖拽 · 双击=双击 · 长按=右键 · 双指滑=滚轮（光标固定） · 三指及以上捏合=缩放';
 }
-if (IS_DESKTOP && btnKb) btnKb.style.display = 'none';
+// 2026-11-28（用户：「还原出来」）：电脑浏览器**也显示「键盘」**。
+// 原来这里在 IS_DESKTOP 时把键盘按钮藏了（理由：电脑有物理键盘），
+// 但命令面板这一版住在键盘栏里，藏掉键盘 = 电脑上连命令也点不到；
+// 用户明确要求网页版该有的都要有，所以恢复显示。
+// 注意：电脑上点键盘栏 → 文字是发到这台电脑的（等于自己给自己敲），这是预期行为。
 try { const h = document.getElementById('hint'); if (h) h.textContent = hintText(); } catch (e) { }
 const kbbar = document.getElementById('kbbar');
 const kbtext = document.getElementById('kbtext');
@@ -8192,7 +8191,9 @@ window.__paMouseDelta = function (dx, dy) {
     window.paPadToggle = padToggle;
 
     if (btn) {
-      if (IS_DESKTOP) { try { btn.style.display = 'none'; } catch (eD0) { } }   // 电脑有真鼠标，不需要它
+      // 2026-11-28（用户：「还原出来」）：电脑浏览器**也显示「触控板」**。
+      // 原来这里在 IS_DESKTOP 时把它藏了（理由：电脑有真鼠标）。用户要求网页版该有的都要有，
+      // 所以恢复；电脑上用触控板等于拖自己这台电脑的光标，仍可用、只是没必要。
       btn.addEventListener('click', function (e) {
         e.preventDefault(); e.stopPropagation();
         padToggle();
@@ -16199,23 +16200,8 @@ bindImg(img);
         setTimeout(paintTabs, 40);
       });
     }
-    /* 2026-11-27（用户：网页版按钮变少了）：电脑浏览器不显示工具条上的「键盘」按钮
-       （有物理键盘），而命令面板这一版住进了键盘栏里 —— 于是电脑上命令彻底点不到了。
-       这里补一个抽屉入口，并把命令栏里那个「键盘」页签藏掉（电脑上它是空转）。 */
-    var cmdEntryBtn = document.getElementById('cmdEntry');
-    var kbDockBtn2 = document.getElementById('kbBtn');
-    var cmdRealBtn = document.getElementById('cmdBtn');
-    if (cmdEntryBtn && kbDockBtn2 && cmdRealBtn && kbDockBtn2.style.display === 'none') {
-      cmdEntryBtn.style.display = '';
-      cmdEntryBtn.addEventListener('click', function (ec) {
-        try { ec.preventDefault(); ec.stopPropagation(); } catch (ec0) { }
-        try { cmdRealBtn.click(); } catch (ec1) { }
-      });
-      var cmdTabsEl = document.querySelectorAll('#cmdbar .paBarTabs button');
-      for (var ct = 0; ct < cmdTabsEl.length; ct++) {
-        if (cmdTabsEl[ct].getAttribute('data-pa-tab') === 'kb') cmdTabsEl[ct].style.display = 'none';
-      }
-    }
+    /* 2026-11-28：电脑浏览器的「键盘」按钮已按用户要求恢复显示，
+       命令不再需要额外的抽屉入口（它就在键盘栏的第二个页签里），这里的东西整块删掉。 */
     /* ===== 剪贴板自动同步（2026-11-27，用户要求「只在 App 里做」）=================
        分工：页面负责 HTTP（它手里有 KEY，也替 WebView 处理过证书），壳负责剪贴板本身
        （浏览器里读写手机剪贴板都要用户手势，做不到自动）。
@@ -16291,7 +16277,7 @@ bindImg(img);
 
 // 页面版本：屏幕端和页面端共用同一个值（服务端 import 后做 __PAGE_VER__ 替换，
 // 并在 /rtc264/offer 的日志里打出手机带上来 pv，用来识别"手机还在跑缓存旧页面"）。
-export const PAGE_VER = '2026-11-28.01';
+export const PAGE_VER = '2026-11-28.02';
 export const PAGE = (key, manifestHref = '/manifest.json') => PAGE_HTML
   .replace(/__PAGE_VER__/g, PAGE_VER)
   .replace(/__KEY__/g, encodeURIComponent(key))
