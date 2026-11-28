@@ -1,8 +1,8 @@
 {
-  "versionCode": 300,
-  "versionName": "2.3",
-  "size": 95186,
-  "sha256": "105A9FA4DEA3EB1EFFBD28A6233062D575275511EE18701C1B5F577E4CE18275",
-  "url": "https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.27/lightscreen-v2.3.apk",
-  "notes": "修好 App 内「传文件 → 选择文件」点了没反应；默认回到网页版播放器，原生播放器降为实验选项；按屏幕比例出流不再有黑边；原生界面随画面缩放。"
+  "versionCode": 400,
+  "versionName": "2.4",
+  "size": 152530,
+  "sha256": "5E2738DEB29E285D270ACEC3C560EF31ABEC71C0DFDEC76F686331371411E23E",
+  "url": "https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.28/lightscreen-v2.4.apk",
+  "notes": "触控/光标/键盘/游戏全链路收口；画质自适应按屏幕与内容重做（静止自动降帧、弱网双向恢复、降档说明原因）；修白字发黄与高光过曝；中继判定重写；界面重排（播放来源上工具条、命令并入键盘栏、设置更紧凑、网页版恢复键盘与触控板）；新增「定位问题」一键诊断；剪贴板自动同步（默认关，仅 App）。"
 }
