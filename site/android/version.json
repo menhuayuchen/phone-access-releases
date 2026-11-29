@@ -1,8 +1,8 @@
 {
-  "versionCode": 400,
-  "versionName": "2.4",
-  "size": 152530,
-  "sha256": "5E2738DEB29E285D270ACEC3C560EF31ABEC71C0DFDEC76F686331371411E23E",
-  "url": "https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.28/lightscreen-v2.4.apk",
-  "notes": "触控/光标/键盘/游戏全链路收口；画质自适应按屏幕与内容重做（静止自动降帧、弱网双向恢复、降档说明原因）；修白字发黄与高光过曝；中继判定重写；界面重排（播放来源上工具条、命令并入键盘栏、设置更紧凑、网页版恢复键盘与触控板）；新增「定位问题」一键诊断；剪贴板自动同步（默认关，仅 App）。"
+    "notes":  "壳侧无功能变化（只加了一个默认关闭的 WebView 调试开关）。本次 1.0.29 的画质修复全在电脑端，装不装这个壳都能生效。",
+    "versionName":  "2.5",
+    "sha256":  "1CAFF64C78DB6674E438EA84B67EF1544FD7E81240AA8256883EA71198FFF5F7",
+    "versionCode":  401,
+    "url":  "https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.29/lightscreen-v2.5.apk",
+    "size":  152530
 }

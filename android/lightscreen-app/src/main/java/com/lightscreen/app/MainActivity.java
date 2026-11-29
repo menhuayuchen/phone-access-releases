@@ -67,7 +67,7 @@ public class MainActivity extends Activity {
     /** 2026-11-12：版本号写进"更多"菜单标题。
      *  起因：改完 UI 重新打包后，因为复制命令路径写错，下载目录里留的还是旧包，
      *  用户下了旧包以为"没改"。有了版本号，一眼就能确认装的是哪一版。 */
-    private static final String APP_VER = "v2.4";
+    private static final String APP_VER = "v2.5";
 
     /** v1.7：网络失败后的退避重连（3s / 10s / 30s，之后每 30s 一次），成功加载后清零 */
     private int retryCount = 0;
@@ -280,6 +280,18 @@ public class MainActivity extends Activity {
         // 用户要求：入口放进页面自己的「更多」抽屉里（那里本来就有 键盘/声音/控制/缩放/更多）。
         // 做法：addJavascriptInterface 注入 window.paAppBridge，页面检测到它就多显示一个"改地址"按钮，
         // 点它回调 openSettings()。浏览器里没有这个桥，所以那个按钮自然不出现 —— 一套页面两种体验。
+
+        // 2026-11-28（素材拍摄/自动化需要）：WebView 调试口，**默认关闭**，
+        // 只有系统设置 ls_webview_debug=1 时才开 —— 发布版不背"任意 adb 都能看 DOM"的风险。
+        // 打开：adb shell settings put global ls_webview_debug 1（重建进程后生效）
+        // 关回去：settings put global ls_webview_debug 0
+        try {
+            int _wvd = android.provider.Settings.Global.getInt(getContentResolver(), "ls_webview_debug", 0);
+            if (_wvd == 1) {
+                android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+                android.util.Log.i("LS", "WebView 调试口已开（ls_webview_debug=1）");
+            }
+        } catch (Throwable ignored) { }
         attachWebView();
 
         setContentView(root);
