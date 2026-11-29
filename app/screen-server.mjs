@@ -2182,6 +2182,18 @@ function h264SendFrame(ws, tsUs, key, data) {
     h264WsDropCount++;
     ws.__dropN = (ws.__dropN | 0) + 1;
     if (!ws.__gapAt) ws.__gapAt = Date.now();
+    // 2026-11-29【丢掉一帧就必须补关键帧】用户现场：码率调高 + 画面变化快 → 桌面残影成一块块方块，
+    // 要等偶然来个 IDR 才恢复。真因：这个分支丢了帧只计数、**没有请求 IDR**，
+    // 而下面那条"缓冲超阈值 → h264WsNeedKey"的分支永远走不到（这里已经 return）。
+    // 于是解码器一直在收引用了"已丢帧"的 P 帧 → 参考链断 → 永久残影/方块。
+    // 现在：丢帧立刻进入"等关键帧"态并请求 IDR（h264WsNeedKey 内部 400ms 节流），
+    // 关键帧到之前 delta 帧一律不发（走下面 ws.__gap 分支），画面最多停顿一次刷新。
+    if (!ws.__gap) {
+      ws.__gap = true;
+      h264WsGapCount++;
+      if (ws.__stream === 2) h264WsGap2++; else h264WsGap1++;
+    }
+    h264WsNeedKey(ws);
     if (Date.now() - ws.__gapAt > 1500) {
       ws.__paused = true;
       h264WsPausedNow++;
