@@ -1256,6 +1256,22 @@ function devProfNoteDecodeFail(cid, failedW) {
   } catch { return 0; }
 }
 function devProfNoteFail(cid, lastFrameMs) {
+  // 2026-11-29【手动档超载不记成"设备缺陷"】用户定：手动档 = 尽量跑配置值，是**用户的显式选择**。
+  // 现场：把 120fps@2560 拉满 → 连续没帧 → 这里把 step 抬到 1，之后自动档/重规划被永久压一档
+  //（`devProfCeiling` 变低），等于"你要的值"被记成了"这台设备不行"。
+  // 规则：非自动档时只记日志，不降 step、不动 cap、不改配置；自动档一切照旧（它本来就是系统自己选的档）。
+  try {
+    if (!H264_MODE_AUTO) {
+      if (!h264.__manualFailLogAt || Date.now() - h264.__manualFailLogAt > 60000) {
+        h264.__manualFailLogAt = Date.now();
+        try {
+          console.log('[devprof] 手动档下解码端没画面（最后一次 ' + lastFrameMs + 'ms 无帧）→ 只记日志，'
+            + '不降设备记忆、不改配置（手动档是用户显式选择；要降请在面板里改）');
+        } catch { }
+      }
+      return;
+    }
+  } catch { }
   const p = devProfEntry(cid);
   if (!p) return;
   p.fails = (Number(p.fails) || 0) + 1;

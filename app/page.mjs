@@ -1957,10 +1957,24 @@ function hqApply(j) {
   // 真机 2368x1480@120 确实会持续掉帧 —— 但正确做法是让**自适应阶梯**去降档，
   // 而不是提前把上限锁死。现在只提示一次，绝不改进值。
   try {
-    if (Number(j.width) >= 2300 && Number(HQMODE.lastFps) > 90 && !HQMODE._hiFpsHint) {
-      HQMODE._hiFpsHint = 1;
-      if (typeof setNote === 'function') setNote('这个分辨率下 ' + HQMODE.lastFps + 'fps 可能画不满，画不出会自动降档（可手动改回）', 6000);
-    }
+    // 2026-11-29【用实测数字说话，不改任何设置】用户原则：手动档尽量跑配置值，所以这里**只提示不夹取**。
+    // 判据从"宽度>=2300 且 fps>90"扩展成两条事实驱动：
+    //   ① 宽 >=2300 且请求 >90fps（老判据，真机 2560x1600@120 实测只上屏 66~85%）；
+    //   ② 本次实测上屏帧率 < 请求的 85%（任何分辨率都适用 —— 换一台设备/换一档都自动成立）。
+    try {
+      const _reqF = Number(HQMODE.lastFps) || 0;
+      const _pr = Number(h264.dispFps) || 0;
+      const _wire = Number(j.width) || 0;
+      const _lowPresent = (_reqF > 0 && _pr > 5 && _pr < _reqF * 0.85);
+      if (((_wire >= 2300 && _reqF > 90) || _lowPresent) && !HQMODE._hiFpsHint) {
+        HQMODE._hiFpsHint = 1;
+        if (typeof setNote === 'function') {
+          setNote('这台设备在 ' + (_wire > 0 ? (_wire + ' 宽 / ') : '') + _reqF + 'fps 下画不满'
+            + (_pr > 5 ? ('（实测上屏约 ' + Math.round(_pr) + 'fps）') : '')
+            + '，系统会照你选的档位送流、不会偷偷改；想稳可以选低一档帧率或分辨率', 8000);
+        }
+      }
+    } catch (eP) { }
   } catch (e) { }
   var a = j.auto || {}; HQMODE.autoFrom = Number(a.from) || 0; HQMODE.autoTo = Number(a.to) || 0; HQMODE.autoAt = Number(a.at) || 0;
   var c = j.caps || {}; var cc = c.caps || {};
