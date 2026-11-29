@@ -202,6 +202,46 @@ class NvEncSpike
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     static readonly IntPtr DPI_PER_MONITOR_V2 = new IntPtr(-4);
 
+    // ---------- 2026-11-29 媒体优先级（MMCSS + 关电源节流）----------
+    // 为什么：编码器是"无窗口的后台进程"，Win11 会把这类进程丢进效率模式 + 普通优先级
+    // （同一个坑 NexaDesk 在 0.1.47 用一整版修过）。表现是**画面一动才掉帧、打字发闷**，
+    // 静止时完全看不出来 —— 所以 smoke 的"静止 CPU"抓不到它，别用那个数字判断。
+    // 三条都失败即静默：拿不到就按原样跑，绝不许因为"提权失败"影响出帧。
+    //   ① 进程提到 AboveNormal（不用 High：只跟普通进程抢，别抢前台交互）
+    //   ② 明确关掉 EcoQoS/电源节流（EXECUTION_SPEED 不受限）
+    //   ③ 当前线程登记 MMCSS "Games"（短周期、按时唤醒；编码循环就在主线程上）
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetPriorityClass(IntPtr h, uint cls);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr h, int cls, ref PowerThrottlingState st, int size);
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint index);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PowerThrottlingState { public uint Version; public uint ControlMask; public uint StateMask; }
+
+    const uint ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000;
+    const int ProcessPowerThrottlingInfo = 4;
+    const uint POWER_THROTTLING_VERSION = 1;
+    const uint POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+
+    static string MediaBoost()
+    {
+        string prio = "unchanged";
+        try { if (SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) prio = "AboveNormal"; } catch { }
+        bool throttleOff = false;
+        try
+        {
+            var st = new PowerThrottlingState();
+            st.Version = POWER_THROTTLING_VERSION;
+            st.ControlMask = POWER_THROTTLING_EXECUTION_SPEED;
+            st.StateMask = 0;   // 0 = 不要"执行速度受限"
+            throttleOff = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottlingInfo, ref st, Marshal.SizeOf(typeof(PowerThrottlingState)));
+        }
+        catch { }
+        bool mmcss = false;
+        try { uint idx = 0; mmcss = AvSetMmThreadCharacteristicsW("Games", ref idx) != IntPtr.Zero; } catch { }
+        return prio + " / power-throttle=" + (throttleOff ? "off" : "unknown") + " / mmcss=" + (mmcss ? "Games" : "off");
+    }
+
     static SharpDX.Direct3D11.Device dev;
     static SharpDX.DXGI.OutputDuplication dup;
     // ---------- 2026-11-21 HDR（方案 A）----------
@@ -275,6 +315,12 @@ class NvEncSpike
     static bool dualMode = false;
     // 2026-11-24：单帧上限（bit）。0 = 不限制（沿用 kbps/4 的 250ms 预算）。
     static int vbvOverrideBits = 0;
+    // 2026-11-29【滚动刷新】：>0 = 启用 intra-refresh，单位**毫秒**（= 刷新完一整帧所需的时长，
+    // 也就是"丢包/新观众要等多久才能恢复"）。0 = 老行为（每 GOP_SEC 插一个真 IDR）。
+    // 为什么：真机录屏实测每 2 秒一次的 IDR 会让手机"整块画面重影/半帧"一下（锐度峰-峰 9~56%，
+    // 而 UU 是 0.3%）——周期性全帧内解码对这台设备太重。滚动刷新把"一次全帧内"摊成"每帧一小条"，
+    // 峰值消失，恢复时间还从 2 秒缩到 intraRefreshMs。
+    static int intraRefreshMs = 0;
     static IntPtr picBufShared = IntPtr.Zero, lockBufShared = IntPtr.Zero;
 
     // =====================================================================
@@ -680,12 +726,26 @@ class NvEncSpike
                         // H.264：union 首字段是 32bit 位域（repeatSPSPPS=bit12），level@4、idrPeriod@8、
                         // entropyCodingMode@44（1=CABAC）、maxNumRefFrames@60、chromaFormatIDC@192（必须=1）。
                         // 偏移来自 nv-codec-headers API 11 头文件逐字段累加，已在独立探针里实测 init rc=0。
-                        Marshal.WriteInt32(configBuf, _hv + 0, (1 << 12));                  // repeatSPSPPS
+                        // 2026-11-29：intra-refresh 的位/偏移用**同一份头文件里被夹在两个已验证锚点之间**的字段：
+                        //   位域 bit10 = enableIntraRefresh（锚点：repeatSPSPPS=bit12 已生效）；
+                        //   intraRefreshPeriod@+52、intraRefreshCnt@+56（锚点：entropyCodingMode@+44、maxNumRefFrames@+60）。
+                        int irPeriod = 0, irCnt = 0;
+                        int bits0 = (1 << 12);
+                        if (intraRefreshMs > 0)
+                        {
+                            bits0 |= (1 << 10);                                     // enableIntraRefresh
+                            irPeriod = Math.Max(2, (int)Math.Round(fps * intraRefreshMs / 1000.0));
+                            irCnt = Math.Max(1, irPeriod - 1);
+                        }
+                        Marshal.WriteInt32(configBuf, _hv + 0, bits0);               // repeatSPSPPS (+intraRefresh)
                         Marshal.WriteInt32(configBuf, _hv + 4, 0);                          // level = AUTOSELECT
                         Marshal.WriteInt32(configBuf, _hv + 8, Math.Max(1, fps * GOP_SEC)); // idrPeriod
                         Marshal.WriteInt32(configBuf, _hv + 44, 1);                         // entropy = CABAC
+                        Marshal.WriteInt32(configBuf, _hv + 52, irPeriod);                  // intraRefreshPeriod
+                        Marshal.WriteInt32(configBuf, _hv + 56, irCnt);                     // intraRefreshCnt
                         Marshal.WriteInt32(configBuf, _hv + 60, 1);                         // maxNumRefFrames
                         Marshal.WriteInt32(configBuf, _hv + 192, 1);                        // chromaFormatIDC = 4:2:0（缺了就是 rc=8）
+                        if (intraRefreshMs > 0) Console.Error.WriteLine("[ir] H.264 滚动刷新 period=" + irPeriod + " cnt=" + irCnt + "（≈" + intraRefreshMs + "ms 刷完一轮）");
                     }
                     else
                     {
@@ -693,7 +753,21 @@ class NvEncSpike
                         Marshal.WriteInt32(configBuf, _hv + 4, 0);     // tier main
                         Marshal.WriteInt32(configBuf, _hv + 8, 0);
                         Marshal.WriteInt32(configBuf, _hv + 12, 0);
-                        Marshal.WriteInt32(configBuf, _hv + 16, (1 << 9) | (1 << 7));   // chromaFormatIDC=1 | repeatSPSPPS
+                        int irPeriod2 = 0, irCnt2 = 0;
+                        if (intraRefreshMs > 0)
+                        {
+                            irPeriod2 = Math.Max(2, (int)Math.Round(fps * intraRefreshMs / 1000.0));
+                            irCnt2 = Math.Max(1, irPeriod2 - 1);
+                        }
+                        // 位域 bit8 = enableIntraRefresh（锚点：chromaFormatIDC=bit9、repeatSPSPPS=bit7 已生效）；
+                        // intraRefreshPeriod@+24、intraRefreshCnt@+28（同位域字之后：level@0/tier@4/minCU@8/maxCU@12/位域@16/idrPeriod@20）。
+                        Marshal.WriteInt32(configBuf, _hv + 16, (1 << 9) | (1 << 7) | (intraRefreshMs > 0 ? (1 << 8) : 0));
+                        if (intraRefreshMs > 0)
+                        {
+                            Marshal.WriteInt32(configBuf, _hv + 24, irPeriod2);   // intraRefreshPeriod
+                            Marshal.WriteInt32(configBuf, _hv + 28, irCnt2);      // intraRefreshCnt
+                            Console.Error.WriteLine("[ir] HEVC 滚动刷新 period=" + irPeriod2 + " cnt=" + irCnt2 + "（≈" + intraRefreshMs + "ms 刷完一轮）");
+                        }
                     }
                     if (logVerbose) Console.WriteLine("自建 NV_ENC_CONFIG：rcOffset=" + _offRc0 + " rcSize=" + _rcSize + " codecOffset=" + _offCodec);
                 }
@@ -707,7 +781,9 @@ class NvEncSpike
                 int offFip = (int)Marshal.OffsetOf(typeof(ConfigHead), "frameIntervalP");
 
                 // 2026-11-17：GOP 从 fps/2（0.5s）改成 fps*GOP_SEC（2s）；VBV 从 2 秒收到 250ms。
-                Marshal.WriteInt32(configBuf, offGop, Math.Max(1, fps * GOP_SEC));
+                // 2026-11-29：开了滚动刷新就不能再周期性插真 IDR（头文件要求 gopLength=INFINITE），
+                // 恢复由 intra-refresh 自己保证；新观众/丢包/最小化仍然靠主循环 forceIdr 按需强制 IDR。
+                Marshal.WriteInt32(configBuf, offGop, intraRefreshMs > 0 ? unchecked((int)0xffffffff) : Math.Max(1, fps * GOP_SEC));
                 Marshal.WriteInt32(configBuf, offFip, 1);
                 Marshal.WriteInt32(configBuf, offRc + offRcm, cbr ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR);
                 Marshal.WriteInt32(configBuf, offRc + offAvg, kbps * 1000);
@@ -1201,7 +1277,7 @@ class NvEncSpike
                 {
                     line = line.Trim();
                     if (line.Length == 0) continue;
-                    int kbps = -1, fps = -1, w = -1, h = -1, key = -1;
+                    int kbps = -1, fps = -1, w = -1, h = -1, key = -1, vbv = -1;
                     bool s2 = line.IndexOf("\"s2\":true") >= 0 || line.IndexOf("\"s2\":1") >= 0;
                     // 2026-11-17：没人看第二路就暂停编码（省 GPU/带宽），有人看立刻恢复
                     if (line.IndexOf("\"s2on\":1") >= 0 || line.IndexOf("\"s2on\":true") >= 0) { foreach (var e in encs) if (e.idx == 2) { e.paused = false; e.forceKeyNext = true; } Console.Error.WriteLine("流2 恢复编码"); continue; }
@@ -1210,6 +1286,7 @@ class NvEncSpike
                     {
                         kbps = JsonInt(line, "kbps"); fps = JsonInt(line, "fps");
                         w = JsonInt(line, "w"); h = JsonInt(line, "h"); key = JsonInt(line, "key");
+                        vbv = JsonInt(line, "vbv");
                     }
                     catch { }
 
@@ -1223,9 +1300,20 @@ class NvEncSpike
                         try { Environment.Exit(3); } catch { }
                         return;
                     }
+                    // 2026-11-29【单帧上限跟随码率】：服务端每次热改码率都会带 "vbv"（bit），
+                    // 必须**先**写进 vbvOverrideBits，Reconfigure 里的 VbvBits() 才会用新值。
+                    // 原来这个值只在命令行算一次、且"只许缩小"，于是低码率时刻起过编码器之后，
+                    // 升到 100Mbps 仍被那个小 VBV 压着（画面被 RC 追债 → 每 2 秒软一下）。
+                    if (vbv > 0 && vbv != vbvOverrideBits)
+                    {
+                        vbvOverrideBits = vbv;
+                        Console.Error.WriteLine("vbv 上限更新 " + vbv + "bit（"
+                            + (vbv / 8 / 1024) + "KB/frame）");
+                    }
                     if (kbps > 0 && fps > 0) target.Reconfigure(kbps, fps);
                     else if (kbps > 0) target.Reconfigure(kbps, target.curFps);
                     else if (fps > 0) target.Reconfigure(target.curKbps, fps);
+                    else if (vbv > 0) target.Reconfigure(target.curKbps, target.curFps);   // 只有上限变了也要生效
                 }
             }
             catch (Exception e) { Console.Error.WriteLine("control reader: " + e.Message); }
@@ -2120,9 +2208,19 @@ float4 ps_main(VToP i) : SV_Target
             {
                 int vv; if (int.TryParse(a.Substring(11), out vv) && vv > 0) vbvOverrideBits = vv;
             }
+            else if (a == "--intra-refresh" && ai + 1 < args.Length)
+            {
+                int vv; if (int.TryParse(args[ai + 1], out vv) && vv > 0) intraRefreshMs = vv;
+            }
+            else if (a.StartsWith("--intra-refresh="))
+            {
+                int vv; if (int.TryParse(a.Substring(16), out vv) && vv > 0) intraRefreshMs = vv;
+            }
         }
 
         try { timeBeginPeriod(1); } catch { }
+        // 2026-11-29：媒体优先级（进程 AboveNormal / 关电源节流 / 主线程 MMCSS）。失败静默，只留一行日志。
+        try { Console.Error.WriteLine("[prio] " + MediaBoost()); } catch { }
         // stdout 只放二进制协议，日志走 stderr；**用显式 UTF-8 写入器**（Console.SetOut(Console.Error) 会
         // 继承 Console.Out 的 GBK 编码器 → 服务端日志里中文全成乱码。2026-11-27 审计修）。
         try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { }
@@ -2318,7 +2416,10 @@ float4 ps_main(VToP i) : SV_Target
                         // 2026-11-17：周期关键帧从 fps/2（0.5 秒）改成 fps*GOP_SEC（2 秒）。
                         // 0.5 秒一个 IDR 让关键帧吃掉了 54% 的带宽（实测每个 ~1011KB），
                         // 是"又顺又卡"和"小范围花屏"的主因。按需关键帧（forceKeyNext）不变。
-                        bool forceIdr = e.forceKeyNext || (e.frames % Math.Max(1, e.fps * GOP_SEC) == 0);
+                        // 2026-11-17：周期关键帧从 fps/2（0.5 秒）改成 fps*GOP_SEC（2 秒）。
+                // 2026-11-29：开了 intra-refresh 就**不再**周期插真 IDR —— 那正是"每 2 秒重影一下"的来源；
+                // 只保留按需强制（forceKeyNext：新观众/丢包恢复/最小化/切档）。
+                bool forceIdr = e.forceKeyNext || (intraRefreshMs <= 0 && e.frames % Math.Max(1, e.fps * GOP_SEC) == 0);
                         if (e.forceKeyNext) e.forceKeyNext = false;
                         long latE0 = sw.Elapsed.Ticks;
                         byte[] annexb = e.Encode(forceIdr, ts);

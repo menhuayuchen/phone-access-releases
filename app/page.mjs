@@ -2274,6 +2274,16 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown
   if (typeof window.__hqPaintModeRow === 'function') { try { window.__hqPaintModeRow(); } catch (e) { } }
   return rj;
 }
+// 2026-11-29【档位在服务重启后会丢】：页面只在 boot 时调一次 hqApplyMode 上报档位，
+// 而服务端重启/自愈时页面**不重载**、只重连 WS → 服务端 H264_MODE_AUTO 回到默认 true，
+// 用户选的「全手动」静默变回「全自动」（现场：面板全手动，/h264-status mode=auto，
+// 于是自动档按内容降帧、按像素率压码率 → 画面自己变）。这里暴露一个"重报一次"的入口，
+// 由 WS 每次连接成功时调用；noPersist=true：只是回放偏好，绝不许写进 product.config.json。
+try {
+  window.__hqReassertMode = function () {
+    try { hqApplyMode(HQMODE.autoFps, HQMODE.autoKbps, HQMODE.lastFps, HQMODE.lastKbps, true); } catch (e) { }
+  };
+} catch (e) { }
 // 顶部数值显示里的画质标签（短）：[全自动] / [帧率自动] / [码率自动] / [手动]
 function hqHudTag() {
   try {
@@ -4183,6 +4193,13 @@ window.__paHevcRetry = function () {
     // 2026-11-27【审计 F11】：给服务端一个"这是用户手动点的"信号，用来清掉它那边的重试刹车
     // （codecSwitchFailAt / autoHevcOffUntil）。10 秒内有效，见 WS URL 的 hevcRetry=1。
     try { window.__paHevcManualAt = Date.now(); } catch (eM) { }
+    // 2026-11-29：先让服务端清掉 HEVC 软护（HEVC_AVAIL / hevcDownUntil），否则这个按钮等于没按。
+    // 为什么：服务端连续 3 次编 HEVC 失败会把 HEVC_AVAIL 置 false 并冷却 30 分钟，而它的 WS 分支
+    // 又用同一个 HEVC_AVAIL 判断（回 no-hevc）→ 只清本地标记的话，用户点了只会看到"还是 H.264"。
+    // 失败静默：网络不通也照常走后面的重连，绝不让这一句挡住按钮。
+    try {
+      fetch('/hevc-retry?k=' + encodeURIComponent(KEY), { method: 'POST', cache: 'no-store' }).catch(function () { });
+    } catch (eHR) { }
     // 2026-11-21：清掉上一次"电脑端没切"的原因，否则面板会一直显示旧理由
     try { window.__paHevcSrvWhy = ""; window.__paHevcSrvWhyAt = 0; } catch (e0b) { }
     // 2026-11-17：WS 这条路的回落标记也要清（以前只清 RTC 的，WS 模式下这个按钮等于没生效）
@@ -5953,6 +5970,7 @@ async function startH264() {
   const sock = new WebSocket(proto + '//' + location.host + '/ws-h264?k=' + encodeURIComponent(KEY) + '&s=' + SID
     + '&stream=' + (h264.stream === 2 ? 2 : 1) + '&codec=' + _wantC + _hevcRetryQ + (_cid ? ('&client=' + encodeURIComponent(_cid)) : ''));
   h264.ws = sock;
+  try { h264.__modeResent = 0; } catch (e0) { }   // 2026-11-29：新连接允许补报一次档位（见 h264-init 处理）
   sock.binaryType = 'arraybuffer';
   sock.onmessage = function (ev) {
     try { if (ev && ev.data && typeof ev.data !== 'string') { window.__net = window.__net || { ws: 0, rtc: 0, mjpeg: 0 }; window.__net.ws += (ev.data.byteLength || 0) + 9; h264.wsBytes = (h264.wsBytes || 0) + (ev.data.byteLength || 0); } } catch (e) { }
@@ -6003,6 +6021,15 @@ async function startH264() {
           // 收到第一个 key 帧之前把 delta 全丢掉（关键帧间隔 0.5 秒，最多等半秒）。
           h264.needKey = true;
           h264.configured = true; h264.bootTries = 0; h264.errCount = 0; h264.rcTries = 0; setNote('HD init ok', 4000);
+          // 2026-11-29【每条连接补一次档位上报】：服务重启后服务端档位回到默认（H264_MODE_AUTO=true），
+          // 而页面不重载 → 不重报就一直是"面板全手动、实际跑全自动"。每次(重)连成功只补一次，编码器
+          // 中途重启重复发 init 时不再重报（__modeResent 标志在新建 socket 时清零）。
+          try {
+            if (!h264.__modeResent) {
+              h264.__modeResent = 1;
+              setTimeout(function () { try { if (window.__hqReassertMode) window.__hqReassertMode(); } catch (e6) { } }, 900);
+            }
+          } catch (e6) { }
         } catch (e) {
           console.log('h264 configure failed', e && e.message);
           // 2026-11-17：WS+HEVC 试点失败 → 先回 H.264（同一条通道，只换 codec），

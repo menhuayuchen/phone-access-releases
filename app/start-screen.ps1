@@ -243,6 +243,44 @@ $capCmd = "`"$capExe`" `"$frameFile`" $($geo.Width) 33 `"$(Join-Path $here 'scre
   Write-Host "[i] capture already running (pid $($cap[0].Id))"
 }
 
+# 2026-11-29：媒体优先级（进程级）—— 服务端 node 和编码器一样会被 Win11 降速。
+# 为什么是进程级、不是 MMCSS：MMCSS 是给"短周期媒体线程"（编码循环）用的；node 是单线程
+# 事件循环，要的只是①不被丢进效率模式（EcoQoS）②不被普通优先级压住。
+# 依据：48 路满载实测，先顶不住的是它的发送队列（wsDrops +110），不是编码器（enc 才 1.2ms）。
+# 失败一律静默、只打印一行：客户机可能是受限语言模式，拿不到就按原样跑。
+function Set-MediaProcessPriority([int]$ProcId) {
+  if (-not $script:prioDone) { $script:prioDone = @{} }
+  if ($script:prioDone.ContainsKey($ProcId)) { return 'skip' }
+  if (-not ('Pa.MediaPrio' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Pa {
+  public static class MediaPrio {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetPriorityClass(IntPtr h, uint cls);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr h, int cls, ref STATE st, int size);
+    [StructLayout(LayoutKind.Sequential)] public struct STATE { public uint Version; public uint ControlMask; public uint StateMask; }
+    public static string Apply(int pid) {
+      IntPtr h = OpenProcess(0x0200 | 0x1000, false, pid);
+      if (h == IntPtr.Zero) return "open-failed/" + Marshal.GetLastWin32Error();
+      try {
+        bool prio = SetPriorityClass(h, 0x00008000);
+        STATE st; st.Version = 1; st.ControlMask = 0x1; st.StateMask = 0;
+        bool pwr = SetProcessInformation(h, 4, ref st, Marshal.SizeOf(typeof(STATE)));
+        return (prio ? "AboveNormal" : "prio-failed/" + Marshal.GetLastWin32Error()) + " power=" + (pwr ? "off" : "unknown");
+      } finally { CloseHandle(h); }
+    }
+  }
+}
+'@
+  }
+  $res = try { [Pa.MediaPrio]::Apply($ProcId) } catch { 'err: ' + $_.Exception.Message }
+  $script:prioDone[$ProcId] = $true
+  return $res
+}
+
 # 2) viewer server, bound to the private addresses only
 $missing = @($hosts | Where-Object { -not (Test-Listen $_ $screenPort) })
 $extra = @(Get-NetTCPConnection -State Listen -LocalPort $screenPort -ErrorAction SilentlyContinue |
@@ -265,6 +303,20 @@ if ($missing.Count -gt 0 -or $extra.Count -gt 0) {
   # 2026-11-05：2 秒 → 0.8 秒。node 绑定端口通常 200–400ms；守护下一轮会复核，
   # 这段等待只是为了让后面的网址/二维码打印时服务已经起来，不用蹲满 2 秒。
   Start-Sleep -Milliseconds 800
+  # 2026-11-29：服务端起来了就提优先级（幂等；守护每次重启都会再走到这里）。
+  # 只影响调度，不影响任何编码参数/画面参数 —— 拿不到就跳过，不许拖慢启动。
+  try {
+    $srvId = 0
+    for ($pi = 0; $pi -lt 8; $pi++) {
+      $cand = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match 'node' -and $_.CommandLine -and $_.CommandLine -match 'screen-server\.mjs' } |
+        Select-Object -First 1
+      if ($cand) { $srvId = [int]$cand.ProcessId; break }
+      Start-Sleep -Milliseconds 250
+    }
+    if ($srvId) { Write-Host ('[prio] screen-server pid={0} -> {1}' -f $srvId, (Set-MediaProcessPriority $srvId)) }
+    else { Write-Host '[prio] 没找到 screen-server 进程，跳过（不影响启动）' }
+  } catch { Write-Host ('[prio] 跳过：' + $_.Exception.Message) }
 } else {
   Write-Host "[i] screen server already listening"
 }

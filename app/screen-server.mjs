@@ -2135,6 +2135,10 @@ function h264WsHighNow() {
     const _slowLink = (_rtt > 800) || (PEER_LINK.kind === 'relay');
     const _hiCap = _slowLink ? 64 * 1024 : 320 * 1024;
     const _hiFloor = _slowLink ? 32 * 1024 : 96 * 1024;
+    // 2026-11-29【已回退】曾把水位抬到"放得下一个关键帧"（keyMax×1.25）——真机复测反而更糟
+    // （录屏峰-峰 9.2% → 56%，抽帧看到的是**整块画面重影/半帧**，不是编码发软）。
+    // 结论：关键帧不是被队列/单帧上限压坏的，而是**它本身解码/合成太重**，放大它只会更糟。
+    // 关键帧体积只保留做计量（h264.keyMaxBytes → /h264-status），不再参与预算。
     return Math.min(_hiCap, Math.max(_hiFloor, Math.round(per * 3)));
   } catch { return 96 * 1024; }
 }
@@ -2143,6 +2147,14 @@ function h264SendFrame(ws, tsUs, key, data) {
   try {
     const _n = (data && (data.length || data.byteLength)) || 0;
     if (_n > (Number(h264.maxFrameBytes) || 0)) h264.maxFrameBytes = _n;
+    // 2026-11-29【关键帧单独记账】：实测每 2 秒一个 IDR 是平均帧的 3 倍（1728×1080 时 81~116KB），
+    // 而 WS 高水位 = 3 个平均帧（≈112KB）→ 关键帧一帧就能顶满队列 → 每 2 秒一次"发不出去→丢帧→等关键帧"
+    // ＝用户录屏里看到的"每 2 秒软一下"（锐度峰-峰 9.2%，而 UU 只有 0.3%）。
+    // 这里记住关键帧真实体积，供 h264WsHighNow() 把水位抬到"放得下一个关键帧"。
+    if (key && _n > (Number(h264.keyMaxBytes) || 0)) h264.keyMaxBytes = _n;
+    // 2026-11-29【已回退自愈】：曾经在这里"关键帧超过单帧上限就立刻放宽 vbv"，
+    // 真机复测证明方向错了（关键帧变大反而让每 2 秒的重影更明显）。
+    // 关键帧体积只保留做计量，不改预算。
   } catch { }
   // 2026-11-21：**暂停的观众不许拖垮自适应**。
   // 缓冲退到低水位 → 解除暂停，请求一个 IDR 再放行（避免花屏）。
@@ -3490,6 +3502,7 @@ function h264ResetCounters() {
   h264.frames = 0;
   // 2026-11-24：单帧上限验收用的"本场最大单帧"也要按场清零
   h264.maxFrameBytes = 0;
+  h264.keyMaxBytes = 0;   // 2026-11-29：关键帧体积也按场清零（队列/单帧上限要用它，不能跨场沿用旧值）
   // 2026-11-17（体检）：双路的每流计数也要一起复位，否则重启后旧数字会一直累加（排障时误导）
   h264.frames1 = 0;
   h264.frames2 = 0;
@@ -4188,6 +4201,47 @@ function h264DualApplyPending(why) {
 }
 
 function h264AttachNative(proc) {
+  // 2026-11-29【单帧上限必须跟着码率走】：原来 `--vbv-bits` 只在 spawn 时算一次
+  // （frameBudgetBytes → h264.frameBudgetBits），之后所有热改码率只发 kbps/fps、**不重发 vbv**，
+  // 而 nvenc-dual.cs 的 VbvBits() 把它当"绝对上限且只许缩小" → 一旦某个低码率时刻起过编码器，
+  // 后面升到 100Mbps 仍然带着那个小 VBV 在跑（现场实测：2000kbps@30 时算出 266664bit=33KB，
+  // 热改到 100000kbps@120 后每帧平均 53KB、IDR 157KB，全是"超出上限再还债"）。
+  // 修法：所有控制命令都从 proc.stdin.write 这一个出口走 → 在这里按**当前** kbps 重算并附上 vbv。
+  // 只在单帧上限真的变了时打一行日志（避免每秒刷屏）。
+  try {
+    if (proc.stdin && !proc.__vbvCtl) {
+      const __vw = proc.stdin.write.bind(proc.stdin);
+      proc.__vbvCtl = 1;
+      proc.stdin.write = function (chunk, a, b) {
+        try {
+          if (typeof chunk === 'string' && chunk.indexOf('"kbps"') >= 0) {
+            let o = null;
+            try { o = JSON.parse(chunk.trim()); } catch (e) { o = null; }
+            if (o && Number(o.kbps) > 0) {
+              const _fps = Math.max(10, Number(o.fps) || Number(H264_FPS) || 30);
+              const _fb = frameBudgetBytes({
+                kbps: Number(o.kbps), fps: _fps, queueBytes: h264WsHighNow(), link: PEER_LINK.kind,
+              });
+              const _bits = Math.round(_fb * 8);
+              if (_bits > 0) {
+                const _prev = Number(h264.frameBudgetBits) || 0;
+                o.vbv = _bits;
+                h264.frameBudget = _fb;
+                h264.frameBudgetBits = _bits;
+                chunk = JSON.stringify(o) + '\n';
+                if (Math.abs(_bits - _prev) > Math.max(131072, _prev * 0.15)) {
+                  console.log('h264: [frame-cap] 跟随码率重算单帧上限 ' + Math.round(_bits / 1000) + 'kbit（原 '
+                    + Math.round(_prev / 1000) + 'kbit；' + o.kbps + 'kbps@' + _fps + '，队列 '
+                    + Math.round(h264WsHighNow() / 1024) + 'KB）');
+                }
+              }
+            }
+          }
+        } catch (e) { }
+        return __vw(chunk, a, b);
+      };
+    }
+  } catch (e) { }
   // 2026-11-27【F53】：同一进程被 attach 两次时 stderr 监听会挂两遍 → 日志每行重复两次
   // （实测诊断包 2023 行里只有 422 行唯一，重复率 79%，几乎没法读）。
   try { if (proc.__encLogAttached) return; proc.__encLogAttached = 1; } catch (e) { }
@@ -4875,6 +4929,14 @@ function h264Start() {
       // 双路配置全乱 → [s1] init stream 1 失败 → HEVC 连败 3 次进冷却 → 永远 H.264。
       // 附加参数只能放**最后**（位置参数固定在 0..14）。
       try { if (Number(h264.frameBudgetBits) > 0) nargs.push('--vbv-bits', String(h264.frameBudgetBits)); } catch { }
+      // 2026-11-29【滚动刷新】：`screen.h264.nativeIntraRefreshMs` > 0 时让原生编码器开 intra-refresh
+      // （不再是每 2 秒一个真 IDR）。真机录屏实测：周期性 IDR 会让这台手机每 2 秒"整块画面重影/半帧"
+      // （锐度峰-峰 9~56%，UU 是 0.3%）。参数 = 刷完一整帧所需的毫秒数 = 丢包/新观众的恢复时间。
+      // 必须放在**位置参数之后**（AGENTS：附加参数只能放最后，前面加会错位成 dual 参数）。
+      try {
+        const _irMs = Math.max(0, Math.min(2000, Math.round(Number(cfgH264 && cfgH264.nativeIntraRefreshMs) || 0)));
+        if (_irMs > 0) { nargs.push('--intra-refresh', String(_irMs)); console.log('h264: [ir] 启用滚动刷新 ' + _irMs + 'ms（不再每 2 秒插 IDR）'); }
+      } catch { }
       h264.dualProfile = __p2 || null;
       console.log('h264: [native] start ' + H264_W + 'x' + H264_H + '@' + H264_FPS + ' ' + H264_KBPS + 'kbps（零拷贝 DXGI+NVENC）');
       // 2026-11-19（A 方案）：把源裁剪矩形交给编码器（具名参数，位置无关）
@@ -7377,6 +7439,23 @@ function h264ReplanMain(why) {
     // 2026-11-21（事故修复）：帧率同样**只降不升**（实测 replan 每 8 秒把 60 顶回 90，编码器跟着重建）
     let _wF = _wantF || curF;
     if (_wF > curF && !_ownerChanged) _wF = curF;
+    // 2026-11-29【两套权威打架·现场实锤】：自动档的宽度/帧率由 F22/F26 规划器负责，
+    // 而这里又按"设备档案 lastCap"重设一次 → 实测日志：
+    //   `[link] 直连+自动档+干净 -> 1728x@60 -> 2048x1280@30（预算宽 2252）`（规划器往上）
+    //   紧接着 `[replan] 按主人 cgr6dio 的档案重设主路: 2048x@30 -> 1728x@30（viewer-leave）`（又拉回）
+    // 每来/走一个观众就换一次分辨率 = 用户看到的"一下清晰一下模糊"。
+    // 规则：**自动档且主人没换**时，replan 只管主人交棒，不碰宽度/帧率（主人换了仍要采用新主人的尺寸）。
+    if (H264_MODE_AUTO && !_ownerChanged) {
+      try {
+        if (Math.abs(wantW - curW) >= 32 || Math.abs(wantF - curF) >= 2) {
+          if (!h264.__autoReplanSkipAt || Date.now() - Number(h264.__autoReplanSkipAt) > 60000) {
+            h264.__autoReplanSkipAt = Date.now();
+            console.log('h264: [replan] 自动档：跳过档案重设 ' + curW + 'x@' + curF + ' → ' + wantW + 'x@' + wantF + '（宽度/帧率归规划器）');
+          }
+        }
+      } catch { }
+      return;
+    }
     const wantW = _wantW, wantF = _wF;
     if (Math.abs(wantW - curW) < 32 && Math.abs(wantF - curF) < 2) return;   // 已在位：不重建
     try { console.log('h264: [replan] 按主人 ' + String(owner).slice(0, 12) + ' 的档案重设主路: ' + curW + 'x@' + curF + ' -> ' + wantW + 'x@' + wantF + '（' + why + '）'); } catch { }
@@ -7520,6 +7599,24 @@ try {
               if (!(_baseKbps > 0)) {
                 try { _baseKbps = Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 30 * 0.12 / 1000); } catch { }
               }
+              // 2026-11-29【规划预算的下限：别被"静止降帧的码率天花板"和"旧档位的历史"锁死】
+              // 现场实测两次降档都死在这：`[link] 直连+自动档+干净 -> 1728x@60 -> 1600x1000@120（预算宽 1728）`
+              // 和 `-> 2560x@60 -> 2048x1280@30（预算宽 2048）`。原因：自动档的码率天花板是
+              // **当前帧率**×像素×bpp（静止降到 30fps 时只剩 0.12bpp×30fps），而"选宽度"又拿这个码率当容量
+              // → 一旦静止/切档（ABR 刚 reset 成 0、capHist 里全是低档位）就按 5~6M 规划，
+              // 一路降到 1600/2048；一有运动再爬回 2560 = 用户看到的"一下清晰一下模糊"。
+              // 下限取"当前像素在 **60fps**、0.12bpp 下该有的码率"（封顶 30M，与近端直连的 _allowCap 同量级）。
+              // 它只是**规划的容量假设**：真链路撑不住时 ABR 会在几秒内把实际码率压下来，档位也由 decPix/阶梯管。
+              try {
+                const _floor60 = Math.min(30000, Math.round((Number(H264_W) || 1280) * (Number(H264_H) || 800) * 60 * 0.12 / 1000));
+                if (_floor60 > _baseKbps) {
+                  if (!h264.__planFloorLogAt || Date.now() - Number(h264.__planFloorLogAt) > 60000) {
+                    h264.__planFloorLogAt = Date.now();
+                    try { console.log('h264: [plan] 容量假设抬到 60fps 口径 ' + _floor60 + 'kbps（原 ' + Math.round(_baseKbps) + 'kbps；防"静止→运动"降档抖动）'); } catch { }
+                  }
+                  _baseKbps = _floor60;
+                }
+              } catch { }
               // 2026-11-27【F30 防抖】：ABR 在同一链路上会 ±10% 抖动（实测 10322→11380→9632），
               // 拿瞬时值当容量会让分辨率每 60 秒换一次档（2560↔2368↔2048，每次都重建编码器）。
               // 改成"最近 3 分钟（最多 18 个 10 秒样本）的中位数"，抖动被吃掉。
@@ -13134,6 +13231,34 @@ async function handler(req, res) {
   if (url.pathname === '/restart-service' && req.method === 'POST') {
     try { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end('{"ok":true,"restarting":true}'); } catch (e) { }
     setTimeout(() => { try { process.exit(0); } catch (e) { } }, 300);
+    return;
+  }
+
+  // 2026-11-29：手动恢复 HEVC 的入口（AGENTS §0-5 第④问：判死后必须能手恢复）。
+  // 为什么必须有它：软护触发时置 HEVC_AVAIL=false，而页面「重试 HEVC」那条路（h264Start 的
+  // wsHevc 分支）**又用同一个 HEVC_AVAIL 判断** → 冷却期内没有任何手动路径，只能干等 30 分钟
+  // （2026-11-29 现场：换 exe 反复杀编码器触发软护，手机被锁在 H.264，页面点重试也没反应）。
+  // 这里只清「这一轮的冷却」，不写配置、不改用户选的 codec 偏好；之后按正常协商走。
+  if (url.pathname === '/hevc-retry' && req.method === 'POST') {
+    try {
+      var __hzBefore = {
+        available: HEVC_AVAIL === true,
+        why: String(HEVC_WHY || ''),
+        downUntil: Number(h264.hevcDownUntil || 0),
+        retry: Number(h264.nativeRetry || 0)
+      };
+      HEVC_AVAIL = true;
+      HEVC_WHY = '';
+      h264.hevcDownUntil = 0;
+      h264.nativeRetry = 0;
+      h264.codecSwitchFailAt = 0;
+      try { console.log('h264: [codec] 手动 /hevc-retry → 清 HEVC 冷却（原 ' + JSON.stringify(__hzBefore) + '）'); } catch (e) { }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, cleared: __hzBefore }));
+      try { if (h264AnyViewer()) setTimeout(function () { try { h264Ensure('hevc', true); } catch (e) { } }, 300); } catch (e) { }
+    } catch (e) {
+      try { res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch (e2) { }
+    }
     return;
   }
 

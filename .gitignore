@@ -65,3 +65,11 @@ app/bin/mf-enc-test.exe
 
 # 2026-11-27: promo 素材（334 MB 图片/视频，只在本机，不进 git）
 docs/素材-promo-*/
+
+# 2026-11-29: 真机取证的中间产物（截图/录屏/CSV，单个几十 MB，只在本机）
+test-tools/_blur/
+test-tools/_*.mp4
+test-tools/_*.jpg
+test-tools/_*.png
+test-tools/_*.csv
+test-tools/_*.txt

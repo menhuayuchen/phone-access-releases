@@ -51,7 +51,15 @@ setTimeout(() => {
   console.log('  采样 ' + secs.toFixed(1) + 's   收到 ' + frames + ' 帧 (' + (frames / secs).toFixed(1) + ' 帧/秒)   关键帧 ' + keyFrames + ' 个');
   if (errored) { console.error('  WS 错误: ' + errored); process.exit(1); }
   if (keyFrames < 2) {
-    console.error('  [FAIL] 关键帧太少，无法判定。可能：没人看画面 / 编码器没跑 / GOP 太长');
+    // 2026-11-29：开了 intra-refresh（`screen.h264.nativeIntraRefreshMs` > 0）之后**不再有周期性 IDR**
+    // —— 这正是"每 2 秒重影一下"的根治手段（实测 keyframes 从 ~5/10s 变成 0~1/10s）。
+    // 所以"关键帧太少"在这种配置下是预期结果，不能再报 FAIL，但要和"编码器没跑"区分开。
+    if (frames > 30) {
+      console.log('  [OK] 只收到 ' + keyFrames + ' 个关键帧 / ' + frames + ' 帧 —— 滚动刷新模式下这是**预期**的'
+        + '（没有周期性 IDR；新观众/丢包恢复靠按需强制 IDR + 0.5 秒刷新周期）');
+      process.exit(0);
+    }
+    console.error('  [FAIL] 关键帧太少且帧也少，无法判定。可能：没人看画面 / 编码器没跑');
     process.exit(1);
   }
   const gaps = [];

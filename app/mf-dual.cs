@@ -221,6 +221,43 @@ internal static class MfDual
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     private static readonly IntPtr DPI_PER_MONITOR_V2 = new IntPtr(-4);
 
+    // ---------- 2026-11-29 媒体优先级（MMCSS + 关电源节流）----------
+    // 与 nvenc-dual.cs 同一套做法（那边注释写了完整理由，这里不重复）：
+    // 后台的编码进程会被 Win11 降速（效率模式 + 普通优先级），画面一动才掉帧。
+    //   ① 进程 AboveNormal ② 关 EcoQoS/电源节流 ③ 主线程登记 MMCSS "Games"
+    // 全部失败即静默，绝不影响出帧。
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetPriorityClass(IntPtr h, uint cls);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetProcessInformation(IntPtr h, int cls, ref PowerThrottlingState st, int size);
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint index);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PowerThrottlingState { public uint Version; public uint ControlMask; public uint StateMask; }
+
+    private const uint ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000;
+    private const int ProcessPowerThrottlingInfo = 4;
+    private const uint POWER_THROTTLING_VERSION = 1;
+    private const uint POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+
+    private static string MediaBoost()
+    {
+        string prio = "unchanged";
+        try { if (SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) prio = "AboveNormal"; } catch { }
+        bool throttleOff = false;
+        try
+        {
+            var st = new PowerThrottlingState();
+            st.Version = POWER_THROTTLING_VERSION;
+            st.ControlMask = POWER_THROTTLING_EXECUTION_SPEED;
+            st.StateMask = 0;   // 0 = 不要"执行速度受限"
+            throttleOff = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottlingInfo, ref st, Marshal.SizeOf(typeof(PowerThrottlingState)));
+        }
+        catch { }
+        bool mmcss = false;
+        try { uint idx = 0; mmcss = AvSetMmThreadCharacteristicsW("Games", ref idx) != IntPtr.Zero; } catch { }
+        return prio + " / power-throttle=" + (throttleOff ? "off" : "unknown") + " / mmcss=" + (mmcss ? "Games" : "off");
+    }
+
     // ================================================================ 委托
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int ReleaseFn(IntPtr self);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetAllocatedStringFn(IntPtr self, ref Guid key, out IntPtr value, out uint len);
@@ -2240,6 +2277,8 @@ float4 ps_main(VToP i) : SV_Target
         if (gopFrames < 1) gopFrames = 1;
 
         try { timeBeginPeriod(1); } catch { }
+        // 2026-11-29：媒体优先级（进程 AboveNormal / 关电源节流 / 主线程 MMCSS）。失败静默，只留一行日志。
+        try { Console.Error.WriteLine("[prio] " + MediaBoost()); } catch { }
         // ws 模式：stdout 只许放二进制协议，所有日志一律 stderr（与 nvenc-dual.cs 同一做法）
         if (wsMode) { try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true }); } catch { } }
         try { SetProcessDpiAwarenessContext(DPI_PER_MONITOR_V2); } catch { }   // 拿物理像素（2560x1600），不是 DPI 缩放后的 1707x1067
