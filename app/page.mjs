@@ -2203,7 +2203,12 @@ async function hqApplyMode(autoFps, autoKbps, fps, kbps, noPersist, explicitDown
     if (_hqW >= 640) {
       var _hqWc = _hqW;
       if (capW && _hqWc > capW) _hqWc = capW;
-      if (_sp && Number(_sp.w) > 0 && Number(_sp.w) < _hqWc) _hqWc = Number(_sp.w);
+      // 2026-11-29【手动选的宽度不许被"设备档案"压回去】用户定：手动档尽量跑配置值。
+      // 原来这里还夹了一层 _sp.w（服务端 device-profiles 的档位记忆）—— 那条记忆一旦被超载打低
+      // （step>=1），用户在面板里明明选了 2560，发出去的却是 1728，而且这条请求是"用户动作"，
+      // 会被服务端写进 product.config.json（实测连续 6 次「已写回配置文件 → 1728x1080@…（设置面板）」），
+      // 于是之后每次重规划都被配置宽度 1728 拉回去 = "手动档分辨率一直被拉回 1728"。
+      // 现在：只有"自动选出来的宽度"才吃设备档案上限，用户显式选的宽度只受物理采集宽 capW 约束。
       HQMODE.autoStartW = Math.round(_hqWc);
     }
   } catch (e) { }
@@ -2397,7 +2402,9 @@ function __hqFollowSrvProf() {
     HQMODE.srvProfAppliedAt = now;
     // 2026-11-27【F40】：原来写死 auto:true —— 会把服务端模式覆盖回「全自动」
     // （实测：切到帧率自动后又被这条请求翻回去，status 里两维度都变成 1）。改为按维度上报。
-    var b = { fps: lowerF ? f : (eff || f), auto: (!!HQMODE.autoFps && !!HQMODE.autoKbps), autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps };
+    // 2026-11-29：这是"自动跟随服务端档位"，**不是用户改档** → 必须 persist:false，
+    // 否则会把运行时的临时降档写进 product.config.json（每次超载都会永久压低一档）。
+    var b = { fps: lowerF ? f : (eff || f), auto: (!!HQMODE.autoFps && !!HQMODE.autoKbps), autoFps: !!HQMODE.autoFps, autoKbps: !!HQMODE.autoKbps, persist: false };
     if (lowerW) b.width = w;
     _hqSay('这台设备解码跟不上，自动降到 ' + (lowerW ? (w + '×') : '') + (b.fps || '') + '…', '#ffb454');
     try { console.log('devcap: 跟随服务端档位 → ' + (lowerW ? (w + 'x') : '') + b.fps + '@' + (Number(p.kbps) || '?')); } catch (e) { }
