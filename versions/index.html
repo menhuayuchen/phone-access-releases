@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>更新记录 · 轻屏 · 轻器</title>
-<meta name="description" content="轻屏的版本更新记录：每个版本改了什么、修了什么。当前 v1.0.30（2026-12-03）。">
+<meta name="description" content="轻屏的版本更新记录：每个版本改了什么、修了什么。当前 v1.0.29（2026-11-29；v1.0.30 已撤下）。">
 <meta name="theme-color" content="#F6F4EF">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="更新记录 · 轻屏">
-<meta property="og:description" content="每个版本改了什么、修了什么。当前 v1.0.30。">
+<meta property="og:description" content="每个版本改了什么、修了什么。当前 v1.0.29。">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="轻器">
 <meta property="og:url" content="https://menhuayuchen.github.io/phone-access-releases/versions/">
@@ -32,7 +32,7 @@
       <a href="../about/">关于 / 授权</a>
       <a href="../">返回首页</a>
     </nav>
-    <span class="nav__stat"><i class="dot" aria-hidden="true"></i>v1.0.30</span>
+    <span class="nav__stat"><i class="dot" aria-hidden="true"></i>v1.0.29</span>
   </div>
   <div class="nav__prog" data-progress></div>
 </header>
@@ -47,18 +47,18 @@
 
     <div class="vhead" style="margin-top:clamp(22px,3vw,32px)">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <b style="font-size:1.05rem;letter-spacing:.03em">轻屏 v1.0.30</b>
+        <b style="font-size:1.05rem;letter-spacing:.03em">轻屏 v1.0.29</b>
         <span class="badge">当前版本</span>
-        <span class="mono dim">2026-12-03</span>
+        <span class="mono dim">2026-11-29</span>
       </div>
       <div class="vhead__grid">
-        <div class="vhead__c"><b>v1.0.30</b><span>版本</span></div>
-        <div class="vhead__c"><b>94.4 MB</b><span>安装包大小</span></div>
-        <div class="vhead__c"><b>3E1A96F0…</b><span>SHA256 前 8 位</span></div>
+        <div class="vhead__c"><b>v1.0.29</b><span>版本</span></div>
+        <div class="vhead__c"><b>94.3 MB</b><span>安装包大小</span></div>
+        <div class="vhead__c"><b>EEB4BB90…</b><span>SHA256 前 8 位</span></div>
         <div class="vhead__c"><b>免费</b><span>无专业版 / 无账号</span></div>
       </div>
       <div class="vhead__actions">
-        <a class="btn btn--main" href="https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.30/PhoneAccess-Setup-v1.0.30-release.exe">下载最新版</a>
+        <a class="btn btn--main" href="https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.29/PhoneAccess-Setup-v1.0.29-release.exe">下载最新版</a>
         <a class="btn btn--paper" href="../light-screen/#download">校验与安装说明</a>
       </div>
     </div>
@@ -68,14 +68,15 @@
 <section class="sec">
   <div class="wrap">
     <div class="timeline">
-      <article class="ver ver--now">
+      <article class="ver">
         <div class="ver__rail">
           <span class="ver__date">2026-12-03</span>
-          <span class="ver__tag">当前</span>
+          <span class="ver__tag">已撤下</span>
         </div>
         <div class="ver__body">
           <span class="ver__dot" aria-hidden="true"></span>
-          <h2 class="ver__h">v1.0.30 <span class="badge">最新</span></h2>
+          <h2 class="ver__h">v1.0.30 <span class="badge badge--warn">已停止提供下载</span></h2>
+          <p class="ver__sub"><b>⚠ 已停止提供下载（2026-12-03）：</b>部分机器画面会整屏发绿（HUD 显示「HEVC · 通用编码」= 走 ffmpeg 兜底链），已从官网与更新通道撤下。请装 <a href="https://gitee.com/menhuayuchen/phone-access-download/releases/download/v1.0.29/PhoneAccess-Setup-v1.0.29-release.exe">v1.0.29</a>；下面这版的修复会在修好绿屏后的新版里一并保留。</p>
           <p class="ver__sub">两个"说不上来的观感问题"找到真因了：「每隔几秒糊一下」和「网络拥挤时全自动档反复黑一下」——都不是参数没调好。</p>
           <ul class="ver__list">
             <li><b>「每隔几秒突然糊一下」修好</b>：真因是我们自己——自适应每 5 秒就可能微调一次码率，而每次调码率都把编码器整个重置并强插一个大关键帧，紧接着的 1~2 秒画面被压得特别狠。现在只改码率不再重置，画面不再"顿一下"。</li>
@@ -87,19 +88,19 @@
             <li><b>临时开关会过期</b>：安装目录里那些调试用的"临时开关"文件 24 小时后自动失效、发布包里也不允许携带，避免"莫名变糊、莫名掉档"却查不到原因。</li>
           </ul>
           <div class="ver__links">
-            <a href="https://gitee.com/menhuayuchen/phone-access-download/releases/tag/v1.0.30" target="_blank" rel="noreferrer">GITEE 发布页</a>
+            <a href="https://gitee.com/menhuayuchen/phone-access-download/releases/tag/v1.0.30-withdrawn" target="_blank" rel="noreferrer">GITEE 发布页</a>
             <a href="https://github.com/menhuayuchen/phone-access-releases/releases/tag/v1.0.30" target="_blank" rel="noreferrer">GITHUB</a>
           </div>
         </div>
       </article>
-      <article class="ver">
+      <article class="ver ver--now">
         <div class="ver__rail">
           <span class="ver__date">2026-11-29</span>
-          <span class="ver__tag">归档</span>
+          <span class="ver__tag">当前</span>
         </div>
         <div class="ver__body">
           <span class="ver__dot" aria-hidden="true"></span>
-          <h2 class="ver__h">v1.0.29</h2>
+          <h2 class="ver__h">v1.0.29 <span class="badge">最新</span></h2>
           <p class="ver__sub">只做一件事，但做穿了：把「每 1~2 秒画面糊一下 / 闪一下」从根上修掉（真根因是每 2 秒一个全帧内关键帧，这类手机解码合成跟不上）。</p>
           <ul class="ver__list">
             <li><b>原生编码器改「滚动刷新」</b>：不再整帧重来，每帧只刷新一小条、0.5 秒轮完一整屏 —— 没有"每 2 秒的重帧"。同一画面录屏对比：我们锐度极差 <b>0.6%</b>（修前 9.2%~56%），同类产品（UU）是 0.3%。</li>
